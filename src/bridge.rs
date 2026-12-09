@@ -166,12 +166,31 @@ impl Default for BridgeOptions {
     }
 }
 
+/// An explicit refusal returned by a live `muxloomd` (`DaemonResponse::Error`),
+/// as distinct from a transport or bridge availability failure.
+#[derive(Debug, Clone)]
+pub struct DaemonRefusal(pub String);
+
+impl std::fmt::Display for DaemonRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DaemonRefusal {}
+
+#[derive(Debug)]
+enum RequestError {
+    Daemon(String),
+    Transport(String),
+}
+
 #[derive(Debug)]
 struct PendingRequest {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     data: Vec<u8>,
-    sender: mpsc::Sender<Result<BridgeReply, String>>,
+    sender: mpsc::Sender<Result<BridgeReply, RequestError>>,
 }
 
 #[derive(Debug)]
@@ -428,7 +447,9 @@ impl ConnectionState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         for (_, request) in pending {
-            let _ = request.sender.send(Err(message.clone()));
+            let _ = request
+                .sender
+                .send(Err(RequestError::Transport(message.clone())));
         }
         let streams = std::mem::take(
             &mut *self
@@ -712,7 +733,10 @@ impl BridgeConnection {
         }
         match receiver.recv_timeout(REQUEST_TIMEOUT) {
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(error)) => Err(anyhow!(error)),
+            Ok(Err(RequestError::Daemon(message))) => {
+                Err(anyhow::Error::new(DaemonRefusal(message)))
+            }
+            Ok(Err(RequestError::Transport(message))) => Err(anyhow!(message)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.state
                     .pending
@@ -961,6 +985,11 @@ impl BridgeConnection {
         limit: usize,
     ) -> Result<Option<Vec<crate::daemon_protocol::DaemonThread>>> {
         if !self.has_capability(crate::daemon_protocol::THREADS_CAPABILITY) {
+            return Ok(None);
+        }
+        if kind == AgentKind::OpenCode
+            && !self.has_capability(crate::daemon_protocol::OPENCODE_THREADS_CAPABILITY)
+        {
             return Ok(None);
         }
         match self
@@ -1555,7 +1584,9 @@ fn spawn_reader(state: Arc<ConnectionState>, mut reader: impl Read + Send + 'sta
                             .remove(&frame.request_id)
                         {
                             let result = match response {
-                                DaemonResponse::Error { ref message } => Err(message.clone()),
+                                DaemonResponse::Error { ref message } => {
+                                    Err(RequestError::Daemon(message.clone()))
+                                }
                                 _ => Ok(BridgeReply {
                                     response,
                                     stdout: request.stdout,
@@ -3303,7 +3334,10 @@ impl BridgePool {
         // client is for. Falling through to legacy tmux instead would leave a
         // session on the compatibility path for the rest of its life over a
         // gap measured in milliseconds.
-        if connection.is_alive() {
+        let draining = error
+            .downcast_ref::<DaemonRefusal>()
+            .is_some_and(|refusal| refusal.0.contains("draining"));
+        if !draining && (connection.is_alive() || error.downcast_ref::<DaemonRefusal>().is_some()) {
             return Err(error);
         }
         crate::debug::log(
@@ -3317,11 +3351,12 @@ impl BridgePool {
         let connection = self.connection_for_target(target)?;
         // The daemon may well have started it before the connection went: the
         // keeper survives a handover and the next generation adopts it, so ask
-        // before asking again.
+        // before asking again. Filter out archived/dead records so an in-place
+        // revival never mistakes the still-archived record for a live launch.
         if let Ok(sessions) = connection.list_sessions()
             && let Some(started) = sessions
                 .into_iter()
-                .find(|session| session.id == session_id)
+                .find(|session| session.id == session_id && !session.archived && !session.dead)
         {
             return Ok(started);
         }
@@ -3360,7 +3395,7 @@ impl BridgePool {
         if let Ok(sessions) = connection.list_sessions()
             && let Some(started) = sessions
                 .into_iter()
-                .find(|session| session.id == session_id)
+                .find(|session| session.id == session_id && !session.archived && !session.dead)
         {
             return Ok(started);
         }

@@ -30,8 +30,8 @@ use crate::{
     daemon_protocol::{DaemonSession, Trigger, TriggerAction},
     model::{AgentKind, FilePreview, FilePreviewKind, HistorySearchHit, LaunchRequest, Target},
     permissions::{
-        authorize, granted_powers, own_powers, relayed_caller, relayed_powers, resumed_powers,
-        session_env, task_root,
+        authorize, granted_powers, own_powers, owns_in_lineage, relayed_caller, relayed_own_powers,
+        relayed_powers, resumed_powers, session_env, task_root,
     },
     relay::now_ms,
     runtime::{Runtime, ScreenRead},
@@ -644,9 +644,9 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
     if multi {
         tools.push(ToolSpec {
             name: "list_resume_candidates",
-            description: "List Codex and Claude Code histories recorded in exactly this \
-                          working directory, newest first, with recap lines. Feed an id to \
-                          launch_session's resume_id."
+            description: "List resumable agent histories (Codex, Claude Code, Pi, OpenCode, and \
+                          Antigravity CLI) recorded in this working directory, newest first, with \
+                          recap lines. Feed an id to launch_session's resume_id."
                 .into(),
             input_schema: schema(
                 multi,
@@ -1602,10 +1602,12 @@ pub(crate) fn fleet_resume_plan(
             seen.insert(child.id.as_str());
             let action = if child.temporary {
                 FleetMemberAction::Ephemeral
-            } else if child.dead || child.archived {
-                FleetMemberAction::Relaunch
-            } else {
+            } else if (!child.dead && !child.archived)
+                || live_resumed_successor(sessions, child).is_some()
+            {
                 FleetMemberAction::Running
+            } else {
+                FleetMemberAction::Relaunch
             };
             next.push(child.id.as_str());
             members.push(FleetMember {
@@ -1680,15 +1682,22 @@ fn fleet_resume_caption(
     } else {
         master_label
     };
+    let out_of_scope = count("out_of_scope");
+    let scope_note = if out_of_scope > 0 {
+        format!(", out of scope {out_of_scope}")
+    } else {
+        String::new()
+    };
     let mut lines = vec![format!(
         "[muxloom] Fleet resume report for {name} ({master_id}): {} children found by parent \
-         links - restored {}, fresh {}, still running {}, unresumed {}, temporary {}{}.",
+         links - restored {}, fresh {}, still running {}, unresumed {}, temporary {}{}{}.",
         outcomes.len(),
         count("restored"),
         count("fresh"),
         count("running"),
         count("unresumed"),
         count("temporary"),
+        scope_note,
         if truncated {
             ", walk truncated at the cap"
         } else {
@@ -1712,13 +1721,17 @@ fn fleet_resume_caption(
             outcome.record.recap.as_deref().unwrap_or("-"),
         ));
         if !reachable {
+            let kind_json =
+                serde_json::to_string(&outcome.record.kind).unwrap_or_else(|_| "\"\"".into());
+            let resume_json =
+                serde_json::to_string(&outcome.record.id).unwrap_or_else(|_| "\"\"".into());
+            let path_json =
+                serde_json::to_string(&outcome.record.path).unwrap_or_else(|_| "\"\"".into());
+            let label_json =
+                serde_json::to_string(&outcome.record.label).unwrap_or_else(|_| "\"\"".into());
             lines.push(format!(
-                "  resume with: launch_session {{\"kind\": \"{}\", \"resume_id\": \"{}\", \"path\": \
-                 \"{}\", \"label\": \"{}\"}}",
-                outcome.record.kind,
-                native_resume_id(&outcome.record).unwrap_or(&outcome.record.id),
-                outcome.record.path,
-                outcome.record.label,
+                "  resume with: launch_session {{\"kind\": {kind_json}, \"resume_id\": \
+                 {resume_json}, \"path\": {path_json}, \"label\": {label_json}}}",
             ));
         }
     }
@@ -1752,6 +1765,29 @@ fn fleet_already_back(master_id: &str, outcomes: &[FleetOutcome]) -> Option<Stri
     })
 }
 
+/// Walk `resumed_to` links to find whether an archived record already has a
+/// live successor anywhere down the chain. Bounded to prevent cycles.
+fn live_resumed_successor<'a>(
+    sessions: &'a [DaemonSession],
+    record: &'a DaemonSession,
+) -> Option<&'a str> {
+    let mut visited = BTreeSet::new();
+    visited.insert(record.id.as_str());
+    let mut current = record.resumed_to.as_deref();
+    for _ in 0..16 {
+        let next_id = current?;
+        if !visited.insert(next_id) {
+            return None;
+        }
+        let next = sessions.iter().find(|session| session.id == next_id)?;
+        if !next.dead && !next.archived {
+            return Some(next.id.as_str());
+        }
+        current = next.resumed_to.as_deref();
+    }
+    None
+}
+
 /// What a `launch_session` resume_id means when it names a muxloom session:
 /// `Ok(None)` passes it on as the ordinary relaunch of an agent-native
 /// conversation; `Ok(Some(record))` is an archived session coming back as
@@ -1778,6 +1814,12 @@ fn fleet_resume_target<'a>(
         bail!(
             "session {resume_id} is still live; refusing to resume over a running session - \
              send it a message instead"
+        );
+    }
+    if let Some(successor) = live_resumed_successor(sessions, record) {
+        bail!(
+            "session {resume_id} was already resumed as {successor}, which is still live; \
+             talk to it instead of resuming twice"
         );
     }
     Ok(Some(record))
@@ -3481,7 +3523,7 @@ impl ControllerControl {
         {
             let sessions = self.runtime.bridge_pool().list_sessions(&target)?;
             if let Some(master) = fleet_resume_target(&sessions, resume_id)? {
-                return self.resume_fleet(&target, master, arguments);
+                return self.resume_fleet(&target, &sessions, master, arguments);
             }
         }
         let kind = agent_kind(arguments)?;
@@ -3489,6 +3531,35 @@ impl ControllerControl {
         // the machine that could read them, and arrives holding the grant that
         // came out of it. Anything else was weighed in `call` against this
         // process's own, which for a moderator is a person's.
+        let caller_own = relayed_own_powers(arguments)
+            .or_else(|| relayed_powers(arguments))
+            .unwrap_or_else(own_powers);
+        if let Some(resume_id) = optional_str(arguments, "resume_id")
+            && !caller_own.is_whole()
+            && !crate::runtime::is_daemon_session_id(resume_id)
+            && let Ok(sessions) = self.runtime.bridge_pool().list_sessions(&target)
+        {
+            let lineage: Vec<(String, Option<String>)> = sessions
+                .iter()
+                .map(|record| (record.id.clone(), record.parent.clone()))
+                .collect();
+            let owner = relayed_caller(arguments);
+            if let Some(stranger) = sessions.iter().find(|record| {
+                record.kind == kind.as_str()
+                    && (record.thread.as_deref() == Some(resume_id)
+                        || record.seed.as_deref() == Some(resume_id))
+                    && !owner
+                        .as_deref()
+                        .is_some_and(|caller| owns_in_lineage(&lineage, caller, &record.id))
+            }) {
+                bail!(
+                    "{} was not started by this session, and a session another agent started \
+                     brings back only its own. Ask the agent that started you to resume it, or \
+                     start a fresh session of your own.",
+                    stranger.id
+                );
+            }
+        }
         let powers = match relayed_powers(arguments) {
             Some(granted) => granted,
             None => granted_powers(arguments, &own_powers())?,
@@ -3527,6 +3598,7 @@ impl ControllerControl {
     fn resume_fleet(
         &self,
         target: &Target,
+        sessions: &[DaemonSession],
         master: &DaemonSession,
         arguments: &Value,
     ) -> Result<String> {
@@ -3546,13 +3618,14 @@ impl ControllerControl {
         }
         // Bringing a session back is starting it. `call` weighed the kind the
         // caller named; this is the kind the record actually is, and every
-        // child below is weighed the same way before it is relaunched. A relay
-        // was weighed on the machine it came from, against the caller's own
-        // records, and arrives with this process holding everything.
-        let own = own_powers();
+        // child below is weighed the same way before it is relaunched. When the
+        // call arrived over a relay, weigh against the asking session's own
+        // stamped powers rather than the controller's unrestricted process.
+        let own = relayed_own_powers(arguments)
+            .or_else(|| relayed_powers(arguments))
+            .unwrap_or_else(own_powers);
         crate::permissions::check_may_launch(&own, master_kind)?;
-        let sessions = self.runtime.bridge_pool().list_sessions(target)?;
-        let (plan, truncated) = fleet_resume_plan(&sessions, &master.id);
+        let (plan, truncated) = fleet_resume_plan(sessions, &master.id);
         let pool = self.runtime.bridge_pool();
         let mut outcomes: Vec<FleetOutcome> = Vec::new();
         for member in &plan {
@@ -3604,8 +3677,8 @@ impl ControllerControl {
                 resume_with.as_deref(),
                 None,
             );
-            let synthetic = resume_with
-                .is_none()
+            // Never type prose into a plain shell PTY: a shell executes it.
+            let synthetic = (kind != AgentKind::Terminal && resume_with.is_none())
                 .then(|| synthetic_child_prompt(&member.record));
             let launched = pool.launch(
                 target,
@@ -3618,7 +3691,11 @@ impl ControllerControl {
                 args,
                 environment.clone(),
                 member.record.created_at,
-                Some(master.id.clone()),
+                member
+                    .record
+                    .parent
+                    .clone()
+                    .or_else(|| Some(master.id.clone())),
                 // A resume restores the powers off the record it revives, so a
                 // session cannot come back holding more than it died with — nor
                 // more than the session bringing it back holds.
@@ -3655,7 +3732,8 @@ impl ControllerControl {
             resume_with.as_deref(),
             None,
         );
-        let caption = fleet_resume_caption(&master.id, &master.label, &outcomes, truncated);
+        let caption = (master_kind != AgentKind::Terminal)
+            .then(|| fleet_resume_caption(&master.id, &master.label, &outcomes, truncated));
         let label = optional_str(arguments, "label")
             .unwrap_or_default()
             .replace(['\t', '\n', '\r'], " ");
@@ -3675,7 +3753,7 @@ impl ControllerControl {
                 master.created_at,
                 relayed_caller(arguments),
                 resumed_powers(&own, master.powers.as_ref()),
-                Some(caption),
+                caption,
                 // A resume, so the same as its members: the caption is typed
                 // in and the record already holds the opening.
                 None,
@@ -4146,7 +4224,7 @@ mod daemon_surface {
     use crate::permissions::{
         Act, Lineage, act, authorize, check_may_launch, granted_powers, launch_path_within,
         launching_session, lineage, lineage_of_answer, needs_approval, own_powers, resumed_powers,
-        session_env, stamp_powers, travels,
+        session_env, stamp_own_powers, stamp_powers, travels,
     };
     use crate::{
         channel::ChannelSet,
@@ -4661,7 +4739,7 @@ mod daemon_surface {
             {
                 let sessions = self.sessions()?;
                 if let Some(master) = fleet_resume_target(&sessions, resume_id)? {
-                    return self.resume_fleet(master, arguments);
+                    return self.resume_fleet(&sessions, master, arguments);
                 }
             }
             let kind = super::agent_kind(arguments)?;
@@ -4737,7 +4815,12 @@ mod daemon_surface {
         /// the agent that lives there, not to whoever resumes the master, and
         /// the caption says so rather than quietly launching across folders.
         /// Children first, master last with the caption as its first prompt.
-        fn resume_fleet(&self, master: &DaemonSession, arguments: &Value) -> Result<String> {
+        fn resume_fleet(
+            &self,
+            sessions: &[DaemonSession],
+            master: &DaemonSession,
+            arguments: &Value,
+        ) -> Result<String> {
             let own = self.own_folder.as_deref().context(
                 "resume_fleet brings back sessions where you are, and muxloom cannot tell which \
                  folder that is",
@@ -4771,8 +4854,7 @@ mod daemon_surface {
             // more than the session bringing it back.
             let powers = own_powers();
             check_may_launch(&powers, master_kind)?;
-            let sessions = self.sessions()?;
-            let (plan, truncated) = fleet_resume_plan(&sessions, &master.id);
+            let (plan, truncated) = fleet_resume_plan(sessions, &master.id);
             let mut outcomes: Vec<FleetOutcome> = Vec::new();
             for member in &plan {
                 let outcome = |status: &'static str,
@@ -4825,8 +4907,8 @@ mod daemon_surface {
                 }
                 let resume_with = member.native.clone();
                 let args = launch_arguments(&command, kind, false, resume_with.as_deref(), None);
-                let synthetic = resume_with
-                    .is_none()
+                // Never type prose into a plain shell PTY: a shell executes it.
+                let synthetic = (kind != AgentKind::Terminal && resume_with.is_none())
                     .then(|| synthetic_child_prompt(&member.record));
                 let request = DaemonRequest::Launch {
                     session_id: member.record.id.clone(),
@@ -4840,17 +4922,20 @@ mod daemon_surface {
                     created_at: member.record.created_at,
                     columns: 120,
                     rows: 40,
-                    parent: Some(master.id.clone()),
+                    parent: member
+                        .record
+                        .parent
+                        .clone()
+                        .or_else(|| Some(master.id.clone())),
                     // A resume restores the powers off the record it revives,
                     // so a session cannot come back holding more than it died
                     // with — nor more than the session bringing it back holds.
                     powers: resumed_powers(&powers, member.record.powers.as_ref()),
                     initial_prompt: synthetic,
                     // Nothing to tell it: a member coming back on its own
-                    // thread already carries the words that thread opened
-                    // with, and one coming back without a thread is typed
-                    // the caption above, which the recorder hears for
-                    // itself.
+                    // thread already carries the words that thread opened with,
+                    // and one coming back without a thread is typed the caption
+                    // above, which the recorder hears for itself.
                     first_prompt: None,
                 };
                 match self.transact(&request) {
@@ -4883,7 +4968,8 @@ mod daemon_surface {
                 resume_with.as_deref(),
                 None,
             );
-            let caption = fleet_resume_caption(&master.id, &master.label, &outcomes, truncated);
+            let caption = (master_kind != AgentKind::Terminal)
+                .then(|| fleet_resume_caption(&master.id, &master.label, &outcomes, truncated));
             let response = self
                 .transact(&DaemonRequest::Launch {
                     session_id: master.id.clone(),
@@ -4901,7 +4987,7 @@ mod daemon_surface {
                     rows: 40,
                     parent: launching_session(),
                     powers: resumed_powers(&powers, master.powers.as_ref()),
-                    initial_prompt: Some(caption),
+                    initial_prompt: caption,
                     // A resume, so the same as its members: the caption is
                     // typed in and the record already holds the opening.
                     first_prompt: None,
@@ -5137,7 +5223,9 @@ mod daemon_surface {
                 // over there that folder is somebody else's or nobody's. Said
                 // now rather than after a round trip and a person's approval.
                 if name == "launch_session" {
-                    if optional_str(arguments, "path").is_none() {
+                    let is_fleet_resume = optional_str(arguments, "resume_id")
+                        .is_some_and(crate::runtime::is_daemon_session_id);
+                    if !is_fleet_resume && optional_str(arguments, "path").is_none() {
                         let machine = elsewhere.unwrap_or_default();
                         bail!(
                             "launch_session on {machine} needs an absolute `path` on that \
@@ -5147,12 +5235,14 @@ mod daemon_surface {
                              around."
                         );
                     }
-                    // What this session may hand on is written in its
-                    // environment here, and over there it is nowhere: so the
-                    // grant is worked out on this side and travels with the
-                    // call.
+                    // What this session may hand on — and what it holds itself,
+                    // for a relayed fleet resume — is written in its environment
+                    // here, and over there it is nowhere: so both travel with
+                    // the call.
+                    let caller_powers = own_powers();
                     let mut relayed = arguments.clone();
-                    stamp_powers(&mut relayed, &granted_powers(arguments, &own_powers())?);
+                    stamp_powers(&mut relayed, &granted_powers(arguments, &caller_powers)?);
+                    stamp_own_powers(&mut relayed, &caller_powers);
                     return self.relay(name, &relayed);
                 }
                 return self.relay(name, arguments);
@@ -7207,6 +7297,65 @@ mod tests {
             ),
             "{caption}"
         );
+    }
+
+    #[test]
+    fn fleet_resume_target_and_plan_follow_multi_hop_resumed_to_chains() {
+        let mut first = fleet_row("muxloomd-claude-first", None);
+        first.resumed_to = Some("muxloomd-claude-second".into());
+        let mut second = fleet_row("muxloomd-claude-second", None);
+        second.resumed_to = Some("muxloomd-claude-third".into());
+        let mut third = fleet_row("muxloomd-claude-third", None);
+        third.dead = false;
+        third.archived = false;
+        let sessions = [first.clone(), second, third];
+
+        let error = fleet_resume_target(&sessions, "muxloomd-claude-first")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("muxloomd-claude-third"), "{error}");
+        assert!(error.contains("still live"), "{error}");
+
+        // A child whose resumed_to chain ends in a live session is reported as
+        // running rather than scheduled for a duplicate relaunch.
+        let master = fleet_row("muxloomd-claude-master", None);
+        let mut child_a = fleet_row("muxloomd-claude-child-a", Some("muxloomd-claude-master"));
+        child_a.resumed_to = Some("muxloomd-claude-child-b".into());
+        let mut child_b = fleet_row("muxloomd-claude-child-b", None);
+        child_b.dead = false;
+        child_b.archived = false;
+        let (plan, truncated) =
+            fleet_resume_plan(&[master, child_a, child_b], "muxloomd-claude-master");
+        assert!(!truncated);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].action, FleetMemberAction::Running);
+    }
+
+    #[test]
+    fn fleet_resume_caption_counts_out_of_scope_and_escapes_suggested_json() {
+        let mut outside = fleet_row("muxloomd-claude-outside", None);
+        outside.label = "fix \"quotes\"".into();
+        outside.path = "/tmp/dir \"with\" quotes".into();
+        outside.thread = Some("native-thread-1".into());
+        let outcomes = vec![FleetOutcome {
+            record: outside,
+            status: "out_of_scope",
+            resumed_with: None,
+            detail: Some("outside".into()),
+        }];
+        let caption =
+            fleet_resume_caption("muxloomd-claude-master", "coordinator", &outcomes, false);
+        assert!(caption.contains("out of scope 1"), "{caption}");
+        // The suggested call revives the muxloom record in place and stays valid JSON.
+        let suggestion = caption
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("resume with: launch_session "))
+            .expect("suggested launch_session line");
+        let parsed: Value = serde_json::from_str(suggestion).expect("valid JSON suggestion");
+        assert_eq!(parsed["resume_id"], "muxloomd-claude-outside");
+        assert_eq!(parsed["label"], "fix \"quotes\"");
+        assert_eq!(parsed["path"], "/tmp/dir \"with\" quotes");
     }
 
     #[test]

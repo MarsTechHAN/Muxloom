@@ -126,9 +126,9 @@ mod platform {
         daemon_protocol::{
             DATA_CHUNK_SIZE, DaemonHistoryMatch, DaemonHistorySearchHit, DaemonRequest,
             DaemonResponse, DaemonSession, DaemonThread, Frame, FrameKind,
-            HISTORY_SEARCH_CAPABILITY, INITIAL_STREAM_WINDOW, LINEAGE_CAPABILITY, OpenStream,
-            PARENT_ALERT_CAPABILITY, PROTOCOL_VERSION, ParentAlert, StreamOpened,
-            THREADS_CAPABILITY, Trigger, TriggerAction, stream,
+            HISTORY_SEARCH_CAPABILITY, INITIAL_STREAM_WINDOW, LINEAGE_CAPABILITY,
+            OPENCODE_THREADS_CAPABILITY, OpenStream, PARENT_ALERT_CAPABILITY, PROTOCOL_VERSION,
+            ParentAlert, StreamOpened, THREADS_CAPABILITY, Trigger, TriggerAction, stream,
         },
         keeper,
         model::{
@@ -3085,6 +3085,7 @@ mod platform {
                             LINEAGE_CAPABILITY.into(),
                             HISTORY_SEARCH_CAPABILITY.into(),
                             THREADS_CAPABILITY.into(),
+                            OPENCODE_THREADS_CAPABILITY.into(),
                         ],
                     },
                 )
@@ -3285,7 +3286,13 @@ mod platform {
                     first_prompt,
                 )?;
                 if let Some(prompt) = initial_prompt.as_deref() {
-                    queue_seed_prompt(state, &session_id, parent, prompt);
+                    let resolved_parent = session
+                        .metadata
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .parent
+                        .clone();
+                    queue_seed_prompt(state, &session_id, resolved_parent, prompt);
                 }
                 write_response(
                     writer,
@@ -4120,12 +4127,24 @@ mod platform {
         if looking.is_empty() {
             return;
         }
-        let since = looking
-            .iter()
-            .map(|(created_at, _)| *created_at)
-            .min()
-            .unwrap_or_default()
-            .saturating_sub(crate::native_history::START_GRACE_MS);
+        let has_seeded = looking.iter().any(|(_, session)| {
+            session
+                .native
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .seed
+                .is_some()
+        });
+        let since = if has_seeded {
+            0
+        } else {
+            looking
+                .iter()
+                .map(|(created_at, _)| *created_at)
+                .min()
+                .unwrap_or_default()
+                .saturating_sub(crate::native_history::START_GRACE_MS)
+        };
         let threads = crate::native_history::threads_for(kind, path, since);
         let now = now_ms();
         for (_, session) in &looking {
@@ -4435,14 +4454,7 @@ mod platform {
             .map(|parent| validate_session_id(&parent).map(|()| parent))
             .transpose()?
             .filter(|parent| *parent != session_id);
-        let path = if path == "~" {
-            crate::config::home_dir_option()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            path
-        };
+        let path = expand_home_path(&path);
         // A number already in use is a refusal or a revival, never a second
         // identity for one conversation. A running session holds its id
         // against a launch over it, and that is refused outright - shadowing
@@ -4532,11 +4544,31 @@ mod platform {
         // same runtime, same folder, and its command line names the very
         // conversation the record was reading - and repair the split as this
         // launch happens: children repointed, alias written on both records.
+        if let Some(wanted) = seed.as_deref()
+            && let Some(holder) = live_native_holder(state, &kind, &path, Some(wanted))
+            && holder != session_id
+        {
+            bail!(
+                "conversation {wanted} is already open in live session {holder}; \
+                 talk to it instead of resuming twice"
+            );
+        }
         let resumed_from: Option<DaemonSession> = match &resuming {
             Some(_) => None,
             None => archived_resume_match(state, &kind, &path, seed.as_deref()),
         };
         if let Some(previous) = &resumed_from {
+            if let Some(caller_id) = parent.as_deref()
+                && caller_is_restricted(state, caller_id)
+                && !session_owns_record(state, caller_id, previous)
+            {
+                bail!(
+                    "{} was not started by this session, and a session another agent started \
+                     brings back only its own. Ask the agent that started you to resume it, or \
+                     start a fresh session of your own.",
+                    previous.id
+                );
+            }
             if let Some(successor) = resumed_successor(state, previous) {
                 bail!(
                     "session {} was already resumed as {successor}, which is still live; \
@@ -4685,6 +4717,9 @@ mod platform {
             history_path: (!temporary).then(|| history_path.clone()),
             socket_path: keeper::socket_path_for(&state.paths.keepers, &session_id),
         };
+        let same_conversation = |record: &DaemonSession| {
+            seed.is_some() && (record.thread == seed || record.seed == seed)
+        };
         let mut metadata = DaemonSession {
             id: session_id.clone(),
             kind,
@@ -4698,12 +4733,21 @@ mod platform {
             pid: None,
             dead: false,
             archived: false,
-            // A revival in place keeps what the record knew: its last recap
-            // and the thread this very launch reopens. Without a native
-            // resume seed the conversation starts fresh, and the old thread
-            // belongs to the past.
-            recap: resuming.as_ref().and_then(|record| record.recap.clone()),
-            title: resuming.as_ref().and_then(|record| record.title.clone()),
+            // Carry recap and title across the same conversation (whether
+            // revived in place or reopened under a new id), or across a fresh
+            // in-place revival. Reviving in place onto a *different* native
+            // thread drops the old thread's recap/title/first_prompt so they
+            // never contradict the newly chosen conversation.
+            recap: carried
+                .filter(|record| {
+                    same_conversation(record) || (resuming.is_some() && seed.is_none())
+                })
+                .and_then(|record| record.recap.clone()),
+            title: carried
+                .filter(|record| {
+                    same_conversation(record) || (resuming.is_some() && seed.is_none())
+                })
+                .and_then(|record| record.title.clone()),
             // A launch told to reopen a conversation knows which one from
             // the start, and says so before the transcript has grown by a
             // byte. It used to wait for the matcher, which reads only what
@@ -4726,9 +4770,8 @@ mod platform {
             // told does the recorder fill this in from the first substantial
             // submission, which by then is whatever somebody said to the
             // session rather than what the session was opened with.
-            first_prompt: resuming
-                .as_ref()
-                .filter(|_| seed.is_some())
+            first_prompt: carried
+                .filter(|record| same_conversation(record))
                 .and_then(|record| record.first_prompt.clone())
                 .or(opening),
             working: false,
@@ -4753,7 +4796,7 @@ mod platform {
         // The record precedes the keeper so a crash between the two leaves a
         // session that can be retired, never a keeper nothing knows about.
         persist_session_metadata(&metadata_path, &metadata)?;
-        let (stream, status) = match start_keeper(state, &spec) {
+        let (mut stream, status) = match start_keeper(state, &spec) {
             Ok(connection) => connection,
             Err(error) => {
                 if resuming.is_some() {
@@ -4769,6 +4812,19 @@ mod platform {
                     remove_scratch_dir(&state.paths, &session_id);
                 } else {
                     let _ = fs::remove_file(&history_path);
+                }
+                return Err(error);
+            }
+        };
+        let keeper_stream = match stream.try_clone().context("failed to clone keeper stream") {
+            Ok(cloned) => cloned,
+            Err(error) => {
+                let _ = keeper::write_frame(&mut stream, keeper::frame::QUIT, &[]);
+                if resuming.is_none() {
+                    let _ = fs::remove_file(&metadata_path);
+                    if !temporary {
+                        let _ = fs::remove_file(&history_path);
+                    }
                 }
                 return Err(error);
             }
@@ -4794,11 +4850,7 @@ mod platform {
             .flatten();
         let session = Arc::new(ManagedSession {
             metadata: Mutex::new(metadata),
-            keeper: Mutex::new(
-                stream
-                    .try_clone()
-                    .context("failed to clone keeper stream")?,
-            ),
+            keeper: Mutex::new(keeper_stream),
             // This daemon has owned the PTY since before the child's first
             // byte, so whatever the screen comes to show is this session's
             // own. Nothing has been asked of it yet.
@@ -4849,6 +4901,29 @@ mod platform {
             columns: AtomicU16::new(columns.max(20)),
             rows: AtomicU16::new(rows.max(5)),
         });
+        struct KeeperRollback {
+            session: Option<Arc<ManagedSession>>,
+            fresh: bool,
+            temporary: bool,
+        }
+        impl Drop for KeeperRollback {
+            fn drop(&mut self) {
+                if let Some(session) = self.session.take() {
+                    let _ = session.keeper_frame(keeper::frame::QUIT, &[]);
+                    if self.fresh {
+                        let _ = fs::remove_file(&session.metadata_path);
+                        if !self.temporary {
+                            let _ = fs::remove_file(&session.history_path);
+                        }
+                    }
+                }
+            }
+        }
+        let mut keeper_rollback = KeeperRollback {
+            session: Some(Arc::clone(&session)),
+            fresh: resuming.is_none(),
+            temporary,
+        };
         if let Some(head) = replay {
             session.record_output_at(&head, 0);
         }
@@ -4858,6 +4933,7 @@ mod platform {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(session_id.clone(), Arc::clone(&session));
+        keeper_rollback.session = None;
         // The folder has a session that will end with it now, so it is no
         // longer a failed launch's to take back.
         if let Some(scratch_rollback) = scratch_rollback {
@@ -5099,6 +5175,152 @@ mod platform {
         Ok(Some(record))
     }
 
+    fn normalize_daemon_path(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() && path.starts_with('/') {
+            "/".into()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn expand_home_path(path: &str) -> String {
+        if path == "~" {
+            crate::config::home_dir_option()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .to_string_lossy()
+                .into_owned()
+        } else if let Some(rest) = path.strip_prefix("~/") {
+            crate::config::home_dir_option()
+                .map(|home| home.join(rest).to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string())
+        } else {
+            path.to_string()
+        }
+    }
+
+    fn live_native_holder(
+        state: &DaemonState,
+        kind: &str,
+        path: &str,
+        seed: Option<&str>,
+    ) -> Option<String> {
+        let wanted = seed?;
+        let normalized = normalize_daemon_path(path);
+        let live = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(Arc::clone)
+            .collect::<Vec<_>>();
+        live.into_iter().find_map(|session| {
+            if session.stopped() {
+                return None;
+            }
+            let metadata = session
+                .metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let matches_thread = metadata.thread.as_deref() == Some(wanted)
+                || metadata.seed.as_deref() == Some(wanted);
+            (metadata.kind == kind
+                && normalize_daemon_path(&metadata.path) == normalized
+                && matches_thread)
+                .then(|| metadata.id.clone())
+        })
+    }
+
+    fn caller_is_restricted(state: &DaemonState, caller_id: &str) -> bool {
+        let live = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(caller_id)
+            .map(Arc::clone);
+        if let Some(session) = live {
+            let metadata = session
+                .metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            return metadata.parent.is_some()
+                || metadata
+                    .powers
+                    .as_ref()
+                    .is_some_and(|powers| !powers.is_whole());
+        }
+        let persisted = state
+            .persisted_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(caller_id)
+            .map(Arc::clone);
+        if let Some(entry) = persisted {
+            let metadata = entry
+                .metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            return metadata.parent.is_some()
+                || metadata
+                    .powers
+                    .as_ref()
+                    .is_some_and(|powers| !powers.is_whole());
+        }
+        false
+    }
+
+    fn session_owns_record(state: &DaemonState, owner_id: &str, candidate: &DaemonSession) -> bool {
+        if candidate.id == owner_id {
+            return true;
+        }
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(candidate.id.clone());
+        let mut current = candidate.parent.clone();
+        for _ in 0..16 {
+            let Some(parent_id) = current else {
+                return false;
+            };
+            if parent_id == owner_id {
+                return true;
+            }
+            if !visited.insert(parent_id.clone()) {
+                return false;
+            }
+            let live = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&parent_id)
+                .map(Arc::clone);
+            if let Some(session) = live {
+                current = session
+                    .metadata
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .parent
+                    .clone();
+                continue;
+            }
+            let persisted = state
+                .persisted_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&parent_id)
+                .map(Arc::clone);
+            if let Some(entry) = persisted {
+                current = entry
+                    .metadata
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .parent
+                    .clone();
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
     /// The stopped record a new-id launch reopens: same runtime, same
     /// folder, and the command line names the very conversation the record
     /// was matched to - or, never matched, the one its own launch was told to
@@ -5111,6 +5333,7 @@ mod platform {
         seed: Option<&str>,
     ) -> Option<DaemonSession> {
         let wanted = seed?;
+        let normalized = normalize_daemon_path(path);
         // Which sessions there are is taken under the locks; what each of them
         // is is read after letting them go. A live session's snapshot draws its
         // screen, and the map it is held in is the one every other request goes
@@ -5147,7 +5370,9 @@ mod platform {
             // and skipping those is what left a reopen minting a fresh number
             // with the old one's fleet still hanging off it.
             .filter(|record| record.archived || record.dead)
-            .filter(|record| record.kind == kind && record.path == path)
+            .filter(|record| {
+                record.kind == kind && normalize_daemon_path(&record.path) == normalized
+            })
             .filter(|record| {
                 record.thread.as_deref() == Some(wanted) || record.seed.as_deref() == Some(wanted)
             })
@@ -5158,23 +5383,55 @@ mod platform {
 
     /// The live session an archived record's conversation already moved to,
     /// if any: resuming a record whose successor still runs would put one
-    /// conversation in two places at once.
+    /// conversation in two places at once. Walks multi-hop `resumed_to` chains.
     fn resumed_successor(state: &DaemonState, record: &DaemonSession) -> Option<String> {
-        let successor = record.resumed_to.as_deref()?;
-        // Lifted out from under the lock rather than read through it. That map
-        // is how every request on the daemon finds a session at all, so what is
-        // done while holding it is done in front of all of them.
-        let session = state
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(successor)
-            .map(Arc::clone)?;
-        // Then asked whether it still runs, rather than snapshotted. Taking a
-        // snapshot lays the session's screen out as text, which is most of
-        // what one costs and none of what a resume wants to know here -- and
-        // it was being paid for with the map held.
-        (!session.stopped()).then(|| successor.to_string())
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(record.id.clone());
+        let mut current = record.resumed_to.clone();
+        for _ in 0..16 {
+            let successor = current?;
+            if !visited.insert(successor.clone()) {
+                return None;
+            }
+            // Lifted out from under the lock rather than read through it. That
+            // map is how every request on the daemon finds a session at all, so
+            // what is done while holding it is done in front of all of them.
+            let live_entry = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&successor)
+                .map(Arc::clone);
+            if let Some(session) = live_entry {
+                if !session.stopped() {
+                    return Some(successor);
+                }
+                current = session
+                    .metadata
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .resumed_to
+                    .clone();
+                continue;
+            }
+            let persisted_entry = state
+                .persisted_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&successor)
+                .map(Arc::clone);
+            if let Some(entry) = persisted_entry {
+                current = entry
+                    .metadata
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .resumed_to
+                    .clone();
+                continue;
+            }
+            return None;
+        }
+        None
     }
 
     /// Record on the retired side where its conversation moved to, in both
@@ -11160,6 +11417,222 @@ mod platform {
                 "a refused revival took the record with it"
             );
             drop(running);
+        }
+
+        #[test]
+        fn multi_hop_resumed_successor_blocks_duplicate_revival() {
+            let state = test_state("multi-hop-successor");
+            let first = "muxloomd-terminal-hop-1";
+            let second = "muxloomd-terminal-hop-2";
+            let third = "muxloomd-terminal-hop-3";
+
+            let s1 = launch_session(
+                &state,
+                first.into(),
+                "terminal".into(),
+                "/tmp".into(),
+                "hop".into(),
+                false,
+                "/bin/cat".into(),
+                vec![],
+                vec![],
+                100,
+                80,
+                24,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            s1.archive().unwrap();
+            let mut r1 = s1.snapshot();
+            r1.dead = true;
+            r1.pid = None;
+            r1.resumed_to = Some(second.into());
+
+            let s2 = launch_session(
+                &state,
+                second.into(),
+                "terminal".into(),
+                "/tmp".into(),
+                "hop".into(),
+                false,
+                "/bin/cat".into(),
+                vec![],
+                vec![],
+                200,
+                80,
+                24,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            s2.archive().unwrap();
+            let mut r2 = s2.snapshot();
+            r2.dead = true;
+            r2.pid = None;
+            r2.resumed_to = Some(third.into());
+
+            let s3 = launch_session(
+                &state,
+                third.into(),
+                "terminal".into(),
+                "/tmp".into(),
+                "hop".into(),
+                false,
+                "/bin/cat".into(),
+                vec![],
+                vec![],
+                300,
+                80,
+                24,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+            // Persist r1 and r2 as archived records pointing A -> B -> C (live).
+            let next = test_state("multi-hop-successor-check");
+            persist_session_metadata(&next.paths.sessions.join(format!("{first}.json")), &r1)
+                .unwrap();
+            fs::write(next.paths.history.join(format!("{first}.ansi")), b"").unwrap();
+            persist_session_metadata(&next.paths.sessions.join(format!("{second}.json")), &r2)
+                .unwrap();
+            fs::write(next.paths.history.join(format!("{second}.ansi")), b"").unwrap();
+            let restarted = Arc::new(DaemonState::new(next.paths.clone(), KeeperMode::InProcess));
+            restarted
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(third.into(), Arc::clone(&s3));
+
+            assert_eq!(resumed_successor(&restarted, &r1).as_deref(), Some(third));
+            let _ = s3.archive();
+        }
+
+        #[test]
+        fn live_native_holder_refuses_concurrent_resume_of_same_thread() {
+            let state = test_state("live-native-holder");
+            let first = launch_session(
+                &state,
+                "muxloomd-claude-live-1".into(),
+                "claude".into(),
+                "/tmp".into(),
+                "one".into(),
+                false,
+                "/bin/cat".into(),
+                vec!["--resume".into(), "native-uuid-42".into()],
+                vec![],
+                100,
+                80,
+                24,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+            let err = match launch_session(
+                &state,
+                "muxloomd-claude-live-2".into(),
+                "claude".into(),
+                "/tmp/".into(),
+                "two".into(),
+                false,
+                "/bin/cat".into(),
+                vec!["--resume".into(), "native-uuid-42".into()],
+                vec![],
+                200,
+                80,
+                24,
+                None,
+                None,
+                None,
+            ) {
+                Ok(_) => panic!("second concurrent resume of live native thread must fail"),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(err.contains("already open in live session"), "{err}");
+            assert!(err.contains("muxloomd-claude-live-1"), "{err}");
+            let _ = first.archive();
+        }
+
+        #[test]
+        fn restricted_subagent_cannot_hijack_stranger_archived_session_via_native_resume_id() {
+            let state = test_state("restricted-native-resume");
+            // Stranger's archived session holding native thread `native-stranger-1`.
+            let stranger = launch_session(
+                &state,
+                "muxloomd-claude-stranger-1".into(),
+                "claude".into(),
+                "/tmp".into(),
+                "stranger".into(),
+                false,
+                "/bin/cat".into(),
+                vec!["--resume".into(), "native-stranger-1".into()],
+                vec![],
+                100,
+                80,
+                24,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            stranger.archive().unwrap();
+
+            // A restricted subagent started by another parent.
+            let subagent = launch_session(
+                &state,
+                "muxloomd-claude-subagent-1".into(),
+                "claude".into(),
+                "/tmp".into(),
+                "subagent".into(),
+                false,
+                "/bin/cat".into(),
+                vec![],
+                vec![],
+                200,
+                80,
+                24,
+                Some("muxloomd-claude-boss-1".into()),
+                Some(crate::model::Powers {
+                    reach: crate::model::Reach::Parent,
+                    launches: vec![AgentKind::Claude],
+                    may_reach_person: false,
+                }),
+                None,
+            )
+            .unwrap();
+
+            let err = match launch_session(
+                &state,
+                "muxloomd-claude-hijack-1".into(),
+                "claude".into(),
+                "/tmp".into(),
+                "hijack".into(),
+                false,
+                "/bin/cat".into(),
+                vec!["--resume".into(), "native-stranger-1".into()],
+                vec![],
+                300,
+                80,
+                24,
+                Some("muxloomd-claude-subagent-1".into()),
+                Some(crate::model::Powers {
+                    reach: crate::model::Reach::Parent,
+                    launches: vec![AgentKind::Claude],
+                    may_reach_person: false,
+                }),
+                None,
+            ) {
+                Ok(_) => panic!("restricted subagent must not hijack stranger archived session"),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(err.contains("was not started by this session"), "{err}");
+            let _ = subagent.archive();
         }
 
         #[test]

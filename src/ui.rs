@@ -4050,9 +4050,9 @@ fn draw_resume_modal(frame: &mut Frame<'_>, form: &ResumeForm, outer: Rect) {
         );
     }
 
-    let available = inner.height.saturating_sub(4) as usize;
+    let list_rows = search_y.saturating_sub(inner.y + 2) as usize;
     let selected_candidate = form.selected.saturating_sub(1);
-    let start = selected_candidate.saturating_sub(available.saturating_sub(4));
+    let start = selected_candidate.saturating_sub(list_rows.saturating_sub(4));
     let mut y = inner.y + 2;
     let last_y = search_y;
     for (index, candidate) in form.candidates.iter().enumerate().skip(start) {

@@ -738,6 +738,12 @@ pub(crate) fn relayed_caller(arguments: &Value) -> Option<String> {
 /// Where a relayed launch carries the grant it was already cut down to.
 const POWERS_ARGUMENT: &str = "_muxloom_powers";
 
+/// Where a relayed launch carries the calling session's own powers, so a
+/// controller-side fleet resume weighs the record's true kind and every child's
+/// kind against what the caller actually holds rather than the controller's own
+/// unrestricted process.
+const OWN_POWERS_ARGUMENT: &str = "_muxloom_own_powers";
+
 /// Write the grant into a call about to leave for the controller.
 ///
 /// A launch aimed at another machine is still this session's launch, and what
@@ -748,6 +754,15 @@ const POWERS_ARGUMENT: &str = "_muxloom_powers";
 pub(crate) fn stamp_powers(arguments: &mut Value, powers: &Powers) {
     if let (Some(object), Ok(value)) = (arguments.as_object_mut(), serde_json::to_value(powers)) {
         object.insert(POWERS_ARGUMENT.into(), value);
+    }
+}
+
+/// Write the calling session's own powers into a relayed launch so fleet
+/// resumes on the controller side cannot exceed what the caller itself holds.
+#[cfg(unix)]
+pub(crate) fn stamp_own_powers(arguments: &mut Value, powers: &Powers) {
+    if let (Some(object), Ok(value)) = (arguments.as_object_mut(), serde_json::to_value(powers)) {
+        object.insert(OWN_POWERS_ARGUMENT.into(), value);
     }
 }
 
@@ -764,6 +779,29 @@ pub(crate) fn relayed_powers(arguments: &Value) -> Option<Powers> {
         .get(POWERS_ARGUMENT)
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok())
+}
+
+/// The calling session's own powers carried on a relayed launch, if any.
+///
+/// Trusted on the same terms as `relayed_powers`: never consulted inside a
+/// session whose own environment already answers the question.
+pub(crate) fn relayed_own_powers(arguments: &Value) -> Option<Powers> {
+    if session_env("MUXLOOM_SESSION_ID").is_some() {
+        return None;
+    }
+    arguments
+        .get(OWN_POWERS_ARGUMENT)
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
+/// Whether `target` is `owner` itself or descends from `owner` in `lineage`.
+pub(crate) fn owns_in_lineage(
+    lineage: &[(String, Option<String>)],
+    owner: &str,
+    target: &str,
+) -> bool {
+    target == owner || descends_from(lineage, target, &[owner.to_string()])
 }
 
 /// Where a launch asked for on the daemon surface may actually run: the
@@ -1592,5 +1630,24 @@ mod tests {
             assert!(error.contains(outside), "{error}");
             assert!(error.contains("message_agent"), "{error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relayed_own_powers_roundtrips_only_when_environment_is_unset() {
+        let _lock = test_env::lock();
+        let _nobody = test_env::nobody();
+        let narrow = Powers {
+            reach: Reach::Parent,
+            launches: vec![AgentKind::Claude],
+            may_reach_person: false,
+        };
+        let mut relayed = json!({ "kind": "claude", "resume_id": "muxloomd-codex-1" });
+        stamp_own_powers(&mut relayed, &narrow);
+        assert_eq!(relayed_own_powers(&relayed), Some(narrow.clone()));
+        assert_eq!(relayed_own_powers(&json!({})), None);
+
+        let _inside = EnvScope::set("MUXLOOM_SESSION_ID", Some("muxloomd-claude-local"));
+        assert_eq!(relayed_own_powers(&relayed), None);
     }
 }

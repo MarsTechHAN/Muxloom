@@ -534,6 +534,9 @@ struct ForcedUpdate {
     resumes: Vec<PendingResume>,
     /// Sessions whose archive/kill acknowledgement is still pending.
     pending_acks: usize,
+    /// Exact folders whose `ScanResumes` replies this forced update is waiting
+    /// on, so unrelated resume scans on the same target are never consumed.
+    awaited_paths: HashSet<String>,
     terminals_archived: usize,
     /// Whether the negotiated handover already failed once and the outright
     /// daemon restart was ordered. One escalation, then give up loudly.
@@ -2008,6 +2011,9 @@ pub struct App {
     /// archived-resume path can find them, and the next sync links the record to
     /// whatever session resumed it.
     restored: HashSet<(String, String)>,
+    /// Most recent backup-restored session awaiting its launch confirmation,
+    /// so a failed launch restores its recoverability instead of hiding it.
+    pending_restored_launch: Option<(String, String)>,
     top_up_count: u8,
     last_top_up: Option<Instant>,
     notifications: Vec<String>,
@@ -2193,6 +2199,7 @@ impl App {
             recovery_scans: HashMap::new(),
             restoring: HashSet::new(),
             restored: HashSet::new(),
+            pending_restored_launch: None,
             top_up_count: 0,
             last_top_up: None,
             notifications: Vec::new(),
@@ -2553,6 +2560,7 @@ impl App {
             deadline: Instant::now() + FORCED_PHASE_TIMEOUT,
             resumes,
             pending_acks,
+            awaited_paths: HashSet::new(),
             terminals_archived,
             escalated: false,
         };
@@ -2601,6 +2609,7 @@ impl App {
             .collect();
         paths.sort();
         paths.dedup();
+        update.awaited_paths = paths.iter().cloned().collect();
         update.pending_acks = paths.len();
         if paths.is_empty() {
             self.finish_forced_update(target_id);
@@ -2617,6 +2626,49 @@ impl App {
         }
     }
 
+    fn dispatch_forced_resumes(
+        &mut self,
+        target: &Target,
+        launches: Vec<(PendingResume, Option<String>)>,
+    ) {
+        for (pending, resume_id) in launches {
+            let command = self.config.command_for(&target.id, pending.kind).clone();
+            let environment = self.config.environment_for(&target.id).unwrap_or_default();
+            // A daemon record comes back as itself; only a legacy tmux
+            // session has to be a new launch, with the old entry then
+            // removed or kept as the setting says.
+            let in_place = is_daemon_session_id(&pending.session_id);
+            let request = LaunchRequest {
+                target: target.clone(),
+                kind: pending.kind,
+                path: pending.path,
+                label: pending.label,
+                temporary: false,
+                resume_id,
+                revive: in_place.then(|| pending.session_id.clone()),
+                initial_prompt: None,
+                // A person at the dashboard is nobody's subagent.
+                parent: None,
+                powers: None,
+            };
+            let remove_archive_session_id =
+                (!in_place && self.state.remove_archive_after_resume).then_some(pending.session_id);
+            if self
+                .worker
+                .requests
+                .send(Request::Launch {
+                    request: Box::new(request),
+                    command,
+                    environment,
+                    remove_archive_session_id,
+                })
+                .is_ok()
+            {
+                self.busy_operations += 1;
+            }
+        }
+    }
+
     /// Resume candidates for one folder arrived during a forced update.
     /// Newest transcripts map onto the newest archived sessions of the same
     /// kind; consumes the event when a forced update owns it.
@@ -2630,6 +2682,13 @@ impl App {
             return false;
         };
         if update.phase != ForcedPhase::Resuming {
+            return false;
+        }
+        if !update.awaited_paths.is_empty() {
+            if !update.awaited_paths.remove(path) {
+                return false;
+            }
+        } else if !update.resumes.iter().any(|pending| pending.path == path) {
             return false;
         }
         update.pending_acks = update.pending_acks.saturating_sub(1);
@@ -2677,42 +2736,7 @@ impl App {
         update.resumes = remaining;
         let target = update.target.clone();
         let done = update.pending_acks == 0;
-        for (pending, resume_id) in launches {
-            let command = self.config.command_for(&target.id, pending.kind).clone();
-            let environment = self.config.environment_for(&target.id).unwrap_or_default();
-            // A daemon record comes back as itself; only a legacy tmux
-            // session has to be a new launch, with the old entry then
-            // removed or kept as the setting says.
-            let in_place = is_daemon_session_id(&pending.session_id);
-            let request = LaunchRequest {
-                target: target.clone(),
-                kind: pending.kind,
-                path: pending.path,
-                label: pending.label,
-                temporary: false,
-                resume_id,
-                revive: in_place.then(|| pending.session_id.clone()),
-                initial_prompt: None,
-                // A person at the dashboard is nobody's subagent.
-                parent: None,
-                powers: None,
-            };
-            let remove_archive_session_id =
-                (!in_place && self.state.remove_archive_after_resume).then_some(pending.session_id);
-            if self
-                .worker
-                .requests
-                .send(Request::Launch {
-                    request: Box::new(request),
-                    command,
-                    environment,
-                    remove_archive_session_id,
-                })
-                .is_ok()
-            {
-                self.busy_operations += 1;
-            }
-        }
+        self.dispatch_forced_resumes(&target, launches);
         if done {
             self.finish_forced_update(target_id);
         }
@@ -5584,7 +5608,7 @@ impl App {
                 let launched_available = launched.as_ref().is_some_and(|(_, session_id, _)| {
                     self.sessions
                         .iter()
-                        .any(|session| session.id == *session_id)
+                        .any(|session| session.id == *session_id && !session.dead)
                 });
                 if let Some((_, session_id, _)) = launched.filter(|_| launched_available) {
                     if let Some(target_index) = self
@@ -5808,6 +5832,13 @@ impl App {
                 self.busy_operations = self.busy_operations.saturating_sub(1);
                 match result {
                     Ok(session_id) => {
+                        if self
+                            .pending_restored_launch
+                            .as_ref()
+                            .is_some_and(|(pending_target, _)| pending_target == &target_id)
+                        {
+                            self.pending_restored_launch = None;
+                        }
                         let legacy_tmux = session_id.starts_with("muxloom-");
                         self.selected_sessions_by_target
                             .insert(target_id.clone(), session_id.clone());
@@ -5843,7 +5874,19 @@ impl App {
                         }
                         self.refresh_target(&target_id);
                     }
-                    Err(error) => self.set_error(format!("Launch failed: {}", short_error(&error))),
+                    Err(error) => {
+                        if let Some((pending_target, pending_session)) =
+                            self.pending_restored_launch.take()
+                        {
+                            if pending_target == target_id {
+                                self.restored.remove(&(pending_target, pending_session));
+                            } else {
+                                self.pending_restored_launch =
+                                    Some((pending_target, pending_session));
+                            }
+                        }
+                        self.set_error(format!("Launch failed: {}", short_error(&error)));
+                    }
                 }
             }
             Event::Installed {
@@ -6155,10 +6198,15 @@ impl App {
                                 // has typed into somebody else's conversation, so
                                 // hand them the list instead.
                                 let note = archived_resume_note(&pending, of_kind.len());
+                                let initial_selected = candidates
+                                    .iter()
+                                    .position(|candidate| candidate.kind == pending.launch.kind)
+                                    .map(|index| index + 1)
+                                    .unwrap_or(1);
                                 self.modal = Some(Modal::Resume(ResumeForm {
                                     launch: pending.launch,
                                     candidates,
-                                    selected: 1,
+                                    selected: initial_selected,
                                     loading: false,
                                     error: Some(note),
                                     revive: in_place.then_some(pending.source_session_id),
@@ -6660,13 +6708,17 @@ impl App {
                                 // no record under it any more, and a launch
                                 // that asks for it writes the conversation
                                 // back where it was listed from.
-                                let revive =
-                                    is_daemon_session_id(&session_id).then(|| session_id.clone());
-                                self.submit_launch(
+                                let in_place = is_daemon_session_id(&session_id);
+                                let revive = in_place.then(|| session_id.clone());
+                                let remove_archive = (!in_place
+                                    && self.state.remove_archive_after_resume)
+                                    .then(|| session_id.clone());
+                                self.pending_restored_launch = Some(key.clone());
+                                self.confirm_or_submit_launch_with_archive(
                                     launch,
                                     Some(restored.resume_id),
                                     None,
-                                    None,
+                                    remove_archive,
                                     revive,
                                 );
                                 self.status_message = match restored.placed {
@@ -11853,12 +11905,26 @@ impl App {
                         form.history_hits.clear();
                         form.history_selected = 0;
                         self.modal = Some(Modal::Resume(form));
+                    } else if form.revive.is_some() {
+                        self.modal = None;
                     } else {
                         self.modal = Some(Modal::Launch(form.launch));
                     }
                 }
                 KeyCode::Left if !form.history_active() => {
-                    self.modal = Some(Modal::Launch(form.launch))
+                    if form.revive.is_some() {
+                        self.modal = None;
+                    } else {
+                        self.modal = Some(Modal::Launch(form.launch));
+                    }
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    form.query.clear();
+                    form.searched_query.clear();
+                    form.history_hits.clear();
+                    form.history_selected = 0;
+                    form.search_edited_at = None;
+                    self.modal = Some(Modal::Resume(form));
                 }
                 KeyCode::Backspace => {
                     form.query.pop();
@@ -11919,9 +11985,9 @@ impl App {
                     }
                 }
                 KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
                 {
                     form.query.push(character);
                     form.search_edited_at = Some(Instant::now());
@@ -13888,7 +13954,7 @@ fn history_reference_prompt(launch: &LaunchForm, candidate: &ResumeCandidate) ->
         prompt.push_str(&format!(" Session recap: {recap}"));
     }
     if let Some(last) = candidate.last_message.as_deref() {
-        prompt.push_str(&format!(" Most recent user request: {last}"));
+        prompt.push_str(&format!(" Most recent message: {last}"));
     }
     prompt.push_str(
         " Preserve relevant decisions and completed work, verify the current workspace state, then continue the unfinished task.",
@@ -18022,6 +18088,7 @@ mod tests {
                     pending("muxloomd-claude-quiet-1-2", None),
                 ],
                 pending_acks: 1,
+                awaited_paths: ["/work/project".into()].into_iter().collect(),
                 terminals_archived: 0,
                 escalated: false,
             },
@@ -22559,10 +22626,12 @@ mod tests {
         app.backup_root = root.clone();
         app.targets[0].probe.set(AgentKind::Codex, true);
 
-        // The machine answers the scan with nothing at all.
+        // The machine answers the scan with nothing at all (Codex is installed).
+        let mut codex_probe = Probe::default();
+        codex_probe.set(AgentKind::Codex, true);
         app.handle_worker_event(Event::Scanned {
             target_id: "local".into(),
-            result: Ok((Probe::default(), Vec::new())),
+            result: Ok((codex_probe, Vec::new())),
         });
         assert_eq!(app.sessions.len(), 1, "backed-up history must be listed");
         let listed = app.sessions[0].clone();
@@ -24062,5 +24131,97 @@ mod tests {
 
         assert!(!app.attached_scrollback_can_move(true));
         assert!(!app.attached_scrollback_can_move(false));
+    }
+
+    #[test]
+    fn pending_launch_selection_waits_until_revived_session_is_live() {
+        let mut app = ux_test_app(vec![Target::local()]);
+        let mut archived = archived_codex_session("muxloomd-codex-revived");
+        archived.dead = true;
+        app.pending_launch_selection = Some(("local".into(), "muxloomd-codex-revived".into(), 0));
+
+        // An in-flight refresh that still sees the archived record as dead
+        // must not consume `pending_launch_selection`.
+        app.handle_worker_event(Event::Scanned {
+            target_id: "local".into(),
+            result: Ok((crate::model::Probe::default(), vec![archived.clone()])),
+        });
+        assert!(
+            app.pending_launch_selection.is_some(),
+            "stale dead record must not clear pending_launch_selection"
+        );
+
+        // Once the real refresh reports it live, selection & focus land on it.
+        archived.dead = false;
+        app.handle_worker_event(Event::Scanned {
+            target_id: "local".into(),
+            result: Ok((crate::model::Probe::default(), vec![archived])),
+        });
+        assert!(app.pending_launch_selection.is_none());
+        assert_eq!(
+            app.selected_session_id.as_deref(),
+            Some("muxloomd-codex-revived")
+        );
+    }
+
+    #[test]
+    fn forced_update_ignores_unrelated_folder_resume_scans() {
+        let mut app = ux_test_app(vec![Target::local()]);
+        app.forced_updates.insert(
+            "local".into(),
+            ForcedUpdate {
+                target: Target::local(),
+                phase: ForcedPhase::Resuming,
+                deadline: Instant::now() + Duration::from_secs(60),
+                resumes: vec![PendingResume {
+                    session_id: "muxloom-codex-legacy".into(),
+                    kind: AgentKind::Codex,
+                    path: "/work/a".into(),
+                    label: "a".into(),
+                    thread: None,
+                }],
+                pending_acks: 1,
+                awaited_paths: ["/work/a".into()].into_iter().collect(),
+                terminals_archived: 0,
+                escalated: false,
+            },
+        );
+        assert!(
+            !app.forced_update_handle_resumes("local", "/work/unrelated", &Ok(Vec::new())),
+            "unrelated folder scan must not be consumed"
+        );
+        assert_eq!(app.forced_updates.get("local").unwrap().pending_acks, 1);
+    }
+
+    #[test]
+    fn resume_modal_for_revive_closes_on_esc_and_selects_matching_kind() {
+        let mut app = ux_test_app(vec![Target::local()]);
+        let launch = LaunchForm {
+            target: Target::local(),
+            kind: AgentKind::Codex,
+            path: "/work".into(),
+            label: "work".into(),
+            temporary: false,
+            field: LaunchField::Kind,
+        };
+        app.modal = Some(Modal::Resume(ResumeForm {
+            launch,
+            candidates: Vec::new(),
+            selected: 1,
+            loading: false,
+            error: None,
+            revive: Some("muxloomd-codex-1".into()),
+            query: String::new(),
+            history_hits: Vec::new(),
+            history_selected: 0,
+            searched_query: String::new(),
+            search_edited_at: None,
+            history_loading: false,
+        }));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            app.modal.is_none(),
+            "Esc in archived-session Resume modal should close instead of opening Launch"
+        );
     }
 }

@@ -153,7 +153,8 @@ pub fn resumable(kind: AgentKind, cwd: &str, limit: usize) -> Vec<NativeThread> 
         AgentKind::Pi => pi_threads(&home.join(".pi").join("agent").join("sessions"), cwd, 0),
         AgentKind::Codex => codex_resumable(&home.join(".codex"), cwd, limit),
         AgentKind::Agy => agy_threads(&home.join(".gemini").join("antigravity-cli"), cwd, 0),
-        AgentKind::OpenCode | AgentKind::Terminal => Vec::new(),
+        AgentKind::OpenCode => opencode_threads(cwd, 0),
+        AgentKind::Terminal => Vec::new(),
     };
     threads.sort_by_key(|thread| Reverse(thread.updated_at));
     threads.truncate(limit);
@@ -173,7 +174,7 @@ fn codex_resumable(codex_home: &Path, cwd: &str, limit: usize) -> Vec<NativeThre
     // began, and walking the days newest first would reach it last. Telling
     // the order costs a stat per file, which is nothing beside opening one.
     let mut files: Vec<(PathBuf, u64)> = Vec::new();
-    for day in codex_day_folders(&codex_home.join("sessions"), 0) {
+    for day in codex_day_folders(&codex_home.join("sessions")) {
         let Ok(entries) = fs::read_dir(&day) else {
             continue;
         };
@@ -195,7 +196,7 @@ fn codex_resumable(codex_home: &Path, cwd: &str, limit: usize) -> Vec<NativeThre
         .into_iter()
         .take(CODEX_LISTING_OPENS)
         .filter_map(|(path, updated_at)| codex_thread(&path, updated_at, &names))
-        .filter(|thread| thread.cwd == cwd)
+        .filter(|thread| same_cwd(&thread.cwd, &cwd))
         .take(limit)
         .collect()
 }
@@ -203,6 +204,19 @@ fn codex_resumable(codex_home: &Path, cwd: &str, limit: usize) -> Vec<NativeThre
 /// Read one conversation that is already spoken for. A session that knows which
 /// one is its own never rescans the folder for it.
 pub fn reread(kind: AgentKind, path: &Path, id: &str) -> Option<NativeThread> {
+    if kind == AgentKind::Agy {
+        let root = crate::config::home_dir_option()?
+            .join(".gemini")
+            .join("antigravity-cli");
+        let index = agy_history_index(&root.join("history.jsonl"));
+        let entry = index.get(id);
+        let file_updated = last_written(path).unwrap_or(0);
+        let updated_at = file_updated.max(entry.map(|entry| entry.updated_at).unwrap_or(0));
+        if updated_at == 0 && entry.is_none() {
+            return None;
+        }
+        return agy_thread_with_entry(path, id, updated_at, entry);
+    }
     let updated_at = last_written(path)?;
     match kind {
         AgentKind::Claude => claude_thread(path, updated_at),
@@ -216,26 +230,55 @@ pub fn reread(kind: AgentKind, path: &Path, id: &str) -> Option<NativeThread> {
         AgentKind::OpenCode => opencode_snapshot()
             .into_iter()
             .find(|thread| thread.id == id),
-        AgentKind::Agy => {
-            let root = crate::config::home_dir_option()?
-                .join(".gemini")
-                .join("antigravity-cli");
-            agy_thread(&root, path, id, updated_at)
-        }
-        AgentKind::Terminal => None,
+        AgentKind::Agy | AgentKind::Terminal => None,
     }
 }
 
 /// The thread a launch was told to reopen, read out of the command line the
 /// daemon is about to run: `claude --resume <id>`, `codex resume <id>`,
-/// `pi --session <id>`, `opencode --session <id>`.
+/// `pi --session <id>`, `opencode --session <id>`, `agy --resume <id>`.
 pub fn resume_seed(kind: AgentKind, args: &[String]) -> Option<String> {
+    if kind == AgentKind::Codex {
+        let pos = args.iter().position(|argument| argument == "resume")?;
+        let mut index = pos + 1;
+        while let Some(token) = args.get(index) {
+            if token == "--" {
+                let id = args.get(index + 1)?;
+                return (!id.is_empty()).then(|| id.clone());
+            }
+            if !token.starts_with('-') {
+                return (!token.is_empty()).then(|| token.clone());
+            }
+            // Value-taking Codex flags placed after `resume` (when not using `=`).
+            let takes_value = !token.contains('=')
+                && matches!(
+                    token.as_str(),
+                    "-m" | "--model"
+                        | "-c"
+                        | "--config"
+                        | "-p"
+                        | "--profile"
+                        | "-s"
+                        | "--sandbox"
+                        | "-a"
+                        | "--ask-for-approval"
+                        | "-C"
+                        | "--cd"
+                        | "--add-dir"
+                        | "-i"
+                        | "--image"
+                        | "--oss"
+                );
+            index += if takes_value { 2 } else { 1 };
+        }
+        return None;
+    }
     let flags: &[&str] = match kind {
-        AgentKind::Claude => &["--resume"],
-        AgentKind::Codex => &["resume"],
-        AgentKind::Pi | AgentKind::OpenCode => &["--session"],
+        AgentKind::Claude => &["--resume", "-r"],
+        AgentKind::Pi => &["--session"],
+        AgentKind::OpenCode => &["--session", "-s"],
         AgentKind::Agy => &["--resume", "--conversation", "-r"],
-        AgentKind::Terminal => return None,
+        AgentKind::Codex | AgentKind::Terminal => return None,
     };
     for (index, argument) in args.iter().enumerate() {
         for flag in flags {
@@ -373,7 +416,13 @@ pub fn assign_threads(sessions: &[SessionFacts], threads: &[NativeThread]) -> Ve
         let Some(seed) = session.seed.as_deref() else {
             continue;
         };
-        if let Some(found) = newest_descendant(threads, seed, &taken, &session.abandoned) {
+        if let Some(found) = newest_descendant(
+            threads,
+            seed,
+            session.created_at,
+            &taken,
+            &session.abandoned,
+        ) {
             picks[index] = Some(found);
             taken[found] = true;
         }
@@ -449,7 +498,10 @@ pub fn assign_threads(sessions: &[SessionFacts], threads: &[NativeThread]) -> Ve
     // only told apart by which transcript appeared closest to which launch.
     let mut pairings = Vec::new();
     for (index, session) in sessions.iter().enumerate() {
-        if picks[index].is_some() {
+        // A session told to reopen a specific conversation must never fall back
+        // to timing and steal a sibling's brand-new thread while its own seed
+        // is untouched or not yet visible.
+        if picks[index].is_some() || session.seed.is_some() {
             continue;
         }
         for (thread_index, thread) in threads.iter().enumerate() {
@@ -532,10 +584,13 @@ pub fn first_text_agreement(prompt: Option<&str>, recorded: Option<&str>) -> Fir
 
 /// The furthest fork descended from `seed`, or `seed` itself. Codex opens a
 /// new rollout when it resumes one, so the thread a session was told to reopen
-/// is an ancestor of the thread it is now writing.
+/// is an ancestor of the thread it is now writing. A fork is only accepted if
+/// it could have been started by this launch (not an older archived fork from
+/// an earlier session).
 fn newest_descendant(
     threads: &[NativeThread],
     seed: &str,
+    session_created_at: u64,
     taken: &[bool],
     abandoned: &[String],
 ) -> Option<usize> {
@@ -556,7 +611,12 @@ fn newest_descendant(
         .iter()
         .enumerate()
         .filter(|(index, thread)| {
-            !taken[*index] && family.contains(&thread.id) && !abandoned.contains(&thread.id)
+            !taken[*index]
+                && family.contains(&thread.id)
+                && !abandoned.contains(&thread.id)
+                && (thread.id == seed
+                    || thread.started_at == 0
+                    || thread.started_at.saturating_add(START_GRACE_MS) >= session_created_at)
         })
         .max_by_key(|(_, thread)| (thread.started_at, thread.updated_at))
         .map(|(index, _)| index)
@@ -661,11 +721,24 @@ pub fn claude_legacy_title(value: &Value) -> Option<&str> {
 
 fn claude_threads(projects: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
     let cwd = normalize_path(cwd);
-    let folder = projects.join(claude_project_slug(&cwd));
-    recent_files(&folder, since)
+    let mut slugs = vec![claude_project_slug(&cwd)];
+    if let Ok(canonical) = fs::canonicalize(&cwd) {
+        let canonical_str = normalize_path(&canonical.to_string_lossy());
+        let canonical_slug = claude_project_slug(&canonical_str);
+        if !slugs.contains(&canonical_slug) {
+            slugs.push(canonical_slug);
+        }
+    }
+    let mut files = Vec::new();
+    for slug in slugs {
+        files.extend(recent_files(&projects.join(slug), since));
+    }
+    files.sort_by_key(|(_, updated_at)| Reverse(*updated_at));
+    files.truncate(MAX_SCANNED);
+    files
         .into_iter()
         .filter_map(|(path, updated_at)| claude_thread(&path, updated_at))
-        .filter(|thread| thread.cwd == cwd)
+        .filter(|thread| same_cwd(&thread.cwd, &cwd))
         .collect()
 }
 
@@ -673,7 +746,7 @@ fn claude_threads(projects: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
 /// that is not a letter or a digit replaced by a dash. That is lossy - two
 /// folders can produce one name - so this only says where to look, and what
 /// the transcript itself says about its cwd decides.
-fn claude_project_slug(cwd: &str) -> String {
+pub(crate) fn claude_project_slug(cwd: &str) -> String {
     cwd.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() {
@@ -804,7 +877,10 @@ fn codex_threads(codex_home: &Path, cwd: &str, since: u64) -> Vec<NativeThread> 
     let cwd = normalize_path(cwd);
     let names = codex_names(codex_home);
     let mut files = Vec::new();
-    for day in codex_day_folders(&codex_home.join("sessions"), since) {
+    // Walk all day folders rather than filtering by directory mtime: resuming
+    // an older conversation appends to a rollout inside the day folder it began
+    // in, updating the file's mtime without touching the folder's own mtime.
+    for day in codex_day_folders(&codex_home.join("sessions")) {
         files.extend(recent_files(&day, since));
     }
     files.sort_by_key(|(_, updated_at)| Reverse(*updated_at));
@@ -812,23 +888,17 @@ fn codex_threads(codex_home: &Path, cwd: &str, since: u64) -> Vec<NativeThread> 
     files
         .into_iter()
         .filter_map(|(path, updated_at)| codex_thread(&path, updated_at, &names))
-        .filter(|thread| thread.cwd == cwd)
+        .filter(|thread| same_cwd(&thread.cwd, &cwd))
         .collect()
 }
 
-/// Codex files its rollouts under `sessions/<year>/<month>/<day>`. Creating
-/// one stamps the day folder it lands in, so a day untouched since `since`
-/// cannot hold a thread that started then - but a year or a month folder is
-/// only stamped when the folder below it is made, so the day is the only level
-/// worth testing.
-fn codex_day_folders(sessions: &Path, since: u64) -> Vec<PathBuf> {
+/// Codex files its rollouts under `sessions/<year>/<month>/<day>`.
+fn codex_day_folders(sessions: &Path) -> Vec<PathBuf> {
     let mut days = Vec::new();
     for year in sub_folders(sessions) {
         for month in sub_folders(&year) {
             for day in sub_folders(&month) {
-                if last_written(&day).is_some_and(|stamped| stamped >= since) {
-                    days.push(day);
-                }
+                days.push(day);
             }
         }
     }
@@ -953,9 +1023,9 @@ fn agy_threads(root: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
     let cwd = normalize_path(cwd);
     let index = agy_history_index(&root.join("history.jsonl"));
     let brain = root.join("brain");
-    let mut threads = Vec::new();
+    let mut candidates = Vec::new();
     for (id, entry) in index {
-        if entry.cwd != cwd {
+        if !same_cwd(&entry.cwd, &cwd) {
             continue;
         }
         let path = brain
@@ -968,16 +1038,16 @@ fn agy_threads(root: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
         if updated_at < since {
             continue;
         }
-        if let Some(thread) = agy_thread_with_entry(&path, &id, updated_at, Some(&entry)) {
-            threads.push(thread);
-        }
+        candidates.push((id, path, updated_at, entry));
     }
-    threads
-}
-
-fn agy_thread(root: &Path, path: &Path, id: &str, updated_at: u64) -> Option<NativeThread> {
-    let index = agy_history_index(&root.join("history.jsonl"));
-    agy_thread_with_entry(path, id, updated_at, index.get(id))
+    candidates.sort_by_key(|(_, _, updated_at, _)| Reverse(*updated_at));
+    candidates.truncate(MAX_SCANNED);
+    candidates
+        .into_iter()
+        .filter_map(|(id, path, updated_at, entry)| {
+            agy_thread_with_entry(&path, &id, updated_at, Some(&entry))
+        })
+        .collect()
 }
 
 struct AgyHistoryEntry {
@@ -1048,7 +1118,6 @@ fn agy_thread_with_entry(
     entry: Option<&AgyHistoryEntry>,
 ) -> Option<NativeThread> {
     let head = read_head(path, HEAD_BYTES);
-    let tail = read_tail(path, TAIL_BYTES);
     let mut started_at = entry.map(|entry| entry.started_at).unwrap_or(0);
     let mut first_message = None;
     let mut last_message = None;
@@ -1070,13 +1139,20 @@ fn agy_thread_with_entry(
             }
         }
     }
-    if let Some(tail) = tail.as_deref() {
+    widening_tail(path, |tail| {
+        let mut found = None;
         for value in tail.lines().filter_map(parse_line) {
             if let Some(reply) = agy_assistant_text(&value).and_then(clean_message) {
-                last_message = Some(reply);
+                found = Some(reply);
             }
         }
-    }
+        if let Some(reply) = found {
+            last_message = Some(reply);
+            true
+        } else {
+            false
+        }
+    });
     let cwd = entry.map(|entry| entry.cwd.clone()).unwrap_or_default();
     let first_message = first_message.or_else(|| entry.and_then(|e| e.first_message.clone()));
     let last_message = last_message.or_else(|| entry.and_then(|e| e.last_message.clone()));
@@ -1112,11 +1188,24 @@ fn agy_assistant_text(value: &Value) -> Option<&str> {
 
 fn pi_threads(sessions: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
     let cwd = normalize_path(cwd);
-    let folder = sessions.join(pi_session_slug(&cwd));
-    recent_files(&folder, since)
+    let mut slugs = vec![pi_session_slug(&cwd)];
+    if let Ok(canonical) = fs::canonicalize(&cwd) {
+        let canonical_str = normalize_path(&canonical.to_string_lossy());
+        let canonical_slug = pi_session_slug(&canonical_str);
+        if !slugs.contains(&canonical_slug) {
+            slugs.push(canonical_slug);
+        }
+    }
+    let mut files = Vec::new();
+    for slug in slugs {
+        files.extend(recent_files(&sessions.join(slug), since));
+    }
+    files.sort_by_key(|(_, updated_at)| Reverse(*updated_at));
+    files.truncate(MAX_SCANNED);
+    files
         .into_iter()
         .filter_map(|(path, updated_at)| pi_thread(&path, updated_at))
-        .filter(|thread| thread.cwd == cwd)
+        .filter(|thread| same_cwd(&thread.cwd, &cwd))
         .collect()
 }
 
@@ -1125,7 +1214,7 @@ fn pi_threads(sessions: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
 /// dash, and the whole wrapped in a pair of dashes. Lossy in the same way
 /// Claude Code's is, so this only says where to look, and what the transcript
 /// says about its own cwd decides.
-fn pi_session_slug(cwd: &str) -> String {
+pub(crate) fn pi_session_slug(cwd: &str) -> String {
     let body: String = cwd
         .strip_prefix(['/', '\\'])
         .unwrap_or(cwd)
@@ -1338,7 +1427,7 @@ fn opencode_threads(cwd: &str, since: u64) -> Vec<NativeThread> {
     let cwd = normalize_path(cwd);
     opencode_snapshot()
         .into_iter()
-        .filter(|thread| thread.cwd == cwd && thread.updated_at >= since)
+        .filter(|thread| same_cwd(&thread.cwd, &cwd) && thread.updated_at >= since)
         .collect()
 }
 
@@ -1613,12 +1702,36 @@ fn parse_line(line: &str) -> Option<Value> {
     serde_json::from_str(line).ok()
 }
 
-fn normalize_path(value: &str) -> String {
-    if value == "/" {
+pub(crate) fn normalize_path(value: &str) -> String {
+    let expanded = if value == "~" {
+        crate::config::home_dir_option()
+            .map(|home| home.to_string_lossy().into_owned())
+            .unwrap_or_else(|| value.to_string())
+    } else if let Some(rest) = value.strip_prefix("~/") {
+        crate::config::home_dir_option()
+            .map(|home| home.join(rest).to_string_lossy().into_owned())
+            .unwrap_or_else(|| value.to_string())
+    } else {
+        value.to_string()
+    };
+    let trimmed = expanded.trim_end_matches('/');
+    if trimmed.is_empty() && expanded.starts_with('/') {
         "/".into()
     } else {
-        value.trim_end_matches('/').to_string()
+        trimmed.to_string()
     }
+}
+
+fn same_cwd(left: &str, right: &str) -> bool {
+    let left = normalize_path(left);
+    let right = normalize_path(right);
+    if left == right {
+        return true;
+    }
+    if let (Ok(left_real), Ok(right_real)) = (fs::canonicalize(&left), fs::canonicalize(&right)) {
+        return left_real == right_real;
+    }
+    false
 }
 
 fn clean_message(value: &str) -> Option<String> {
@@ -2834,6 +2947,94 @@ mod tests {
             threads[0].last_message.as_deref(),
             Some("Added Agy support.")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seeded_session_never_steals_sibling_thread_by_timing_or_old_fork() {
+        let mut old_fork = thread("fork-old", 100_000);
+        old_fork.forked_from = Some("seed-1".into());
+        let sibling_new = thread("fresh-sibling", 500_050);
+
+        let sessions = [
+            SessionFacts {
+                created_at: 500_000,
+                seed: Some("seed-1".into()),
+                ..Default::default()
+            },
+            SessionFacts {
+                created_at: 500_100,
+                ..Default::default()
+            },
+        ];
+        // The seeded session must neither claim an old fork predating its launch
+        // nor fall back to timing and steal its sibling's brand-new thread.
+        assert_eq!(
+            assign_threads(&sessions, &[old_fork, sibling_new]),
+            [None, Some(1)]
+        );
+    }
+
+    #[test]
+    fn resume_seed_handles_codex_post_resume_flags_and_short_flags() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            resume_seed(AgentKind::Codex, &args(&["resume", "--yolo", "0199-codex"])).as_deref(),
+            Some("0199-codex")
+        );
+        assert_eq!(
+            resume_seed(
+                AgentKind::Codex,
+                &args(&["resume", "--model", "o3", "--full-auto", "0199-codex-2"])
+            )
+            .as_deref(),
+            Some("0199-codex-2")
+        );
+        assert_eq!(
+            resume_seed(AgentKind::Claude, &args(&["-r", "claude-short"])).as_deref(),
+            Some("claude-short")
+        );
+        assert_eq!(
+            resume_seed(AgentKind::OpenCode, &args(&["-s", "ses_short"])).as_deref(),
+            Some("ses_short")
+        );
+        assert_eq!(normalize_path("///"), "/");
+    }
+
+    #[test]
+    fn codex_threads_finds_resumed_rollout_in_older_day_folder() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "muxloom-codex-old-day-{}-{nonce}",
+            std::process::id()
+        ));
+        let day = root.join("sessions").join("2025").join("01").join("02");
+        fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-2025-01-02-abc.jsonl");
+        fs::write(
+            &rollout,
+            "{\"timestamp\":\"2025-01-02T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-old-1\",\"cwd\":\"/work/repo\",\"timestamp\":\"2025-01-02T00:00:00Z\"}}\n",
+        )
+        .unwrap();
+        // Make the day folder's mtime far older than `since`, while the file
+        // itself has a recent mtime (the exact state after resuming an older rollout).
+        #[cfg(unix)]
+        {
+            let status = Command::new("touch")
+                .args(["-t", "202501020000"])
+                .arg(&day)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let since = last_written(&rollout).unwrap().saturating_sub(5_000);
+
+        let threads = codex_threads(&root, "/work/repo", since);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "codex-old-1");
         let _ = fs::remove_dir_all(&root);
     }
 }

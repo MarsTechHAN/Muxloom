@@ -735,6 +735,12 @@ impl Runtime {
                 .filter(|_| request.resume_id.is_none()),
         );
         if let Err(daemon_error) = daemon_launch {
+            if daemon_error
+                .downcast_ref::<crate::bridge::DaemonRefusal>()
+                .is_some()
+            {
+                return Err(daemon_error);
+            }
             debug::log(
                 "runtime",
                 format!(
@@ -2725,19 +2731,11 @@ END {
         if !kind.has_native_history() {
             return Ok(Vec::new());
         }
-        if kind == AgentKind::OpenCode {
-            return self.scan_opencode_resumes(target, path);
-        }
-        if kind == AgentKind::Agy {
-            return self.scan_agy_resumes(target, path);
-        }
         // The daemon reads the folder's own conversations with the same code
         // it matches sessions to them with: one request, no transcript sent
         // over the wire, nothing run on the machine but muxloomd. The shell
-        // scan below is for a daemon too old to be asked, and for a machine
-        // muxloom reaches without one — it greps every transcript the runtime
-        // ever wrote for the folder's name, which on a machine that has used
-        // the runtime for a while is the slowness this replaces.
+        // scans below are only for a daemon too old to answer this runtime,
+        // or a machine muxloom reaches without one.
         if let Ok(Some(threads)) =
             self.bridges
                 .list_threads(target, kind, path.to_string(), RESUME_LISTED)
@@ -2755,6 +2753,12 @@ END {
                 })
                 .collect());
         }
+        if kind == AgentKind::OpenCode {
+            return self.scan_opencode_resumes(target, path);
+        }
+        if kind == AgentKind::Agy {
+            return self.scan_agy_resumes(target, path);
+        }
         let root = match kind {
             AgentKind::Codex => "$HOME/.codex/sessions",
             AgentKind::Claude => "$HOME/.claude/projects",
@@ -2766,9 +2770,21 @@ END {
         } else {
             ""
         };
+        let query_path = normalize_path(path);
         let collect = r#"query=$1; shift; for file do if grep -F -q -- "$query" "$file"; then printf '\036SESSION\n%s\n' "$file"; sed -n '1,60p' "$file"; tail -n 80 "$file"; fi; done"#;
         let find_args = shell_join(&[
-            "-type", "f", "-name", "*.jsonl", "-exec", "sh", "-c", collect, "sh", path, "{}", "+",
+            "-type",
+            "f",
+            "-name",
+            "*.jsonl",
+            "-exec",
+            "sh",
+            "-c",
+            collect,
+            "sh",
+            &query_path,
+            "{}",
+            "+",
         ]);
         let find = format!("find \"{root}\" {find_args}");
         let script = format!("{index} if [ -d \"{root}\" ]; then {find}; fi");
@@ -4900,6 +4916,14 @@ fn parse_codex_resume(
     let mut fallback_first = None;
     let mut fallback_last = None;
     for value in session.lines().filter_map(parse_json_line) {
+        if let Some(ts) = value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .filter(|ts| !ts.is_empty())
+            && ts > updated_at.as_str()
+        {
+            updated_at = ts.to_string();
+        }
         match value.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
                 let payload = value.get("payload")?;

@@ -1423,18 +1423,28 @@ fn sync_transcript(
             Err(_) => return Ok(()), // transcript vanished; leave prior backup intact
         }
     } else {
+        if kind == AgentKind::Agy && !runtime.file_exists(target, &source_path).unwrap_or(false) {
+            return Ok(());
+        }
         let temp = std::env::temp_dir().join(format!(
             "muxloom-backup-{}-{}.jsonl",
             sanitize(partition),
             sanitize(&session.id)
         ));
-        runtime
-            .bridge_pool()
-            .download_file(target, source_path.clone(), &temp, |_| {})
-            .with_context(|| format!("failed to download transcript {source_path}"))?;
-        let data = fs::read(&temp)?;
+        write_private_file(&temp, &[])
+            .with_context(|| format!("failed to stage backup download in {}", temp.display()))?;
+        let download =
+            runtime
+                .bridge_pool()
+                .download_file(target, source_path.clone(), &temp, |_| {});
+        if let Err(error) = download {
+            let _ = fs::remove_file(&temp);
+            return Err(error)
+                .with_context(|| format!("failed to download transcript {source_path}"));
+        }
+        let data = fs::read(&temp);
         let _ = fs::remove_file(&temp);
-        data
+        data?
     };
 
     // A transcript is mirrored to the end of its last whole line so the next
@@ -1948,6 +1958,13 @@ fn restore_route(record: &BackupRecord) -> Option<RestoreRoute> {
     if record.kind == AgentKind::OpenCode.as_str() {
         return Some(RestoreRoute::Import);
     }
+    // Antigravity CLI (`agy --resume`) reads its conversation database and
+    // `history.jsonl`, not just `transcript.jsonl`. Placing `transcript.jsonl`
+    // alone cannot restore a resumable conversation, so keep Agy backups
+    // searchable/readable without claiming file-only restore succeeds.
+    if record.kind == AgentKind::Agy.as_str() {
+        return None;
+    }
     native_relative_path(&record.native_path).map(RestoreRoute::File)
 }
 
@@ -2003,7 +2020,10 @@ pub fn restore_transcript(
     // verbatim: the same machine can come back with a different home, and a
     // record may be restored onto a box that is not the one it came from.
     let placement = match &route {
-        RestoreRoute::File(relative) => Some(runtime.home_relative_path(target, relative)?),
+        RestoreRoute::File(relative) => {
+            let aligned = aligned_restore_relative(record, relative);
+            Some(runtime.home_relative_path(target, &aligned)?)
+        }
         RestoreRoute::Import => None,
     };
     // A conversation still on the machine is the newer copy of it, so it is
@@ -2031,7 +2051,7 @@ pub fn restore_transcript(
             RestoreRoute::Import => "json",
         }
     ));
-    fs::write(&temp, &data)
+    write_private_file(&temp, &data)
         .with_context(|| format!("failed to stage restore in {}", temp.display()))?;
     let destination = match placement {
         Some(destination) => {
@@ -2069,17 +2089,64 @@ pub fn restore_transcript(
     })
 }
 
+/// Recompute the project-directory slug for Claude Code and Pi restores when
+/// `record.cwd` is known, so restoring onto a machine whose `$HOME` or path
+/// spelling differs from the origin still lands where the runtime will look on
+/// resume.
+fn aligned_restore_relative(record: &BackupRecord, relative: &str) -> String {
+    let cwd = record.cwd.trim();
+    if cwd.is_empty() {
+        return relative.to_string();
+    }
+    let normalized_cwd = crate::native_history::normalize_path(cwd);
+    if record.kind == AgentKind::Claude.as_str()
+        && let Some(rest) = relative.strip_prefix(".claude/projects/")
+        && let Some((slug, file)) = rest.split_once('/')
+        && slug.starts_with('-')
+        && !file.is_empty()
+    {
+        return format!(
+            ".claude/projects/{}/{file}",
+            crate::native_history::claude_project_slug(&normalized_cwd)
+        );
+    }
+    if record.kind == AgentKind::Pi.as_str()
+        && let Some(rest) = relative.strip_prefix(".pi/agent/sessions/")
+        && let Some((slug, file)) = rest.split_once('/')
+        && slug.starts_with("--")
+        && slug.ends_with("--")
+        && !file.is_empty()
+    {
+        return format!(
+            ".pi/agent/sessions/{}/{file}",
+            crate::native_history::pi_session_slug(&normalized_cwd)
+        );
+    }
+    relative.to_string()
+}
+
 /// The `$HOME`-relative tail of an agent-native transcript path
 /// (`.claude/projects/…`, `.codex/sessions/…` or `.pi/agent/sessions/…`), or
-/// None if the path is not one an agent would look in.
+/// None if the path is not one an agent would look in or contains traversal.
 fn native_relative_path(native_path: &str) -> Option<String> {
-    [".claude/", ".codex/", ".pi/", ".gemini/"]
+    let relative = [".claude/", ".codex/", ".pi/"]
         .into_iter()
         .find_map(|marker| {
             native_path
                 .find(marker)
                 .map(|position| native_path[position..].to_string())
-        })
+        })?;
+    if Path::new(&relative).components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    Some(relative)
 }
 
 // ---------------------------------------------------------------------------
@@ -4779,7 +4846,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_messages_parses_agy_transcript_and_relative_path() {
+    fn extract_messages_parses_agy_transcript_and_marks_agy_non_restorable() {
         let jsonl = br#"{"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:00Z","content":"sys"}
 {"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:01Z","content":"fix alt screen"}
 {"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:02Z","content":"Fixed alt screen handling."}
@@ -4790,12 +4857,40 @@ mod tests {
         assert_eq!(messages[0].text, "fix alt screen");
         assert_eq!(messages[1].role, "assistant");
         assert_eq!(messages[1].text, "Fixed alt screen handling.");
+        let record = BackupRecord {
+            kind: AgentKind::Agy.as_str().into(),
+            native_id: "agy-conv-1".into(),
+            native_path:
+                "/Users/me/.gemini/antigravity-cli/brain/agy-conv-1/.system_generated/logs/transcript.jsonl"
+                    .into(),
+            jsonl_bytes_synced: 120,
+            ..Default::default()
+        };
+        assert!(restore_route(&record).is_none());
+        assert!(!is_restorable(&record));
+        // Path traversal is rejected on any agent path.
         assert_eq!(
-            native_relative_path(
-                "/Users/me/.gemini/antigravity-cli/brain/id/.system_generated/logs/transcript.jsonl"
-            )
-            .as_deref(),
-            Some(".gemini/antigravity-cli/brain/id/.system_generated/logs/transcript.jsonl")
+            native_relative_path("/Users/me/.claude/projects/../../.ssh/authorized_keys"),
+            None
+        );
+        // Claude & Pi slugs realign to the target cwd when restoring cross-machine.
+        let claude = BackupRecord {
+            kind: AgentKind::Claude.as_str().into(),
+            cwd: "/Users/alice/repo".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            aligned_restore_relative(&claude, ".claude/projects/-home-alice-repo/abc.jsonl"),
+            ".claude/projects/-Users-alice-repo/abc.jsonl"
+        );
+        let pi = BackupRecord {
+            kind: AgentKind::Pi.as_str().into(),
+            cwd: "/Users/alice/repo".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            aligned_restore_relative(&pi, ".pi/agent/sessions/--home-alice-repo--/abc.jsonl"),
+            ".pi/agent/sessions/--Users-alice-repo--/abc.jsonl"
         );
     }
 }

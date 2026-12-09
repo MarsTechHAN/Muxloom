@@ -29,6 +29,9 @@ pub const HISTORY_SEARCH_CAPABILITY: &str = "history-search-v1";
 /// off the runtime's own transcripts by its own code. Additive: a client
 /// talking to a daemon too old to answer runs the shell scan it always did.
 pub const THREADS_CAPABILITY: &str = "threads-v1";
+/// A daemon whose `ListThreads` also answers `opencode` conversations without
+/// falling back to an SSH shell query.
+pub const OPENCODE_THREADS_CAPABILITY: &str = "threads-opencode";
 pub const HEADER_LEN: usize = 28;
 pub const MAX_FRAME_PAYLOAD: usize = 8 * 1024 * 1024;
 pub const DATA_CHUNK_SIZE: usize = 64 * 1024;
