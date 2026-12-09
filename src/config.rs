@@ -1179,6 +1179,7 @@ mod tests {
         let error = crate::mcp_register::trust_directory_for_this_daemon(
             AgentKind::Claude,
             Path::new("/work"),
+            true,
         )
         .unwrap_err();
         assert!(

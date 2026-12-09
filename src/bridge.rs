@@ -4462,8 +4462,9 @@ mod tests {
         // A counted height far above this build's: it is ahead, not behind,
         // and nothing this controller holds can bring it forward.
         let status = format!(
-            "{BOOTSTRAP_MARKER} HAVE Linux x86_64 {} 0.5.5 0.5.5:protocol-1:abcdef0:999:theirs\n",
-            "ab".repeat(32)
+            "{BOOTSTRAP_MARKER} HAVE Linux x86_64 {} {version} {version}:protocol-1:abcdef0:999:theirs\n",
+            "ab".repeat(32),
+            version = env!("CARGO_PKG_VERSION"),
         );
         let reader = std::io::Cursor::new(status.into_bytes());
         let mut writer = Vec::new();

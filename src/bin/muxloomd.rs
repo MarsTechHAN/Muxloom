@@ -76,11 +76,49 @@ fn mcp_entry(_: &DaemonPaths) -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    // Handle stateless commands before discovering state paths so they keep
+    // working even when HOME is unset.
+    match std::env::args().nth(1).as_deref() {
+        Some("keeper") => return keeper_entry(),
+        Some("--version" | "-V" | "version") => {
+            println!("muxloomd {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("protocol-version") => {
+            println!("{PROTOCOL_VERSION}");
+            return Ok(());
+        }
+        Some("generation") => {
+            println!("{}", current_generation());
+            return Ok(());
+        }
+        Some("binary-sha256") => {
+            let mut executable = File::open(std::env::current_exe()?)?;
+            let mut digest = Sha256::new();
+            let mut buffer = [0_u8; 64 * 1024];
+            loop {
+                let read = executable.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                digest.update(&buffer[..read]);
+            }
+            println!("{:x}", digest.finalize());
+            return Ok(());
+        }
+        Some("--help" | "-h" | "help") | None => {
+            println!(
+                "muxloomd {}\n\nUSAGE:\n    muxloomd serve\n    muxloomd bridge\n    muxloomd mcp\n    muxloomd register        write this machine's control surface into its agents\n    muxloomd status\n    muxloomd stop            stop the running daemon; sessions keep running\n    muxloomd protocol-version\n    muxloomd generation\n    muxloomd binary-sha256",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     let paths = DaemonPaths::discover()?;
     match std::env::args().nth(1).as_deref() {
         Some("serve") => serve(&paths),
         Some("bridge") => bridge(&paths),
-        Some("keeper") => keeper_entry(),
         Some("stop") => stop(&paths),
         Some("mcp") => mcp_entry(&paths),
         Some("status") => {
@@ -95,45 +133,8 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("register") => register_this_machine(&paths),
-        Some("--version" | "-V" | "version") => {
-            println!("muxloomd {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        Some("protocol-version") => {
-            println!("{PROTOCOL_VERSION}");
-            Ok(())
-        }
-        // Which build this is, not merely which release it belongs to. A
-        // controller asks a remote companion this to find out whether it is
-        // behind: two builds of one version are only told apart by the height
-        // in here, and a fleet between two releases that compares versions
-        // alone reads as current however far back it has fallen.
-        Some("generation") => {
-            println!("{}", current_generation());
-            Ok(())
-        }
-        Some("binary-sha256") => {
-            let mut executable = File::open(std::env::current_exe()?)?;
-            let mut digest = Sha256::new();
-            let mut buffer = [0_u8; 64 * 1024];
-            loop {
-                let read = executable.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                digest.update(&buffer[..read]);
-            }
-            println!("{:x}", digest.finalize());
-            Ok(())
-        }
-        Some("--help" | "-h" | "help") | None => {
-            println!(
-                "muxloomd {}\n\nUSAGE:\n    muxloomd serve\n    muxloomd bridge\n    muxloomd mcp\n    muxloomd register        write this machine's control surface into its agents\n    muxloomd status\n    muxloomd stop            stop the running daemon; sessions keep running\n    muxloomd protocol-version\n    muxloomd generation\n    muxloomd binary-sha256",
-                env!("CARGO_PKG_VERSION")
-            );
-            Ok(())
-        }
         Some(command) => bail!("unknown command {command:?}"),
+        None => unreachable!(),
     }
 }
 

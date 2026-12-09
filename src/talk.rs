@@ -1202,7 +1202,7 @@ impl TalkStore {
         // read. An origin this page says nothing about keeps the caller's own
         // mark, which costs a second look at messages that matched nothing and
         // loses none that did.
-        let vector = if truncated {
+        let vector = if following && truncated {
             let mut vector = filter.since.clone();
             for message in &matched {
                 let mark = vector.entry(message.origin.clone()).or_default();

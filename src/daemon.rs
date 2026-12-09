@@ -3860,10 +3860,14 @@ mod platform {
         if state.draining.load(Ordering::Acquire) {
             return false;
         }
-        if state.clients.load(Ordering::Acquire) == 1 {
+        if state.clients.load(Ordering::Acquire) == 1
+            && state.in_flight.load(Ordering::Acquire) <= 1
+        {
             // Live sessions no longer defer a handover: every session this
             // daemon serves is owned by its keeper process, which survives the
-            // drain and is adopted by the next generation.
+            // drain and is adopted by the next generation. Checking `in_flight`
+            // ensures a recently disconnected client's still-running mutation
+            // finishes before we retire.
             state.draining.store(true, Ordering::Release);
             return true;
         }
@@ -4513,8 +4517,11 @@ mod platform {
         // already said. Best effort: a config that cannot be written leaves
         // the launch exactly where it was, stopped on a dialog.
         if let Ok(kind) = kind.parse::<AgentKind>()
-            && let Err(error) =
-                crate::mcp_register::trust_directory_for_this_daemon(kind, Path::new(&path))
+            && let Err(error) = crate::mcp_register::trust_directory_for_this_daemon(
+                kind,
+                Path::new(&path),
+                state.paths.is_the_machines_own(),
+            )
         {
             eprintln!("muxloomd could not record {path} as trusted for {kind}: {error:#}");
         }
@@ -5478,6 +5485,17 @@ mod platform {
                     .get(&session.session_id())
                     .is_some_and(|tracked| Arc::ptr_eq(tracked, &session))
             };
+            if !exited
+                && (state.draining.load(Ordering::Acquire)
+                    || state.shutdown.load(Ordering::Acquire))
+            {
+                // The keeper stream ended without an EXITED frame while this
+                // daemon is draining or shutting down: a newer generation
+                // adopted the keeper. Leave both normal and temporary sessions
+                // untouched so the new daemon keeps the live scratch dir,
+                // metadata, and triggers intact.
+                return;
+            }
             if session.temporary() {
                 // The files go before the map entry. Leaving the session in the
                 // map a moment longer costs nothing, while dropping it first
@@ -5991,6 +6009,7 @@ mod platform {
             metadata.working = false;
             metadata.needs_attention = false;
             metadata.attention_reason = None;
+            metadata.archived_at.get_or_insert_with(now_secs);
             persist_session_metadata(&metadata_path, &metadata)?;
             let mut dismiss = stream;
             let _ = keeper::write_frame(&mut dismiss, keeper::frame::QUIT, &[]);
@@ -8982,6 +9001,9 @@ mod platform {
         let Ok(pid) = pid.trim().parse::<i32>() else {
             return false;
         };
+        if pid <= 0 {
+            return false;
+        }
         let result = unsafe { libc::kill(pid, 0) };
         result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
@@ -9098,7 +9120,10 @@ mod platform {
         let asked_at = fs::read_to_string(&paths.handover)
             .ok()
             .and_then(|noted| {
-                let (generation, since) = noted.trim().rsplit_once('\t')?;
+                // Trim only trailing line endings — `str::trim()` would strip
+                // the leading `\t` when `running` is empty (a pre-generation
+                // daemon), preventing `handover_is_overdue` from ever firing.
+                let (generation, since) = noted.trim_end_matches(['\r', '\n']).rsplit_once('\t')?;
                 (generation == running).then(|| since.trim().parse::<u64>().ok())?
             })
             // A clock that moved backwards would otherwise hold the ask open
@@ -9254,6 +9279,9 @@ mod platform {
             .trim()
             .parse::<i32>()
             .context("muxloomd pid is invalid")?;
+        if pid <= 0 {
+            bail!("muxloomd pid is invalid: {pid}");
+        }
         let result = unsafe { libc::kill(pid, libc::SIGTERM) };
         if result != 0 {
             return Err(io::Error::last_os_error()).context("failed to stop muxloomd");
@@ -12676,18 +12704,24 @@ mod platform {
             // What a rebuild of the same tree looks like: everything CI would
             // have stamped is identical, the file is called the same thing, and
             // only the copy has moved on.
-            let rebuilt = "0.5.5:protocol-1:local:local:muxloomd@1-1";
-            let mine = "0.5.5:protocol-1:local:local:muxloomd@2-2";
+            let rebuilt = format!(
+                "{}:protocol-1:local:local:muxloomd@1-1",
+                env!("CARGO_PKG_VERSION")
+            );
+            let mine = format!(
+                "{}:protocol-1:local:local:muxloomd@2-2",
+                env!("CARGO_PKG_VERSION")
+            );
             assert!(
-                generation_makes_way(rebuilt, mine),
+                generation_makes_way(&rebuilt, &mine),
                 "a daemon running the file this build replaced makes way"
             );
             assert_eq!(
-                generation_rank(rebuilt),
-                generation_rank(mine),
+                generation_rank(&rebuilt),
+                generation_rank(&mine),
                 "and it is still the same rank, so it asks rather than insists"
             );
-            assert!(!outranks_running_generation(rebuilt));
+            assert!(!outranks_running_generation(&rebuilt));
         }
 
         /// The pair every machine runs: a controller and the companion beside
@@ -13137,6 +13171,90 @@ mod platform {
                 "plain text starting with digits must not be misread as a cut CSI: {rest:?}"
             );
 
+            discard_root(paths.root);
+        }
+
+        #[test]
+        fn handover_ask_age_ages_even_when_running_generation_is_empty() {
+            let state = test_state("handover-empty-gen");
+            let paths = state.paths.clone();
+            fs::create_dir_all(&paths.root).unwrap();
+            let past_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                - 10_000;
+            fs::write(&paths.handover, format!("\t{past_ms}")).unwrap();
+
+            let age = handover_ask_age(&paths).expect("pre-generation daemon should be outranked");
+            assert!(
+                age >= Duration::from_secs(9),
+                "empty-generation handover ask must age instead of resetting to zero: {age:?}"
+            );
+            discard_root(paths.root);
+        }
+
+        #[test]
+        fn daemon_process_alive_rejects_non_positive_pid() {
+            let state = test_state("non-positive-pid");
+            let paths = state.paths.clone();
+            fs::create_dir_all(&paths.root).unwrap();
+            for bad in ["0", "-1", "-42"] {
+                fs::write(&paths.pid, bad).unwrap();
+                assert!(
+                    !daemon_process_alive(&paths),
+                    "pid {bad} must never be treated as an alive daemon"
+                );
+            }
+            discard_root(paths.root);
+        }
+
+        #[test]
+        fn draining_daemon_does_not_discard_live_temporary_session_on_handover() {
+            let state = test_state("drain-temp-handover");
+            let paths = state.paths.clone();
+            let scratch_dir = paths.scratch.join("muxloomd-codex-temporal-handover");
+            fs::create_dir_all(&scratch_dir).unwrap();
+            let session = launch_session(
+                &state,
+                "muxloomd-codex-temporal-handover".into(),
+                "codex".into(),
+                scratch_dir.to_string_lossy().into_owned(),
+                String::new(),
+                true,
+                "/bin/cat".into(),
+                vec![],
+                vec![],
+                1,
+                80,
+                24,
+                None,
+                None,
+                None,
+            )
+            .expect("launch temporary");
+            let metadata_path = paths.sessions.join("muxloomd-codex-temporal-handover.json");
+            let socket_path =
+                keeper::socket_path_for(&paths.keepers, "muxloomd-codex-temporal-handover");
+            assert!(metadata_path.is_file());
+            assert!(scratch_dir.is_dir());
+
+            state.draining.store(true, Ordering::Release);
+            let (_adopted, status) =
+                connect_keeper(&socket_path, Duration::from_secs(2)).expect("adopt keeper");
+            assert!(status.alive);
+
+            thread::sleep(Duration::from_millis(120));
+            assert!(
+                metadata_path.is_file(),
+                "draining old daemon must not delete adopted temporary session metadata"
+            );
+            assert!(
+                scratch_dir.is_dir(),
+                "draining old daemon must not remove adopted temporary session scratch dir"
+            );
+
+            let _ = session.stop();
             discard_root(paths.root);
         }
 

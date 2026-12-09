@@ -966,8 +966,13 @@ fn toml_string(value: &str) -> String {
 ///
 /// Every failure here is the caller's to shrug off: an unwritable config makes
 /// the first launch stop on a dialog, which is where it stopped before.
-pub fn trust_directory_for_this_daemon(kind: AgentKind, directory: &Path) -> Result<Vec<PathBuf>> {
-    if switched_off("MUXLOOM_TRUST_DIRECTORY") {
+pub fn trust_directory_for_this_daemon(
+    kind: AgentKind,
+    directory: &Path,
+    serves_the_machines_state: bool,
+) -> Result<Vec<PathBuf>> {
+    let setting = std::env::var("MUXLOOM_TRUST_DIRECTORY").ok();
+    if !wanted(setting.as_deref(), serves_the_machines_state) {
         return Ok(Vec::new());
     }
     let Some(home) = crate::config::home_dir_option() else {

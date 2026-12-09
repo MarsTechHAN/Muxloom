@@ -289,15 +289,17 @@ impl KeeperState {
             .relay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(history) = relay.history.as_mut() {
-            let _ = history.write_all(bytes);
+        if let Some(history) = relay.history.as_mut()
+            && history.write_all(bytes).is_ok()
+        {
             relay.history_bytes += bytes.len() as u64;
         }
         if let Some((_, stream)) = relay.client.as_mut()
             && write_frame(stream, frame::DATA, bytes).is_err()
         {
-            // A client that cannot be written to is gone; the session
-            // continues for the next one.
+            // Shut down both halves before dropping so the reader thread also
+            // observes EOF instead of leaving a half-closed socket alive.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
             relay.client = None;
         }
     }
@@ -310,6 +312,7 @@ impl KeeperState {
         if let Some((_, stream)) = relay.client.as_mut()
             && write_frame(stream, kind, payload).is_err()
         {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
             relay.client = None;
         }
     }

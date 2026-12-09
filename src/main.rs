@@ -41,6 +41,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 
 type Tui = Terminal<CrosstermBackend<io::Stdout>>;
 static KEYBOARD_ENHANCEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn main() -> Result<()> {
     install_panic_hook();
@@ -622,6 +623,7 @@ fn base64_encode(input: &[u8]) -> String {
 
 fn enter_terminal() -> Result<Tui> {
     enable_raw_mode()?;
+    TUI_ACTIVE.store(true, Ordering::Release);
     let mut stdout = io::stdout();
     execute!(
         stdout,
@@ -656,10 +658,16 @@ fn leave_terminal(terminal: &mut Tui) -> Result<()> {
         Show
     )?;
     terminal.show_cursor()?;
+    TUI_ACTIVE.store(false, Ordering::Release);
     raw_result.context("failed to disable terminal raw mode")
 }
 
 fn restore_terminal_best_effort() {
+    // Never emit terminal-restore ANSI escapes onto stdout when the TUI was
+    // never entered (e.g., `muxloom mcp`, where stdout carries JSON-RPC).
+    if !TUI_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
     if KEYBOARD_ENHANCEMENT_ACTIVE.swap(false, Ordering::Relaxed) {
