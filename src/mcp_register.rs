@@ -48,6 +48,7 @@ const CLAUDE_TRUSTED: &str = "hasTrustDialogAccepted";
 const CLAUDE: &str = ".claude/skills/muxloom/SKILL.md";
 const CODEX: &str = ".codex/skills/muxloom/SKILL.md";
 const PI: &str = ".pi/agent/skills/muxloom/SKILL.md";
+const AGY: &str = ".gemini/config/skills/muxloom/SKILL.md";
 
 /// What the daemon wants both agents to know about it.
 #[derive(Debug, Clone)]
@@ -156,6 +157,10 @@ pub fn register(home: &Path, entry: &ServerEntry) -> Result<Vec<PathBuf>> {
     if register_with_opencode(&opencode, entry)? {
         written.push(opencode);
     }
+    let agy = home.join(".gemini").join("config").join("mcp_config.json");
+    if register_with_agy(&agy, entry)? {
+        written.push(agy);
+    }
     Ok(written)
 }
 
@@ -211,7 +216,7 @@ fn switched_off(variable: &str) -> bool {
 
 /// Bumped whenever [`SKILL_BODY`] changes. A file carrying an older stamp is
 /// ours to replace; one carrying this stamp is already current.
-const SKILL_REVISION: u32 = 23;
+const SKILL_REVISION: u32 = 24;
 /// The line that says a skill file is generated, and how to stop it being
 /// regenerated. Nothing else identifies it, so a file without this is the
 /// user's own and is never touched.
@@ -416,7 +421,7 @@ fn skill_document() -> String {
 /// Returns the paths written.
 pub fn install_skills(home: &Path) -> Result<Vec<PathBuf>> {
     let mut written = Vec::new();
-    for relative in [CLAUDE, CODEX, PI] {
+    for relative in [CLAUDE, CODEX, PI, AGY] {
         if let Some(path) = install_skill_at(home.join(relative))? {
             written.push(path);
         }
@@ -487,6 +492,47 @@ fn register_with_claude(path: &Path, entry: &ServerEntry) -> Result<bool> {
         return Ok(false);
     }
     servers.insert(SERVER_NAME.into(), desired);
+    let mut text = serde_json::to_string_pretty(&root).context("failed to encode the config")?;
+    text.push('\n');
+    write_atomically(path, text.as_bytes())?;
+    Ok(true)
+}
+
+/// Antigravity CLI (`agy`) reads global MCP servers from `mcpServers` in
+/// `~/.gemini/config/mcp_config.json`.
+fn register_with_agy(path: &Path, entry: &ServerEntry) -> Result<bool> {
+    let mut root = match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => json!({}),
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let Some(object) = root.as_object_mut() else {
+        bail!("{} does not hold a JSON object", path.display());
+    };
+    let mut desired = json!({
+        "command": entry.command,
+        "args": entry.args,
+    });
+    if !entry.environment.is_empty() {
+        desired["env"] = json!(entry.environment);
+    }
+    let servers = object
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .with_context(|| format!("mcpServers in {} is not an object", path.display()))?;
+    if servers.get(SERVER_NAME) == Some(&desired) {
+        return Ok(false);
+    }
+    servers.insert(SERVER_NAME.into(), desired);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
     let mut text = serde_json::to_string_pretty(&root).context("failed to encode the config")?;
     text.push('\n');
     write_atomically(path, text.as_bytes())?;
@@ -954,6 +1000,15 @@ pub fn trust_directory(home: &Path, kind: AgentKind, directory: &Path) -> Result
                 written.push(path);
             }
         }
+        AgentKind::Agy => {
+            let path = home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json");
+            if trust_with_agy(&path, &directory)? {
+                written.push(path);
+            }
+        }
         AgentKind::OpenCode | AgentKind::Pi | AgentKind::Terminal => {}
     }
     Ok(written)
@@ -994,6 +1049,43 @@ fn trust_with_claude(path: &Path, directory: &str) -> Result<bool> {
         return Ok(false);
     }
     project.insert(CLAUDE_TRUSTED.into(), json!(true));
+    let mut text = serde_json::to_string_pretty(&root).context("failed to encode the config")?;
+    text.push('\n');
+    write_atomically(path, text.as_bytes())?;
+    Ok(true)
+}
+
+/// Antigravity CLI keeps its trusted folders in `trustedWorkspaces` inside
+/// `~/.gemini/antigravity-cli/settings.json`.
+fn trust_with_agy(path: &Path, directory: &str) -> Result<bool> {
+    let mut root = match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => json!({}),
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let Some(object) = root.as_object_mut() else {
+        bail!("{} does not hold a JSON object", path.display());
+    };
+    let workspaces = object
+        .entry("trustedWorkspaces")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| format!("trustedWorkspaces in {} is not an array", path.display()))?;
+    if workspaces
+        .iter()
+        .any(|entry| entry.as_str() == Some(directory))
+    {
+        return Ok(false);
+    }
+    workspaces.push(json!(directory));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
     let mut text = serde_json::to_string_pretty(&root).context("failed to encode the config")?;
     text.push('\n');
     write_atomically(path, text.as_bytes())?;
@@ -1221,7 +1313,7 @@ mod tests {
     fn every_agent_learns_about_the_daemon_and_stops_being_rewritten_after_that() {
         let home = scratch("fresh");
         let written = register(&home, &entry()).unwrap();
-        assert_eq!(written.len(), 3);
+        assert_eq!(written.len(), 4);
 
         let claude: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
@@ -1246,6 +1338,12 @@ mod tests {
         assert_eq!(opencode["mcp"]["muxloom"]["type"], "local");
         assert_eq!(opencode["mcp"]["muxloom"]["command"][0], "/opt/muxloomd");
         assert_eq!(opencode["mcp"]["muxloom"]["command"][1], "mcp");
+        let agy: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(agy["mcpServers"]["muxloom"]["command"], "/opt/muxloomd");
+        assert_eq!(agy["mcpServers"]["muxloom"]["args"][0], "mcp");
 
         // Nothing to say the second time.
         assert!(register(&home, &entry()).unwrap().is_empty());
@@ -1255,7 +1353,7 @@ mod tests {
             command: "/usr/local/bin/muxloomd".into(),
             ..entry()
         };
-        assert_eq!(register(&home, &moved).unwrap().len(), 3);
+        assert_eq!(register(&home, &moved).unwrap().len(), 4);
         let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert_eq!(text.matches("[mcp_servers.muxloom]").count(), 1);
         assert!(text.contains("/usr/local/bin/muxloomd"));
@@ -1322,7 +1420,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(register(&home, &entry()).unwrap().len(), 3);
+        assert_eq!(register(&home, &entry()).unwrap().len(), 4);
 
         let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert_eq!(text.matches("[mcp_servers.muxloom]").count(), 1, "{text}");
@@ -1468,8 +1566,8 @@ mod tests {
     fn the_skill_is_written_to_every_agent_and_refreshed_when_it_goes_stale() {
         let home = scratch("skill");
         let written = install_skills(&home).unwrap();
-        assert_eq!(written.len(), 3);
-        for relative in [CLAUDE, CODEX, PI] {
+        assert_eq!(written.len(), 4);
+        for relative in [CLAUDE, CODEX, PI, AGY] {
             let path = home.join(relative);
             assert!(written.iter().any(|w| w == &path), "missing {relative}");
             let text = fs::read_to_string(&path).unwrap();
@@ -1498,13 +1596,13 @@ mod tests {
         fs::create_dir_all(mine.parent().unwrap()).unwrap();
         fs::write(&mine, "---\nname: muxloom\n---\n\nMy own notes.\n").unwrap();
 
-        // The stamped file is skipped, but the other two agents still get ours.
+        // The stamped file is skipped, but the other three agents still get ours.
         let written = install_skills(&home).unwrap();
         assert!(
             written.iter().all(|w| w != &mine),
             "touched the user's file"
         );
-        assert_eq!(written.len(), 2);
+        assert_eq!(written.len(), 3);
         assert_eq!(
             fs::read_to_string(&mine).unwrap(),
             "---\nname: muxloom\n---\n\nMy own notes.\n"
@@ -1691,6 +1789,25 @@ mod tests {
         assert_eq!(
             fs::read_to_string(home.join(".claude.json")).unwrap(),
             "{ not json"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn trust_directory_records_agy_trusted_workspace_idempotently() {
+        let home = scratch("agy-trust");
+        let dir = Path::new("/work/project");
+        let written = trust_directory(&home, AgentKind::Agy, dir).unwrap();
+        assert_eq!(written.len(), 1);
+        let settings_path = home.join(".gemini/antigravity-cli/settings.json");
+        assert_eq!(written[0], settings_path);
+        let root: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(root["trustedWorkspaces"], json!(["/work/project"]));
+        assert!(
+            trust_directory(&home, AgentKind::Agy, dir)
+                .unwrap()
+                .is_empty()
         );
         let _ = fs::remove_dir_all(&home);
     }

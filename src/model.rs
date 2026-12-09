@@ -140,6 +140,7 @@ pub enum AgentKind {
     Claude,
     OpenCode,
     Pi,
+    Agy,
     Terminal,
 }
 
@@ -147,11 +148,12 @@ impl AgentKind {
     /// Every runtime the dashboard knows, in the order it offers them. A
     /// machine shows the subset it actually has installed, but this order is
     /// what the picker, the settings panel, and the machine row all follow.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Codex,
         Self::Claude,
         Self::OpenCode,
         Self::Pi,
+        Self::Agy,
         Self::Terminal,
     ];
 
@@ -161,6 +163,7 @@ impl AgentKind {
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
+            Self::Agy => "agy",
             Self::Terminal => "terminal",
         }
     }
@@ -196,7 +199,7 @@ impl AgentKind {
     /// Everything else types raw: a shell has no such heuristic, and a program
     /// that never enabled bracketed paste would be handed the brackets as text.
     pub fn brackets_paste(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::Agy)
     }
 
     pub fn toggle(self) -> Self {

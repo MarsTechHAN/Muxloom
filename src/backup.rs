@@ -1698,6 +1698,26 @@ pub fn extract_messages(kind: AgentKind, jsonl: &[u8]) -> (Vec<ExtractedMessage>
                     push_message(&mut messages, role, body, string_field(&value, "timestamp"));
                 }
             }
+            AgentKind::Agy => {
+                let source = value.get("source").and_then(Value::as_str);
+                let kind_name = value.get("type").and_then(Value::as_str);
+                let role = match (source, kind_name) {
+                    (Some("USER_EXPLICIT"), Some("USER_INPUT")) => Some("user"),
+                    (Some("MODEL"), Some("PLANNER_RESPONSE")) => Some("assistant"),
+                    _ => None,
+                };
+                if let Some(role) = role {
+                    let body = string_field(&value, "content");
+                    if !body.trim().is_empty() {
+                        push_message(
+                            &mut messages,
+                            role,
+                            body,
+                            string_field(&value, "created_at"),
+                        );
+                    }
+                }
+            }
             // OpenCode was read whole above, and a terminal is a screen rather
             // than a conversation - what was said in one is only ever the
             // capture.
@@ -2053,7 +2073,7 @@ pub fn restore_transcript(
 /// (`.claude/projects/…`, `.codex/sessions/…` or `.pi/agent/sessions/…`), or
 /// None if the path is not one an agent would look in.
 fn native_relative_path(native_path: &str) -> Option<String> {
-    [".claude/", ".codex/", ".pi/"]
+    [".claude/", ".codex/", ".pi/", ".gemini/"]
         .into_iter()
         .find_map(|marker| {
             native_path
@@ -2526,7 +2546,10 @@ fn live_transcript_messages(record: &BackupRecord) -> Option<Vec<ExtractedMessag
         return None;
     }
     let kind = record.kind.parse::<AgentKind>().ok()?;
-    if !matches!(kind, AgentKind::Claude | AgentKind::Codex | AgentKind::Pi) {
+    if !matches!(
+        kind,
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Pi | AgentKind::Agy
+    ) {
         return None;
     }
     let metadata = fs::metadata(&record.native_path).ok()?;
@@ -4752,6 +4775,27 @@ mod tests {
         assert!(
             error.to_string().contains("unrecognised path"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn extract_messages_parses_agy_transcript_and_relative_path() {
+        let jsonl = br#"{"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:00Z","content":"sys"}
+{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:01Z","content":"fix alt screen"}
+{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:02Z","content":"Fixed alt screen handling."}
+"#;
+        let (messages, _) = extract_messages(AgentKind::Agy, jsonl);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].text, "fix alt screen");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].text, "Fixed alt screen handling.");
+        assert_eq!(
+            native_relative_path(
+                "/Users/me/.gemini/antigravity-cli/brain/id/.system_generated/logs/transcript.jsonl"
+            )
+            .as_deref(),
+            Some(".gemini/antigravity-cli/brain/id/.system_generated/logs/transcript.jsonl")
         );
     }
 }

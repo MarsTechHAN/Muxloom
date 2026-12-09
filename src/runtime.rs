@@ -55,6 +55,10 @@ const PI_LATEST: &str = "https://github.com/earendil-works/pi/releases/latest";
 /// is the same self-contained binary, and it arrives with something to check
 /// it against.
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+const AGY_MANIFESTS: &str =
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
+const AGY_PAYLOAD_PREFIX: &str =
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli/";
 const CODEX_NO_ALT_SCREEN_ARG: &str = "--no-alt-screen";
 const CODEX_NO_HISTORY_CONFIG: &str = "history.persistence=\"none\"";
 /// The terminal integration Codex is asked for: a spinner in the title while
@@ -127,6 +131,10 @@ fn unattended_mode(kind: AgentKind) -> Option<UnattendedMode> {
         AgentKind::OpenCode => Some(UnattendedMode {
             args: &["--auto"],
             conflicts: &["--auto"],
+        }),
+        AgentKind::Agy => Some(UnattendedMode {
+            args: &["--mode", "auto"],
+            conflicts: &["--mode", "--dangerously-skip-permissions"],
         }),
         AgentKind::Pi | AgentKind::Terminal => None,
     }
@@ -285,6 +293,20 @@ impl TargetPlatform {
                 ""
             }
         ))
+    }
+
+    fn agy_name(&self) -> Result<String> {
+        let os = match self.os.as_str() {
+            "linux" => "linux",
+            "darwin" => "darwin",
+            other => bail!("Agy controller download does not support target OS {other}"),
+        };
+        let arch = match self.arch.as_str() {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => bail!("Agy controller download does not support architecture {other}"),
+        };
+        Ok(format!("{os}_{arch}"))
     }
 }
 
@@ -1164,9 +1186,9 @@ impl Runtime {
                 progress(TaskProgress::pending(format!("Uploading {kind} {version}")));
                 self.upload_runtime_binary(target, &cache, "claude")?;
             }
-            // Codex and OpenCode each ship one self-contained executable
+            // Codex, OpenCode, and Agy each ship one self-contained executable
             // inside their package, so only that file need cross the wire.
-            (AgentKind::Codex | AgentKind::OpenCode, Transport::Ssh { .. }) => {
+            (AgentKind::Codex | AgentKind::OpenCode | AgentKind::Agy, Transport::Ssh { .. }) => {
                 progress(TaskProgress::pending(format!(
                     "Extracting {kind} {version}"
                 )));
@@ -1174,12 +1196,12 @@ impl Runtime {
                 progress(TaskProgress::pending(format!("Uploading {kind} {version}")));
                 self.upload_runtime_binary(target, &executable, kind.as_str())?;
             }
-            (AgentKind::OpenCode, Transport::Local) => {
+            (AgentKind::OpenCode | AgentKind::Agy, Transport::Local) => {
                 progress(TaskProgress::pending(format!(
                     "Installing {kind} {version}"
                 )));
                 let executable = extract_cached_bundle_executable(&cache, kind)?;
-                install_local_runtime_binary(&executable, "opencode")?;
+                install_local_runtime_binary(&executable, kind.as_str())?;
             }
             (AgentKind::Codex | AgentKind::Pi, Transport::Local) => {
                 progress(TaskProgress::pending(format!(
@@ -1362,6 +1384,31 @@ impl Runtime {
                     url,
                     digest,
                     algorithm,
+                    version,
+                    platform_name,
+                })
+            }
+            AgentKind::Agy => {
+                let platform_name = platform.agy_name()?;
+                progress(TaskProgress::pending("Resolving Agy release"));
+                let manifest = self.controller_fetch_text(
+                    &format!("{AGY_MANIFESTS}/{platform_name}.json"),
+                    controller_environment,
+                )?;
+                let manifest: Value = serde_json::from_str(&manifest)
+                    .context("Agy release manifest is invalid JSON")?;
+                let (version, url, digest) = agy_release_manifest(&manifest)?;
+                let asset = url
+                    .rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("agy.tar.gz")
+                    .to_string();
+                Ok(RemoteRelease {
+                    asset,
+                    url,
+                    digest,
+                    algorithm: DigestAlgorithm::Sha512,
                     version,
                     platform_name,
                 })
@@ -2681,6 +2728,9 @@ END {
         if kind == AgentKind::OpenCode {
             return self.scan_opencode_resumes(target, path);
         }
+        if kind == AgentKind::Agy {
+            return self.scan_agy_resumes(target, path);
+        }
         // The daemon reads the folder's own conversations with the same code
         // it matches sessions to them with: one request, no transcript sent
         // over the wire, nothing run on the machine but muxloomd. The shell
@@ -2757,6 +2807,16 @@ END {
         candidates.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
         candidates.truncate(50);
         Ok(candidates)
+    }
+
+    fn scan_agy_resumes(&self, target: &Target, path: &str) -> Result<Vec<ResumeCandidate>> {
+        let script = r#"printf '\036HOME\n%s\n' "$HOME"; printf '\036HISTORY\n'; if [ -f "$HOME/.gemini/antigravity-cli/history.jsonl" ]; then cat "$HOME/.gemini/antigravity-cli/history.jsonl"; fi"#;
+        let output = self.run_shell(target, script, false)?;
+        ensure_success(&output, "scan resumable sessions")?;
+        Ok(parse_agy_resumes(
+            path,
+            &String::from_utf8_lossy(&output.stdout),
+        ))
     }
 
     /// One OpenCode session as a document, asked for by id.
@@ -3288,25 +3348,26 @@ rm -f "$payload"
 "#
             )
         }
-        // OpenCode arrives as an npm package wrapped around one binary.
-        AgentKind::OpenCode => {
+        // OpenCode and Agy arrive as tarballs wrapped around one binary.
+        AgentKind::OpenCode | AgentKind::Agy => {
+            let name = kind.as_str();
             let inner = bundle_executable(kind);
             format!(
-                r#"stage="$HOME/.cache/muxloom/install/opencode.unpack.$$"
+                r#"stage="$HOME/.cache/muxloom/install/{name}.unpack.$$"
 rm -rf "$stage"
 mkdir -p "$stage"
 if ! tar -xzf "$payload" -C "$stage"; then
     rm -rf "$stage" "$payload"
-    printf 'could not unpack the opencode package\n' >&2
+    printf 'could not unpack the {name} package\n' >&2
     exit 65
 fi
 if [ ! -f "$stage/{inner}" ]; then
     rm -rf "$stage" "$payload"
-    printf 'the opencode package did not contain {inner}\n' >&2
+    printf 'the {name} package did not contain {inner}\n' >&2
     exit 65
 fi
 chmod 755 "$stage/{inner}"
-mv -f "$stage/{inner}" "$HOME/.local/bin/opencode"
+mv -f "$stage/{inner}" "$HOME/.local/bin/{name}"
 rm -rf "$stage" "$payload"
 "#
             )
@@ -3325,6 +3386,7 @@ fn bundle_executable(kind: AgentKind) -> &'static str {
         AgentKind::Codex => "bin/codex",
         AgentKind::Pi => "pi/pi",
         AgentKind::OpenCode => "package/bin/opencode",
+        AgentKind::Agy => "antigravity",
         _ => "",
     }
 }
@@ -3618,6 +3680,31 @@ fn registry_distribution(manifest: &Value) -> Result<(String, String, DigestAlgo
     Ok((url.to_string(), digest, algorithm))
 }
 
+/// What the Antigravity CLI release manifest says to download and verify.
+/// Only Google's official Antigravity release bucket prefix is accepted so a
+/// manifest cannot redirect the download onto an arbitrary host.
+fn agy_release_manifest(manifest: &Value) -> Result<(String, String, String)> {
+    let version = validate_release_name(
+        manifest
+            .get("version")
+            .and_then(Value::as_str)
+            .context("Agy release manifest names no version")?,
+    )?;
+    let url = manifest
+        .get("url")
+        .and_then(Value::as_str)
+        .context("Agy release manifest names no payload URL")?;
+    if !url.starts_with(AGY_PAYLOAD_PREFIX) {
+        bail!("Agy release manifest points outside the official release host");
+    }
+    let digest = manifest
+        .get("sha512")
+        .and_then(Value::as_str)
+        .context("Agy release manifest carries no sha512 digest")?;
+    validate_digest(digest, DigestAlgorithm::Sha512)?;
+    Ok((version, url.to_string(), digest.to_ascii_lowercase()))
+}
+
 /// Turn an npm `integrity` string into the plain hex digest the rest of the
 /// install path speaks. The registry writes it as `<algorithm>-<base64>`,
 /// which is the same number in another alphabet — and it, not us, picks which
@@ -3898,6 +3985,10 @@ const PI_PLACEHOLDERS: [&str; 3] = ["Ask anything", "Type a message", "Send a me
 #[cfg_attr(not(unix), allow(dead_code))]
 const OPENCODE_PLACEHOLDERS: [&str; 3] = ["Send a message", "Ask anything", "Type a message"];
 
+/// The empty-state strings Antigravity CLI (`agy`) shows in its composer box.
+#[cfg_attr(not(unix), allow(dead_code))]
+const AGY_PLACEHOLDERS: [&str; 3] = ["Ask anything", "Send a message", "Type a message"];
+
 /// Read a session's prompt box off its screen.
 ///
 /// [`Composer::Absent`] means the box was looked for and is not there — a
@@ -3923,6 +4014,7 @@ pub(crate) fn composer(kind: AgentKind, screen: &str) -> Option<Composer> {
         AgentKind::Codex => Some(codex_composer(tail)),
         AgentKind::Pi => Some(pi_composer(tail)),
         AgentKind::OpenCode => Some(opencode_composer(tail)),
+        AgentKind::Agy => Some(agy_composer(tail)),
         AgentKind::Terminal => None,
     }
 }
@@ -3953,7 +4045,114 @@ pub(crate) fn composer_text(kind: AgentKind, screen: &str) -> Option<String> {
         AgentKind::Codex => codex_composer_text(tail),
         AgentKind::Pi => pi_composer_text(tail),
         AgentKind::OpenCode => opencode_composer_text(tail),
+        AgentKind::Agy => agy_composer_text(tail),
         AgentKind::Terminal => None,
+    }
+}
+
+#[cfg(unix)]
+fn agy_composer_text(tail: &[&str]) -> Option<String> {
+    if let Some(bottom) = tail.iter().rposition(|line| is_rule(line))
+        && tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
+        && let Some(top) = tail[..bottom].iter().rposition(|line| is_rule(line))
+    {
+        let rows = &tail[top + 1..bottom];
+        if !rows.is_empty() && rows.len() <= CLAUDE_BOX_LINES {
+            let mut draft = String::new();
+            for (index, line) in rows.iter().enumerate() {
+                let line = line.trim();
+                let line = if index == 0 {
+                    line.strip_prefix(['❯', '›', '>', '»'])
+                        .unwrap_or(line)
+                        .trim()
+                } else {
+                    line
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                if !draft.is_empty() {
+                    draft.push('\n');
+                }
+                draft.push_str(line);
+            }
+            return if draft.is_empty()
+                || AGY_PLACEHOLDERS
+                    .iter()
+                    .any(|placeholder| draft.starts_with(placeholder))
+            {
+                Some(String::new())
+            } else {
+                Some(draft)
+            };
+        }
+    }
+    let row = live_composer_signal(tail)?;
+    let typed = tail[row]
+        .trim_start()
+        .trim_start_matches(|character| PROMPT_GLYPHS.contains(&character))
+        .trim();
+    if typed.is_empty()
+        || AGY_PLACEHOLDERS
+            .iter()
+            .any(|placeholder| typed.starts_with(placeholder))
+    {
+        Some(String::new())
+    } else {
+        Some(typed.to_string())
+    }
+}
+
+/// Read Antigravity CLI (`agy`)'s prompt box off its screen.
+fn agy_composer(tail: &[&str]) -> Composer {
+    if let Some(bottom) = tail.iter().rposition(|line| is_rule(line))
+        && tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
+        && let Some(top) = tail[..bottom].iter().rposition(|line| is_rule(line))
+    {
+        let rows = &tail[top + 1..bottom];
+        if !rows.is_empty() && rows.len() <= CLAUDE_BOX_LINES {
+            let typed: String = rows
+                .iter()
+                .enumerate()
+                .map(|(index, line)| {
+                    let line = line.trim();
+                    if index == 0 {
+                        line.strip_prefix(['❯', '›', '>', '»'])
+                            .unwrap_or(line)
+                            .trim()
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let typed = typed.trim();
+            return if typed.is_empty()
+                || AGY_PLACEHOLDERS
+                    .iter()
+                    .any(|placeholder| typed.starts_with(placeholder))
+            {
+                Composer::Ready
+            } else {
+                Composer::Occupied
+            };
+        }
+    }
+    let Some(row) = live_composer_signal(tail) else {
+        return Composer::Absent;
+    };
+    let typed = tail[row]
+        .trim_start()
+        .trim_start_matches(|character| PROMPT_GLYPHS.contains(&character))
+        .trim();
+    if typed.is_empty()
+        || AGY_PLACEHOLDERS
+            .iter()
+            .any(|placeholder| typed.starts_with(placeholder))
+    {
+        Composer::Ready
+    } else {
+        Composer::Occupied
     }
 }
 
@@ -4963,6 +5162,76 @@ fn parse_opencode_resume(row: &Value, path: &str) -> Option<ResumeCandidate> {
     })
 }
 
+fn parse_agy_resumes(path: &str, raw: &str) -> Vec<ResumeCandidate> {
+    let mut home = String::new();
+    let mut history = "";
+    for chunk in raw.split('\x1e') {
+        if let Some(rest) = chunk.strip_prefix("HOME\n") {
+            home = rest.trim().to_string();
+        } else if let Some(rest) = chunk.strip_prefix("HISTORY\n") {
+            history = rest;
+        }
+    }
+    let normalized_path = normalize_path(path);
+    let mut by_id: HashMap<String, (u64, Option<String>, Option<String>)> = HashMap::new();
+    for value in history.lines().filter_map(parse_json_line) {
+        let Some(id) = value.get("conversationId").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.trim().is_empty() {
+            continue;
+        }
+        let workspace = value
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(normalize_path);
+        if workspace.as_deref() != Some(normalized_path.as_str()) {
+            continue;
+        }
+        let timestamp = value.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+        let is_slash = value.get("type").and_then(Value::as_str) == Some("slash_command");
+        let display = (!is_slash)
+            .then(|| value.get("display").and_then(Value::as_str))
+            .flatten()
+            .map(clean_recap)
+            .filter(|text| crate::native_history::is_spoken(text));
+        let entry = by_id
+            .entry(id.to_string())
+            .or_insert_with(|| (timestamp, None, None));
+        if timestamp > entry.0 {
+            entry.0 = timestamp;
+        }
+        if let Some(text) = display {
+            if entry.1.is_none() {
+                entry.1 = Some(text.clone());
+            }
+            entry.2 = Some(text);
+        }
+    }
+    let mut candidates: Vec<ResumeCandidate> = by_id
+        .into_iter()
+        .map(|(id, (updated_ms, first_message, last_message))| {
+            let source_path = if home.is_empty() {
+                String::new()
+            } else {
+                format!("{home}/.gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl")
+            };
+            ResumeCandidate {
+                id,
+                kind: AgentKind::Agy,
+                source_path,
+                recap: None,
+                first_message,
+                last_message,
+                updated_at: crate::native_history::iso_timestamp(updated_ms),
+            }
+        })
+        .collect();
+    candidates.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    candidates.truncate(50);
+    candidates
+}
+
 fn parse_json_line(line: &str) -> Option<Value> {
     serde_json::from_str(line).ok()
 }
@@ -5085,7 +5354,9 @@ pub(crate) fn launch_arguments(
     if let Some(resume_id) = resume_id {
         match kind {
             AgentKind::Codex => args.extend(["resume".into(), resume_id.into()]),
-            AgentKind::Claude => args.extend(["--resume".into(), resume_id.into()]),
+            AgentKind::Claude | AgentKind::Agy => {
+                args.extend(["--resume".into(), resume_id.into()])
+            }
             AgentKind::Pi | AgentKind::OpenCode => {
                 args.extend(["--session".into(), resume_id.into()])
             }
@@ -5104,7 +5375,13 @@ pub(crate) fn launch_arguments(
         && kind != AgentKind::OpenCode
         && let Some(prompt) = initial_prompt
     {
-        args.push(prompt.into());
+        if kind == AgentKind::Agy {
+            // Antigravity CLI parses bare positional words as subcommands; its
+            // interactive initial prompt takes `--prompt-interactive`.
+            args.extend(["--prompt-interactive".into(), prompt.into()]);
+        } else {
+            args.push(prompt.into());
+        }
     }
     args
 }
@@ -7445,5 +7722,83 @@ mod tests {
         let environment = HomeEnvironment::without_home();
         environment.set("USERPROFILE", &profile);
         assert_eq!(local_install_home().unwrap(), profile);
+    }
+
+    #[test]
+    fn agy_launch_arguments_and_unattended_mode() {
+        let default = crate::config::Config::default()
+            .agents
+            .get(AgentKind::Agy)
+            .clone();
+        assert_eq!(
+            launch_arguments(&default, AgentKind::Agy, false, None, Some("fix bugs")),
+            vec!["--mode", "auto", "--prompt-interactive", "fix bugs"]
+        );
+        assert_eq!(
+            launch_arguments(&default, AgentKind::Agy, false, Some("conv-42"), None),
+            vec!["--mode", "auto", "--resume", "conv-42"]
+        );
+        let mut custom = default.clone();
+        custom.args = vec!["--dangerously-skip-permissions".into()];
+        assert_eq!(
+            launch_arguments(&custom, AgentKind::Agy, false, None, None),
+            vec!["--dangerously-skip-permissions"]
+        );
+        let mut wrapper = default;
+        wrapper.command = "/usr/local/bin/my-agy-wrapper".into();
+        assert!(launch_arguments(&wrapper, AgentKind::Agy, false, None, None).is_empty());
+    }
+
+    #[test]
+    fn agy_composer_reads_empty_placeholder_and_draft() {
+        let ready = "────────────────────────\n❯ Ask anything, @ to mention, / for actions\n────────────────────────";
+        assert_eq!(composer(AgentKind::Agy, ready), Some(Composer::Ready));
+        let occupied = "────────────────────────\n» draft message\n────────────────────────";
+        assert_eq!(composer(AgentKind::Agy, occupied), Some(Composer::Occupied));
+        assert_eq!(
+            composer_text(AgentKind::Agy, occupied).as_deref(),
+            Some("draft message")
+        );
+        assert_eq!(
+            composer(AgentKind::Agy, "Working..."),
+            Some(Composer::Absent)
+        );
+    }
+
+    #[test]
+    fn agy_release_manifest_accepts_official_bucket_and_rejects_foreign_host() {
+        let sha512 = "a".repeat(128);
+        let good = serde_json::json!({
+            "version": "1.5.27",
+            "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.27/darwin-arm/cli_mac_arm64.tar.gz",
+            "sha512": sha512,
+        });
+        let (version, url, digest) = agy_release_manifest(&good).unwrap();
+        assert_eq!(version, "1.5.27");
+        assert!(url.starts_with(AGY_PAYLOAD_PREFIX));
+        assert_eq!(digest.len(), 128);
+
+        let evil = serde_json::json!({
+            "version": "1.5.27",
+            "url": "https://evil.example/agy.tar.gz",
+            "sha512": sha512,
+        });
+        assert!(agy_release_manifest(&evil).is_err());
+    }
+
+    #[test]
+    fn parse_agy_resumes_filters_workspace_and_deduplicates() {
+        let raw = "\x1eHOME\n/Users/me\n\x1eHISTORY\n\
+            {\"display\":\"hello world\",\"timestamp\":1700000001000,\"workspace\":\"/work/app\",\"conversationId\":\"c-1\"}\n\
+            {\"display\":\"/settings\",\"timestamp\":1700000002000,\"workspace\":\"/work/app\",\"conversationId\":\"c-1\",\"type\":\"slash_command\"}\n\
+            {\"display\":\"other dir\",\"timestamp\":1700000003000,\"workspace\":\"/work/other\",\"conversationId\":\"c-2\"}\n";
+        let candidates = parse_agy_resumes("/work/app", raw);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "c-1");
+        assert_eq!(candidates[0].kind, AgentKind::Agy);
+        assert_eq!(candidates[0].first_message.as_deref(), Some("hello world"));
+        assert!(candidates[0].source_path.ends_with(
+            ".gemini/antigravity-cli/brain/c-1/.system_generated/logs/transcript.jsonl"
+        ));
     }
 }

@@ -2028,6 +2028,7 @@ pub fn parse_kind(word: &str) -> Option<AgentKind> {
         "pi" => Some(AgentKind::Pi),
         "codex" => Some(AgentKind::Codex),
         "opencode" => Some(AgentKind::OpenCode),
+        "agy" | "antigravity" => Some(AgentKind::Agy),
         _ => None,
     }
 }
@@ -4234,7 +4235,7 @@ fn handle(
                     .copied()
                     .unwrap_or(AgentKind::Claude);
                 format!(
-                    "· this chat starts {} — `/agent claude|pi|codex|opencode` to change",
+                    "· this chat starts {} — `/agent claude|pi|codex|opencode|agy` to change",
                     current.as_str()
                 )
             } else {
@@ -4244,7 +4245,7 @@ fn handle(
                         format!("· this chat will start {} from now on", kind.as_str())
                     }
                     None => format!(
-                        "· `{word}` is not one of codex / pi / claude / opencode — `/agent <kind>` to set the default"
+                        "· `{word}` is not one of codex / pi / claude / opencode / agy — `/agent <kind>` to set the default"
                     ),
                 }
             }

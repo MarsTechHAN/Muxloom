@@ -40,6 +40,7 @@ const CODEX: Color = Color::Cyan;
 const CLAUDE: Color = Color::Rgb(215, 119, 87);
 const OPENCODE: Color = Color::Rgb(168, 148, 255);
 const PI: Color = Color::Rgb(240, 196, 96);
+const AGY: Color = Color::Rgb(96, 165, 250);
 const TERMINAL: Color = Color::Green;
 const MUTED: Color = Color::DarkGray;
 /// The stripe behind a folder row, so the folders read as separate blocks.
@@ -6165,6 +6166,7 @@ pub fn agent_visual(kind: AgentKind) -> (&'static str, &'static str, Color) {
         AgentKind::Claude => ("✻", "Claude Code", CLAUDE),
         AgentKind::OpenCode => ("◈", "OpenCode", OPENCODE),
         AgentKind::Pi => ("π", "Pi", PI),
+        AgentKind::Agy => ("✦", "Agy", AGY),
         AgentKind::Terminal => ("▣", "Terminal", TERMINAL),
     }
 }
@@ -6181,11 +6183,13 @@ fn running_agent_effect(kind: AgentKind, frame: u64) -> &'static str {
     const CLAUDE_FRAMES: [&str; 6] = ["✻", "✽", "✶", "✳", "✶", "✽"];
     const OPENCODE_FRAMES: [&str; 4] = ["◈", "◇", "◆", "◇"];
     const PI_FRAMES: [&str; 4] = ["π", "ᴨ", "π", "∏"];
+    const AGY_FRAMES: [&str; 4] = ["✦", "✧", "⋆", "✧"];
     match kind {
         AgentKind::Codex => CODEX_FRAMES[(frame % CODEX_FRAMES.len() as u64) as usize],
         AgentKind::Claude => CLAUDE_FRAMES[(frame % CLAUDE_FRAMES.len() as u64) as usize],
         AgentKind::OpenCode => OPENCODE_FRAMES[(frame % OPENCODE_FRAMES.len() as u64) as usize],
         AgentKind::Pi => PI_FRAMES[(frame % PI_FRAMES.len() as u64) as usize],
+        AgentKind::Agy => AGY_FRAMES[(frame % AGY_FRAMES.len() as u64) as usize],
         AgentKind::Terminal => "▣",
     }
 }

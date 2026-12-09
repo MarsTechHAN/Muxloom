@@ -66,9 +66,9 @@ fn assistant_line(kind: AgentKind, line: &str) -> Option<&str> {
     let content = match kind {
         AgentKind::Codex => line.strip_prefix('•').or_else(|| line.strip_prefix('●'))?,
         AgentKind::Claude => line.strip_prefix('⏺').or_else(|| line.strip_prefix('●'))?,
-        // OpenCode and Pi mark a turn with a bullet too, so take any of the
-        // three rather than guess which; a wrong guess only costs a recap.
-        AgentKind::OpenCode | AgentKind::Pi => line
+        // OpenCode, Pi, and Agy mark a turn with a bullet too, so take any of
+        // the three rather than guess which; a wrong guess only costs a recap.
+        AgentKind::OpenCode | AgentKind::Pi | AgentKind::Agy => line
             .strip_prefix('•')
             .or_else(|| line.strip_prefix('●'))
             .or_else(|| line.strip_prefix('⏺'))?,
@@ -122,9 +122,9 @@ fn is_tool_or_status(kind: AgentKind, content: &str) -> bool {
                 .iter()
                 .any(|prefix| lowercase.starts_with(prefix))
         }
-        // The shared prefixes above already cover the status lines these two
-        // print; a tool call reads as `name(argument)` in both.
-        AgentKind::OpenCode | AgentKind::Pi => {
+        // The shared prefixes above already cover the status lines these
+        // print; a tool call reads as `name(argument)`.
+        AgentKind::OpenCode | AgentKind::Pi | AgentKind::Agy => {
             let first = content.split_whitespace().next().unwrap_or_default();
             first
                 .split_once('(')

@@ -1,7 +1,7 @@
 # Muxloom · 中文指南
 
 <p align="center">
-  跨本地与 SSH 机器、可持续存活的 Codex、Claude Code、OpenCode、Pi 与 Shell 会话终端工作台。
+  跨本地与 SSH 机器、可持续存活的 Codex、Claude Code、OpenCode、Pi、Agy 与 Shell 会话终端工作台。
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@ brew install --HEAD marstechhan/muxloom/muxloom-nightly   # nightly：main 上�
 ### 项目概览
 
 Muxloom 是一个用 Rust 实现的终端工作台，用于从一个 TUI 管理分布在多台机器、多个
-目录中的 Codex、Claude Code、OpenCode、Pi 和普通 Shell 会话。它提供：
+目录中的 Codex、Claude Code、OpenCode、Pi、Agy（Antigravity CLI）和普通 Shell 会话。它提供：
 
 - 从 `~/.ssh/config` 加载 SSH 目标，并同时管理本机；
 - 按机器、目录分组或 Flat 模式浏览会话；
@@ -363,7 +363,7 @@ Reporting 的程序。
 
 - `refresh_interval_ms`、SSH Timeout、History 大小和分段行数；
 - SSH Config 路径、全局 Attention Patterns；
-- Codex、Claude、OpenCode、Pi、Terminal 的 `command`、`args`、安装命令与 `sync_files`；
+- Codex、Claude、OpenCode、Pi、Agy、Terminal 的 `command`、`args`、安装命令与 `sync_files`；
 - 全局和每台机器独立的 `NAME=value` 环境变量；
 - 每台机器独立的 `REMOTE_PORT:LOCAL_HOST:LOCAL_PORT` Reverse Tunnel；
 - companion 命令和可选 Controller 本地 binary 路径；
@@ -373,12 +373,13 @@ Reporting 的程序。
 `command` 是单个可执行文件名或路径，参数作为结构化数组传输。Pipe、Redirect 或复杂初始化
 应写入 Wrapper。Muxloom 启动的会话前面没有人坐着，因此每个 Runtime 都以各自的无人值守模式
 启动：Claude `--permission-mode auto`、Codex `--sandbox workspace-write --ask-for-approval
-never`、OpenCode `--auto`（Pi 本来就不问）。在 `args` 里指定了模式——哪怕是更严格的——就用
+never`、OpenCode `--auto`、Agy `--mode auto`（Pi 本来就不问）。在 `args` 里指定了模式——哪怕是更严格的——就用
 指定的那个。Daemon 在真正拉起进程时会再确认一次，所以即使发起启动的是升级前遗留的旧
 Controller，会话也不会停在第一个确认框上；它只会把某个 Runtime 的参数加到该 Runtime 自己的
 可执行文件上，不会加到 Wrapper 上。出于同样的原因，启动时指定的工作目录会在进程拉起之前
 先记为受信任——Claude 写 `~/.claude.json` 的 `hasTrustDialogAccepted`，Codex 写
-`~/.codex/config.toml` 里 `[projects]` 下的 `trust_level = "trusted"`。否则 Runtime 一上来
+`~/.codex/config.toml` 里 `[projects]` 下的 `trust_level = "trusted"`，Agy 写
+`~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces`。否则 Runtime 一上来
 就问"你信任这个目录里的文件吗"，而这个问题没有人可问：会话显示的是对话框而不是输入框，
 发给它的消息会一直等一个永远不会出现的输入框。你已经表过态的目录保留你的答案，包括拒绝。
 在 daemon 环境里设 `MUXLOOM_TRUST_DIRECTORY=0` 可以完全不碰这两个文件，自己去点对话框。

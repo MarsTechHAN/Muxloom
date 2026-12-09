@@ -603,7 +603,7 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
         input_schema: schema_across(
             flavor,
             json!({
-                "kind": { "type": "string", "enum": ["codex", "claude", "pi", "opencode", "terminal"] },
+                "kind": { "type": "string", "enum": ["codex", "claude", "pi", "opencode", "agy", "terminal"] },
                 "path": {
                     "type": "string",
                     "description": match flavor {
@@ -625,7 +625,7 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
                 },
                 "may_launch": {
                     "type": "array",
-                    "items": { "type": "string", "enum": ["codex", "claude", "pi", "opencode", "terminal"] },
+                    "items": { "type": "string", "enum": ["codex", "claude", "pi", "opencode", "agy", "terminal"] },
                     "description": "Runtimes it may start. Defaults to your own kind; [] means \
                                     it does the work itself.",
                 },
@@ -723,7 +723,7 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
                 "query": { "type": "string", "description": "Text to look for, matched case-insensitively." },
                 "machines": { "type": "array", "items": { "type": "string" }, "description": "Machine ids from list_machines. Default: every enabled machine." },
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Only conversations held in these directories or below them." },
-                "kinds": { "type": "array", "items": { "type": "string", "enum": ["codex", "claude", "pi", "opencode", "terminal"] } },
+                "kinds": { "type": "array", "items": { "type": "string", "enum": ["codex", "claude", "pi", "opencode", "agy", "terminal"] } },
                 "since": { "type": "integer", "description": "Epoch ms: only conversations started at or after this." },
                 "until": { "type": "integer", "description": "Epoch ms: only conversations started at or before this." },
                 "limit": { "type": "integer", "description": "Most hits to return, 1-100. Default 20." },

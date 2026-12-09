@@ -121,6 +121,7 @@ pub fn threads_for(kind: AgentKind, cwd: &str, since: u64) -> Vec<NativeThread> 
         AgentKind::Codex => codex_threads(&home.join(".codex"), cwd, since),
         AgentKind::Pi => pi_threads(&home.join(".pi").join("agent").join("sessions"), cwd, since),
         AgentKind::OpenCode => opencode_threads(cwd, since),
+        AgentKind::Agy => agy_threads(&home.join(".gemini").join("antigravity-cli"), cwd, since),
         // A terminal keeps no transcript of its own; muxloom's history is all
         // there is to read.
         AgentKind::Terminal => Vec::new(),
@@ -151,6 +152,7 @@ pub fn resumable(kind: AgentKind, cwd: &str, limit: usize) -> Vec<NativeThread> 
         AgentKind::Claude => claude_threads(&home.join(".claude").join("projects"), cwd, 0),
         AgentKind::Pi => pi_threads(&home.join(".pi").join("agent").join("sessions"), cwd, 0),
         AgentKind::Codex => codex_resumable(&home.join(".codex"), cwd, limit),
+        AgentKind::Agy => agy_threads(&home.join(".gemini").join("antigravity-cli"), cwd, 0),
         AgentKind::OpenCode | AgentKind::Terminal => Vec::new(),
     };
     threads.sort_by_key(|thread| Reverse(thread.updated_at));
@@ -214,6 +216,12 @@ pub fn reread(kind: AgentKind, path: &Path, id: &str) -> Option<NativeThread> {
         AgentKind::OpenCode => opencode_snapshot()
             .into_iter()
             .find(|thread| thread.id == id),
+        AgentKind::Agy => {
+            let root = crate::config::home_dir_option()?
+                .join(".gemini")
+                .join("antigravity-cli");
+            agy_thread(&root, path, id, updated_at)
+        }
         AgentKind::Terminal => None,
     }
 }
@@ -222,30 +230,26 @@ pub fn reread(kind: AgentKind, path: &Path, id: &str) -> Option<NativeThread> {
 /// daemon is about to run: `claude --resume <id>`, `codex resume <id>`,
 /// `pi --session <id>`, `opencode --session <id>`.
 pub fn resume_seed(kind: AgentKind, args: &[String]) -> Option<String> {
-    let flag = match kind {
-        AgentKind::Claude => "--resume",
-        AgentKind::Codex => "resume",
-        AgentKind::Pi | AgentKind::OpenCode => "--session",
+    let flags: &[&str] = match kind {
+        AgentKind::Claude => &["--resume"],
+        AgentKind::Codex => &["resume"],
+        AgentKind::Pi | AgentKind::OpenCode => &["--session"],
+        AgentKind::Agy => &["--resume", "--conversation", "-r"],
         AgentKind::Terminal => return None,
     };
-    // `--flag=value` is only a form a flag has; Codex's is a subcommand.
-    let joined = flag.starts_with("--").then(|| format!("{flag}="));
     for (index, argument) in args.iter().enumerate() {
-        if let Some(id) = joined
-            .as_deref()
-            .and_then(|joined| argument.strip_prefix(joined))
-        {
-            return (!id.is_empty()).then(|| id.to_string());
-        }
-        if argument == flag {
-            let id = args.get(index + 1)?;
-            // Empty is not an id, the same as it is not one in the joined
-            // form. A blank word after the flag used to be read as a thread
-            // named "", and that name went onto the record: two launches in
-            // one folder that both said nothing then agreed on a thread, and
-            // a reopen matching on that seed would repoint one of them onto
-            // the other's number with its fleet still hanging off it.
-            return (!id.is_empty() && !id.starts_with('-')).then(|| id.clone());
+        for flag in flags {
+            if flag.starts_with('-')
+                && let Some(id) = argument
+                    .strip_prefix(flag)
+                    .and_then(|rest| rest.strip_prefix('='))
+            {
+                return (!id.is_empty()).then(|| id.to_string());
+            }
+            if argument == flag {
+                let id = args.get(index + 1)?;
+                return (!id.is_empty() && !id.starts_with('-')).then(|| id.clone());
+            }
         }
     }
     None
@@ -943,6 +947,167 @@ fn codex_agent_text(value: &Value) -> Option<String> {
         return None;
     }
     clean_message(payload.get("message").and_then(Value::as_str)?)
+}
+
+fn agy_threads(root: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
+    let cwd = normalize_path(cwd);
+    let index = agy_history_index(&root.join("history.jsonl"));
+    let brain = root.join("brain");
+    let mut threads = Vec::new();
+    for (id, entry) in index {
+        if entry.cwd != cwd {
+            continue;
+        }
+        let path = brain
+            .join(&id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let file_updated = last_written(&path).unwrap_or(0);
+        let updated_at = file_updated.max(entry.updated_at);
+        if updated_at < since {
+            continue;
+        }
+        if let Some(thread) = agy_thread_with_entry(&path, &id, updated_at, Some(&entry)) {
+            threads.push(thread);
+        }
+    }
+    threads
+}
+
+fn agy_thread(root: &Path, path: &Path, id: &str, updated_at: u64) -> Option<NativeThread> {
+    let index = agy_history_index(&root.join("history.jsonl"));
+    agy_thread_with_entry(path, id, updated_at, index.get(id))
+}
+
+struct AgyHistoryEntry {
+    cwd: String,
+    started_at: u64,
+    updated_at: u64,
+    first_message: Option<String>,
+    last_message: Option<String>,
+}
+
+fn agy_history_index(path: &Path) -> HashMap<String, AgyHistoryEntry> {
+    let mut index = HashMap::<String, AgyHistoryEntry>::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return index;
+    };
+    for value in text.lines().filter_map(parse_line) {
+        let Some(id) = value.get("conversationId").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.trim().is_empty() {
+            continue;
+        }
+        let Some(workspace) = value
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(normalize_path)
+        else {
+            continue;
+        };
+        let timestamp = value.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+        let is_slash = value.get("type").and_then(Value::as_str) == Some("slash_command");
+        let display = (!is_slash)
+            .then(|| value.get("display").and_then(Value::as_str))
+            .flatten()
+            .and_then(clean_message);
+        let entry = index
+            .entry(id.to_string())
+            .or_insert_with(|| AgyHistoryEntry {
+                cwd: workspace.clone(),
+                started_at: timestamp,
+                updated_at: timestamp,
+                first_message: None,
+                last_message: None,
+            });
+        if entry.cwd.is_empty() {
+            entry.cwd = workspace;
+        }
+        if timestamp > 0 && (entry.started_at == 0 || timestamp < entry.started_at) {
+            entry.started_at = timestamp;
+        }
+        if timestamp > entry.updated_at {
+            entry.updated_at = timestamp;
+        }
+        if let Some(message) = display {
+            if entry.first_message.is_none() {
+                entry.first_message = Some(message.clone());
+            }
+            entry.last_message = Some(message);
+        }
+    }
+    index
+}
+
+fn agy_thread_with_entry(
+    path: &Path,
+    id: &str,
+    updated_at: u64,
+    entry: Option<&AgyHistoryEntry>,
+) -> Option<NativeThread> {
+    let head = read_head(path, HEAD_BYTES);
+    let tail = read_tail(path, TAIL_BYTES);
+    let mut started_at = entry.map(|entry| entry.started_at).unwrap_or(0);
+    let mut first_message = None;
+    let mut last_message = None;
+    if let Some(head) = head.as_deref() {
+        for value in head.lines().filter_map(parse_line) {
+            if started_at == 0
+                && let Some(ts) = value
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_timestamp)
+            {
+                started_at = ts;
+            }
+            if first_message.is_none() {
+                first_message = agy_user_text(&value).and_then(clean_message);
+            }
+            if let Some(reply) = agy_assistant_text(&value).and_then(clean_message) {
+                last_message = Some(reply);
+            }
+        }
+    }
+    if let Some(tail) = tail.as_deref() {
+        for value in tail.lines().filter_map(parse_line) {
+            if let Some(reply) = agy_assistant_text(&value).and_then(clean_message) {
+                last_message = Some(reply);
+            }
+        }
+    }
+    let cwd = entry.map(|entry| entry.cwd.clone()).unwrap_or_default();
+    let first_message = first_message.or_else(|| entry.and_then(|e| e.first_message.clone()));
+    let last_message = last_message.or_else(|| entry.and_then(|e| e.last_message.clone()));
+    if cwd.is_empty() && head.is_none() {
+        return None;
+    }
+    Some(NativeThread {
+        id: id.to_string(),
+        path: path.to_path_buf(),
+        cwd,
+        started_at,
+        updated_at,
+        forked_from: None,
+        title: None,
+        last_message,
+        first_message,
+    })
+}
+
+fn agy_user_text(value: &Value) -> Option<&str> {
+    (value.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT")
+        && value.get("type").and_then(Value::as_str) == Some("USER_INPUT"))
+    .then(|| value.get("content").and_then(Value::as_str))
+    .flatten()
+}
+
+fn agy_assistant_text(value: &Value) -> Option<&str> {
+    (value.get("source").and_then(Value::as_str) == Some("MODEL")
+        && value.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE"))
+    .then(|| value.get("content").and_then(Value::as_str))
+    .flatten()
 }
 
 fn pi_threads(sessions: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
@@ -2620,5 +2785,55 @@ mod tests {
         }];
         assert_eq!(assign_threads(&sessions, &[thread("older", 1_000)]), [None]);
         assert_eq!(assign_threads(&sessions, &[]), [None]);
+    }
+
+    #[test]
+    fn agy_resume_seed_parses_all_flag_forms() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            resume_seed(AgentKind::Agy, &args(&["--resume", "conv-1"])).as_deref(),
+            Some("conv-1")
+        );
+        assert_eq!(
+            resume_seed(AgentKind::Agy, &args(&["--conversation=conv-2"])).as_deref(),
+            Some("conv-2")
+        );
+        assert_eq!(
+            resume_seed(AgentKind::Agy, &args(&["-r", "conv-3"])).as_deref(),
+            Some("conv-3")
+        );
+    }
+
+    #[test]
+    fn agy_threads_discovers_conversations_for_workspace() {
+        let root = std::env::temp_dir().join(format!("muxloom-agy-threads-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let logs = root
+            .join("brain")
+            .join("conv-99")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            root.join("history.jsonl"),
+            "{\"display\":\"add agy support\",\"timestamp\":1700000005000,\"workspace\":\"/work/repo\",\"conversationId\":\"conv-99\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            logs.join("transcript.jsonl"),
+            "{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"2026-01-01T00:00:00Z\",\"content\":\"add agy support\"}\n\
+             {\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-01-01T00:00:05Z\",\"content\":\"Added Agy support.\"}\n",
+        )
+        .unwrap();
+
+        let threads = agy_threads(&root, "/work/repo", 1);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "conv-99");
+        assert_eq!(threads[0].first_message.as_deref(), Some("add agy support"));
+        assert_eq!(
+            threads[0].last_message.as_deref(),
+            Some("Added Agy support.")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

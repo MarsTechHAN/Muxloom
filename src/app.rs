@@ -1266,6 +1266,7 @@ pub const fn agent_section(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "Claude",
         AgentKind::OpenCode => "OpenCode",
         AgentKind::Pi => "Pi",
+        AgentKind::Agy => "Agy",
         AgentKind::Terminal => "Terminal",
     }
 }
@@ -1277,6 +1278,7 @@ pub const fn install_action(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "Install Claude",
         AgentKind::OpenCode => "Install OpenCode",
         AgentKind::Pi => "Install Pi",
+        AgentKind::Agy => "Install Agy",
         AgentKind::Terminal => "Install Terminal",
     }
 }
@@ -9251,7 +9253,7 @@ impl App {
     /// only those — this machine's, or both when the probe found neither and
     /// the install prompt will handle it.
     pub fn moderator_kinds(&self) -> Vec<AgentKind> {
-        const MODERATES: [AgentKind; 2] = [AgentKind::Codex, AgentKind::Claude];
+        const MODERATES: [AgentKind; 3] = [AgentKind::Codex, AgentKind::Claude, AgentKind::Agy];
         let installed: Vec<_> = self
             .offered_agent_kinds(LOCAL_TARGET_ID)
             .into_iter()
@@ -21689,7 +21691,12 @@ mod tests {
             worker,
         );
         app.targets[0].state = ConnectionState::Online;
-        for kind in [AgentKind::Codex, AgentKind::Claude, AgentKind::Pi] {
+        for kind in [
+            AgentKind::Codex,
+            AgentKind::Claude,
+            AgentKind::Pi,
+            AgentKind::Agy,
+        ] {
             app.targets[0].probe.set(kind, true);
         }
 

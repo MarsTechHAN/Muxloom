@@ -2619,6 +2619,7 @@ mod platform {
                                             | Some(AgentKind::Claude)
                                             | Some(AgentKind::OpenCode)
                                             | Some(AgentKind::Pi)
+                                            | Some(AgentKind::Agy)
                                     );
                                     // For an adoption, `on_alt` cannot gate the force path: the mirror was
                                     // rebuilt by replaying only the bounded history tail

@@ -2,7 +2,7 @@
 
 # Muxloom
 
-**A terminal-native workspace for persistent Codex, Claude Code, OpenCode, Pi, and shell sessions across local and SSH machines.**
+**A terminal-native workspace for persistent Codex, Claude Code, OpenCode, Pi, Agy, and shell sessions across local and SSH machines.**
 
 [English](./README.md) · [中文](./README.zh-CN.md) · [Releases](https://github.com/MarsTechHAN/Muxloom/releases) · [CI](https://github.com/MarsTechHAN/Muxloom/actions/workflows/regression.yml)
 
@@ -58,7 +58,7 @@ all backed by a daemon that owns the real PTYs.
 It brings together:
 
 - SSH targets from `~/.ssh/config` plus the local machine;
-- persistent **Codex**, **Claude Code**, **OpenCode**, **Pi**, and ordinary
+- persistent **Codex**, **Claude Code**, **OpenCode**, **Pi**, **Agy** (Antigravity CLI), and ordinary
   **shell** sessions, offered per machine according to what is installed there;
 - resumable histories, recaps, archive, global search, and attention alerts;
 - a remote file browser with syntax-highlighted text, image, and video previews;
@@ -658,6 +658,12 @@ args = []
 install = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent"
 sync_files = ["~/.pi/agent/auth.json"]
 
+[agents.agy]
+command = "agy"
+args = []
+install = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+sync_files = ["~/.gemini/antigravity-cli/settings.json", "~/.gemini/antigravity-cli/antigravity-oauth-token", "~/.gemini/config/config.json"]
+
 # Empty means the target user's SHELL, then /bin/sh.
 [agents.terminal]
 command = ""
@@ -685,8 +691,8 @@ args = ["--sandbox", "read-only"]
   shell string. Use a wrapper executable for pipes or redirects.
 - Nobody is sitting in front of a session muxloom starts, so each runtime is
   launched in its own unattended mode: Claude `--permission-mode auto`, Codex
-  `--sandbox workspace-write --ask-for-approval never`, OpenCode `--auto` (pi
-  asks for nothing). Naming a mode in `args` — including a narrower one, as
+  `--sandbox workspace-write --ask-for-approval never`, OpenCode `--auto`, Agy
+  `--mode auto` (pi asks for nothing). Naming a mode in `args` — including a narrower one, as
   above — uses that one instead. The daemon checks this again as it spawns, so
   a session started through a muxloom left over from an older build still comes
   up unattended rather than stopping at its first prompt; it only ever adds a

@@ -149,6 +149,7 @@ pub struct AgentCommands {
     pub claude: CommandConfig,
     pub opencode: CommandConfig,
     pub pi: CommandConfig,
+    pub agy: CommandConfig,
     pub terminal: CommandConfig,
 }
 
@@ -204,6 +205,16 @@ impl Default for AgentCommands {
                     "~/.pi/agent/settings.json".into(),
                 ],
             },
+            agy: CommandConfig {
+                command: "agy".into(),
+                args: Vec::new(),
+                install: "curl -fsSL https://antigravity.google/cli/install.sh | bash".into(),
+                sync_files: vec![
+                    "~/.gemini/antigravity-cli/settings.json".into(),
+                    "~/.gemini/antigravity-cli/antigravity-oauth-token".into(),
+                    "~/.gemini/config/config.json".into(),
+                ],
+            },
             terminal: CommandConfig::default(),
         }
     }
@@ -216,6 +227,7 @@ impl AgentCommands {
             AgentKind::Claude => &self.claude,
             AgentKind::OpenCode => &self.opencode,
             AgentKind::Pi => &self.pi,
+            AgentKind::Agy => &self.agy,
             AgentKind::Terminal => &self.terminal,
         }
     }
@@ -226,6 +238,7 @@ impl AgentCommands {
             AgentKind::Claude => &mut self.claude,
             AgentKind::OpenCode => &mut self.opencode,
             AgentKind::Pi => &mut self.pi,
+            AgentKind::Agy => &mut self.agy,
             AgentKind::Terminal => &mut self.terminal,
         }
     }
@@ -247,6 +260,7 @@ pub struct HostConfig {
     pub claude: Option<CommandConfig>,
     pub opencode: Option<CommandConfig>,
     pub pi: Option<CommandConfig>,
+    pub agy: Option<CommandConfig>,
     pub terminal: Option<CommandConfig>,
     pub environment: Option<String>,
     pub reverse_tunnel: Option<String>,
@@ -265,6 +279,7 @@ impl HostConfig {
             AgentKind::Claude => &mut self.claude,
             AgentKind::OpenCode => &mut self.opencode,
             AgentKind::Pi => &mut self.pi,
+            AgentKind::Agy => &mut self.agy,
             AgentKind::Terminal => &mut self.terminal,
         }
     }
@@ -325,6 +340,7 @@ impl Config {
             AgentKind::Claude => host.claude.as_ref(),
             AgentKind::OpenCode => host.opencode.as_ref(),
             AgentKind::Pi => host.pi.as_ref(),
+            AgentKind::Agy => host.agy.as_ref(),
             AgentKind::Terminal => host.terminal.as_ref(),
         });
         override_command.unwrap_or_else(|| self.agents.get(kind))
@@ -689,8 +705,9 @@ read_only = false
 
 # Nobody is sitting in front of a session muxloom starts, so each runtime is
 # launched in its own unattended mode: Claude `--permission-mode auto`, Codex
-# `--sandbox workspace-write --ask-for-approval never`, OpenCode `--auto`. Name
-# a mode in `args` and that one is used instead — including a narrower one.
+# `--sandbox workspace-write --ask-for-approval never`, OpenCode `--auto`, Agy
+# `--mode auto`. Name a mode in `args` and that one is used instead — including
+# a narrower one.
 [agents.codex]
 command = "codex"
 args = []
@@ -718,6 +735,12 @@ command = "pi"
 args = []
 install = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent"
 sync_files = ["~/.pi/agent/auth.json", "~/.pi/agent/settings.json"]
+
+[agents.agy]
+command = "agy"
+args = []
+install = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+sync_files = ["~/.gemini/antigravity-cli/settings.json", "~/.gemini/antigravity-cli/antigravity-oauth-token", "~/.gemini/config/config.json"]
 
 # Empty command means the user's SHELL (or /bin/sh).
 [agents.terminal]
@@ -805,7 +828,7 @@ mod tests {
         }
         // Where a vendor leaves a platform without a build, `install` is what
         // the settings panel falls back to — never the only way in.
-        for kind in [AgentKind::OpenCode, AgentKind::Pi] {
+        for kind in [AgentKind::OpenCode, AgentKind::Pi, AgentKind::Agy] {
             assert!(
                 !config.agents.get(kind).install.trim().is_empty(),
                 "{kind} has no installer to fall back on"
@@ -834,6 +857,7 @@ mod tests {
                 claude: None,
                 opencode: None,
                 pi: None,
+                agy: None,
                 terminal: None,
                 environment: None,
                 reverse_tunnel: None,
