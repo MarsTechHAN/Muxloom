@@ -1355,6 +1355,9 @@ fn render_vt_screen(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, s
                 let Some(source) = screen.cell(top + row, col) else {
                     continue;
                 };
+                if source.is_wide_continuation() {
+                    continue;
+                }
                 let destination = &mut buffer[(area.x + col, area.y + row)];
                 let contents = source.contents();
                 // A pane narrower than the grid ends where it ends: a wide

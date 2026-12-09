@@ -2,6 +2,7 @@ use std::{
     io::{Read, Write},
     sync::mpsc,
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -45,6 +46,17 @@ const SCROLLBACK_LINES: usize = 100_000;
 /// burst, and the burst is watched scrolling past rather than waited out.
 const DRAIN_BUDGET: usize = 256 * 1024;
 
+/// Maximum bytes buffered while waiting for a Synchronized Output (`?2026l`)
+/// closing marker before flushing to keep rendering responsive.
+const SYNC_OUTPUT_MAX_BYTES: usize = 512 * 1024;
+/// Maximum time an unclosed `?2026h` synchronized-output block may hold back
+/// display updates before flushing automatically.
+const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(40);
+/// Cap on cell count allocated by `buffered_rows` when expanding a transient
+/// replay parser to avoid multi-gigabyte allocations on wide/deep histories.
+#[cfg(any(unix, test))]
+const MAX_REPLAY_CELLS: usize = 4_000_000;
+
 /// Rows of rendered scrollback to ask the daemon for when attaching.
 ///
 /// Replaying the tail of a session's raw output repaints the screen but is a
@@ -63,6 +75,9 @@ pub struct TerminalSession {
     parser: vt100::Parser,
     inline: InlineScrollback,
     activity: ActivityTracker,
+    sync_pending: Vec<u8>,
+    sync_started_at: Option<Instant>,
+    initial_seed_pending: bool,
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Box<dyn Write + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
@@ -206,6 +221,9 @@ impl TerminalSession {
             parser: vt100::Parser::new(height, width, SCROLLBACK_LINES),
             inline: InlineScrollback::default(),
             activity: ActivityTracker::default(),
+            sync_pending: Vec::new(),
+            sync_started_at: None,
+            initial_seed_pending: false,
             master: Some(pair.master),
             writer: Some(writer),
             child: Some(child),
@@ -240,6 +258,9 @@ impl TerminalSession {
             parser: vt100::Parser::new(height, width, SCROLLBACK_LINES),
             inline: InlineScrollback::default(),
             activity: ActivityTracker::default(),
+            sync_pending: Vec::new(),
+            sync_started_at: None,
+            initial_seed_pending: true,
             master: None,
             writer: None,
             child: None,
@@ -261,40 +282,146 @@ impl TerminalSession {
     pub fn drain(&mut self) -> bool {
         let mut changed = false;
         let mut taken = 0;
-        if let Some(daemon) = &mut self.daemon {
+        let mut got_bytes = false;
+        if self.daemon.is_some() {
+            let timestamp = if self.initial_seed_pending {
+                0
+            } else {
+                now_ms()
+            };
             while taken < DRAIN_BUDGET {
-                let Some(bytes) = daemon.stream.try_read() else {
+                let Some(bytes) = self.daemon.as_mut().and_then(|d| d.stream.try_read()) else {
                     break;
                 };
                 taken += bytes.len();
-                self.activity.process(&bytes, now_ms());
-                self.inline.process(&mut self.parser, &bytes);
-                changed = true;
+                got_bytes = true;
+                self.activity.process(&bytes, timestamp);
+                if self.process_with_sync(&bytes) {
+                    changed = true;
+                }
             }
-            if daemon.stream.is_closed() && !self.closed {
+            if got_bytes && self.initial_seed_pending {
+                self.initial_seed_pending = false;
+            }
+            if self
+                .daemon
+                .as_ref()
+                .is_some_and(|daemon| daemon.stream.is_closed())
+                && !self.closed
+            {
+                if !self.sync_pending.is_empty() {
+                    let pending = std::mem::take(&mut self.sync_pending);
+                    self.sync_started_at = None;
+                    self.inline.process(&mut self.parser, &pending);
+                }
                 self.closed = true;
                 changed = true;
             }
-        } else if let Some(events) = &self.events {
+        } else if self.events.is_some() {
             while taken < DRAIN_BUDGET {
-                let Ok(event) = events.try_recv() else {
+                let Ok(event) = self.events.as_ref().expect("checked above").try_recv() else {
                     break;
                 };
                 match event {
                     TerminalEvent::Output(bytes) => {
                         taken += bytes.len();
                         self.activity.process(&bytes, now_ms());
-                        self.inline.process(&mut self.parser, &bytes);
-                        changed = true;
+                        if self.process_with_sync(&bytes) {
+                            changed = true;
+                        }
                     }
                     TerminalEvent::Closed => {
+                        if !self.sync_pending.is_empty() {
+                            let pending = std::mem::take(&mut self.sync_pending);
+                            self.sync_started_at = None;
+                            self.inline.process(&mut self.parser, &pending);
+                        }
                         self.closed = true;
                         changed = true;
                     }
                 }
             }
         }
+        if self.flush_expired_sync() {
+            changed = true;
+        }
         changed
+    }
+
+    /// Feed incoming PTY bytes while coalescing Synchronized Output
+    /// (`CSI ? 2026 h` .. `CSI ? 2026 l`) blocks so full-screen TUIs never
+    /// render half-painted frames.
+    fn process_with_sync(&mut self, bytes: &[u8]) -> bool {
+        const BSU: &[u8] = b"\x1b[?2026h";
+        const ESU: &[u8] = b"\x1b[?2026l";
+
+        if self.sync_pending.is_empty() {
+            let Some(start) = find_subslice(bytes, BSU) else {
+                self.inline.process(&mut self.parser, bytes);
+                return true;
+            };
+            let mut rendered = false;
+            if start > 0 {
+                self.inline.process(&mut self.parser, &bytes[..start]);
+                rendered = true;
+            }
+            self.sync_pending.extend_from_slice(&bytes[start..]);
+            self.sync_started_at = Some(Instant::now());
+            return self.try_flush_sync(ESU) || rendered;
+        }
+        self.sync_pending.extend_from_slice(bytes);
+        self.try_flush_sync(ESU)
+    }
+
+    fn try_flush_sync(&mut self, esu: &[u8]) -> bool {
+        const BSU: &[u8] = b"\x1b[?2026h";
+        if let Some(last_end) = rfind_subslice(&self.sync_pending, esu) {
+            let end_pos = last_end + esu.len();
+            let flush_until = find_subslice(&self.sync_pending[end_pos..], BSU)
+                .map(|rel| end_pos + rel)
+                .unwrap_or(self.sync_pending.len());
+            let ready = self.sync_pending.drain(..flush_until).collect::<Vec<_>>();
+            if self.sync_pending.is_empty() {
+                self.sync_started_at = None;
+            } else {
+                self.sync_started_at = Some(Instant::now());
+            }
+            self.inline.process(&mut self.parser, &ready);
+            return true;
+        }
+        if self.sync_pending.len() >= SYNC_OUTPUT_MAX_BYTES {
+            let pending = std::mem::take(&mut self.sync_pending);
+            self.sync_started_at = None;
+            self.inline.process(&mut self.parser, &pending);
+            return true;
+        }
+        false
+    }
+
+    fn flush_expired_sync(&mut self) -> bool {
+        if !self.sync_pending.is_empty()
+            && self
+                .sync_started_at
+                .is_some_and(|started| started.elapsed() >= SYNC_OUTPUT_TIMEOUT)
+        {
+            let pending = std::mem::take(&mut self.sync_pending);
+            self.sync_started_at = None;
+            self.inline.process(&mut self.parser, &pending);
+            return true;
+        }
+        false
+    }
+
+    pub fn write_focus(&mut self, focused: bool) -> Result<()> {
+        if !self.inline.focus_events() {
+            return Ok(());
+        }
+        let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+        self.write(seq)
+    }
+
+    pub fn alternate_scroll_mode(&self) -> bool {
+        self.inline.alternate_scroll()
     }
 
     pub fn screen(&self) -> &vt100::Screen {
@@ -325,6 +452,9 @@ impl TerminalSession {
             parser: vt100::Parser::new(height, width, SCROLLBACK_LINES),
             inline: InlineScrollback::default(),
             activity: ActivityTracker::default(),
+            sync_pending: Vec::new(),
+            sync_started_at: None,
+            initial_seed_pending: false,
             master: None,
             writer: None,
             child: None,
@@ -527,33 +657,53 @@ impl TerminalSession {
     }
 }
 
-/// Keeps the scrollback of agents that pin a footer with a scroll region.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+const MAX_CSI_PARAMS: usize = 256;
+
+/// Keeps the scrollback of agents that pin a footer with a scroll region, and
+/// bridges modern alt-screen / VT sequences that `vt100 0.15` omits (`?1047`,
+/// `?1048`, `CSI s/u`, `CNL`/`CPL`/`HVP`/`HPA`/`HPR`/`VPR`, `ESC D/E`,
+/// `?1004`, `?1007`, `DECOM`).
 ///
-/// Codex prints its transcript by setting a top-anchored region (`ESC[1;Nr`),
-/// parking the cursor on that region's last row and emitting a newline, so the
-/// finished line leaves the top of the screen while the composer below stays
-/// put. Terminals put that line in their scrollback because the region starts
-/// at the first row; vt100 only fills scrollback when the region spans the
-/// whole screen, so for these agents nothing was ever buffered and paging had
-/// nothing to show. Rewrite each such scroll as a whole-screen scroll — which
-/// vt100 does record — followed by an insert that puts the footer back exactly
-/// where the agent painted it.
-///
-/// Only newline-driven scrolls are rewritten. `ESC[S` and a line wrapping past
-/// the last column also scroll a region, but no agent muxloom drives prints its
-/// transcript that way, and both stay on vt100's own path.
+/// Primary and alternate screen scroll regions are tracked independently so a
+/// region installed on one buffer never leaks onto the other across an
+/// alt-screen transition.
 #[derive(Debug, Default)]
 pub(crate) struct InlineScrollback {
     scan: Scan,
+    pending: Vec<u8>,
     params: Vec<u8>,
-    /// Set while the agent holds a region that starts at the first row and ends
-    /// above the last one, holding that region's 0-based last row.
-    footer_top: Option<u16>,
-    /// The region the agent last installed, as 0-based inclusive rows. Kept
-    /// whole — not just the footer form — so a seed can hand the region to
-    /// another emulator that never saw the `ESC[...r` that set it.
-    region: Option<(u16, u16)>,
-    private: bool,
+    primary_footer_top: Option<u16>,
+    primary_region: Option<(u16, u16)>,
+    alt_region: Option<(u16, u16)>,
+    in_alt: bool,
+    origin_mode: bool,
+    focus_events: bool,
+    alternate_scroll: bool,
+    question_private: bool,
+    other_private: bool,
+    str_is_osc: bool,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    capture_primary_snapshot: bool,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    primary_snapshot: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -562,109 +712,314 @@ enum Scan {
     Ground,
     Escape,
     Csi,
-    /// An OSC/DCS/APC string, which runs until BEL or ST and may hold bytes
-    /// that would otherwise read as newlines.
+    /// An OSC/DCS/APC/PM/SOS string, which runs until ST (or BEL for OSC) and
+    /// may hold bytes that would otherwise read as newlines.
     Str,
     StrEscape,
 }
 
 impl InlineScrollback {
-    /// Forget the tracked region. Resizing clamps vt100's own region in ways an
-    /// agent is about to overwrite anyway, and guessing wrong would move rows
-    /// the agent never asked to move, so start over and rewrite nothing until
-    /// the next `ESC[...r`.
-    ///
-    /// Every emulator fed by a session has to do this on resize, not just the
-    /// one in front of a person: the daemon hands its tracked region to each
-    /// attaching client, and a region measured in a grid that no longer exists
-    /// is worse than no region at all.
+    /// Construct a tracker that also retains a non-empty primary screen
+    /// snapshot when the session enters the alternate screen.
+    #[cfg(any(unix, test))]
+    pub(crate) fn with_primary_snapshot() -> Self {
+        Self {
+            capture_primary_snapshot: true,
+            ..Self::default()
+        }
+    }
+
+    /// Forget tracked scroll regions after a resize while preserving buffer
+    /// identity, focus/alternate-scroll modes, and any saved primary snapshot.
     pub(crate) fn reset(&mut self) {
         self.scan = Scan::Ground;
+        self.pending.clear();
         self.params.clear();
-        self.private = false;
-        self.footer_top = None;
-        self.region = None;
+        self.question_private = false;
+        self.other_private = false;
+        self.str_is_osc = false;
+        self.primary_footer_top = None;
+        self.primary_region = None;
+        self.alt_region = None;
+    }
+
+    pub(crate) fn focus_events(&self) -> bool {
+        self.focus_events
+    }
+
+    pub(crate) fn alternate_scroll(&self) -> bool {
+        self.alternate_scroll
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) fn primary_snapshot(&self) -> Option<&[u8]> {
+        self.in_alt
+            .then_some(self.primary_snapshot.as_deref())
+            .flatten()
     }
 
     pub(crate) fn process(&mut self, parser: &mut vt100::Parser, bytes: &[u8]) {
-        let mut flushed = 0;
-        for index in 0..bytes.len() {
-            if !self.step(parser, bytes[index]) {
-                continue;
-            }
-            parser.process(&bytes[flushed..index]);
-            flushed = index;
-            if let Some(sequence) = self.scroll_rewrite(parser) {
-                parser.process(&sequence);
-                // The rewrite already scrolled; letting the newline through
-                // would scroll a second time.
-                flushed = index + 1;
+        self.in_alt = parser.screen().alternate_screen();
+        let mut ground_start: Option<usize> = None;
+        for (index, &byte) in bytes.iter().enumerate() {
+            match self.scan {
+                Scan::Ground => match byte {
+                    0x1b => {
+                        if let Some(start) = ground_start.take() {
+                            parser.process(&bytes[start..index]);
+                        }
+                        self.pending.clear();
+                        self.pending.push(0x1b);
+                        self.scan = Scan::Escape;
+                    }
+                    b'\n' | 0x0b | 0x0c => {
+                        if let Some(start) = ground_start.take() {
+                            parser.process(&bytes[start..index]);
+                        }
+                        if let Some(sequence) = self.scroll_rewrite(parser) {
+                            parser.process(&sequence);
+                        } else {
+                            parser.process(&bytes[index..=index]);
+                        }
+                    }
+                    _ => {
+                        if ground_start.is_none() {
+                            ground_start = Some(index);
+                        }
+                    }
+                },
+                Scan::Escape => {
+                    self.pending.push(byte);
+                    match byte {
+                        b'[' => {
+                            self.params.clear();
+                            self.question_private = false;
+                            self.other_private = false;
+                            self.scan = Scan::Csi;
+                        }
+                        b']' | b'P' | b'X' | b'^' | b'_' => {
+                            self.str_is_osc = byte == b']';
+                            let raw = std::mem::take(&mut self.pending);
+                            parser.process(&raw);
+                            self.scan = Scan::Str;
+                        }
+                        b'c' => {
+                            self.primary_footer_top = None;
+                            self.primary_region = None;
+                            self.alt_region = None;
+                            self.in_alt = false;
+                            self.origin_mode = false;
+                            self.focus_events = false;
+                            self.alternate_scroll = false;
+                            self.primary_snapshot = None;
+                            let raw = std::mem::take(&mut self.pending);
+                            parser.process(&raw);
+                            self.scan = Scan::Ground;
+                        }
+                        b'D' => {
+                            self.pending.clear();
+                            self.scan = Scan::Ground;
+                            if let Some(sequence) = self.scroll_rewrite(parser) {
+                                parser.process(&sequence);
+                            } else {
+                                parser.process(b"\n");
+                            }
+                        }
+                        b'E' => {
+                            self.pending.clear();
+                            self.scan = Scan::Ground;
+                            parser.process(b"\r");
+                            if let Some(sequence) = self.scroll_rewrite(parser) {
+                                parser.process(&sequence);
+                            } else {
+                                parser.process(b"\n");
+                            }
+                        }
+                        _ => {
+                            let raw = std::mem::take(&mut self.pending);
+                            parser.process(&raw);
+                            self.scan = Scan::Ground;
+                        }
+                    }
+                }
+                Scan::Csi => {
+                    if byte == 0x1b {
+                        let raw = std::mem::take(&mut self.pending);
+                        parser.process(&raw);
+                        self.params.clear();
+                        self.question_private = false;
+                        self.other_private = false;
+                        self.pending.push(0x1b);
+                        self.scan = Scan::Escape;
+                        continue;
+                    }
+                    self.pending.push(byte);
+                    match byte {
+                        b'?' if self.params.is_empty()
+                            && !self.question_private
+                            && !self.other_private =>
+                        {
+                            self.question_private = true;
+                        }
+                        0x3c..=0x3f | 0x20..=0x2f => {
+                            self.other_private = true;
+                        }
+                        0x30..=0x3b => {
+                            if self.params.len() < MAX_CSI_PARAMS {
+                                self.params.push(byte);
+                            } else {
+                                let raw = std::mem::take(&mut self.pending);
+                                parser.process(&raw);
+                                self.params.clear();
+                                self.scan = Scan::Ground;
+                            }
+                        }
+                        0x40..=0x7e => {
+                            self.scan = Scan::Ground;
+                            self.finish_csi(parser, byte);
+                        }
+                        _ => {}
+                    }
+                }
+                Scan::Str => {
+                    if byte == 0x1b {
+                        self.scan = Scan::StrEscape;
+                    } else if self.str_is_osc && byte == 0x07 {
+                        self.scan = Scan::Ground;
+                    }
+                    parser.process(&bytes[index..=index]);
+                }
+                Scan::StrEscape => {
+                    self.scan = match byte {
+                        b'\\' => Scan::Ground,
+                        0x1b => Scan::StrEscape,
+                        _ => Scan::Str,
+                    };
+                    parser.process(&bytes[index..=index]);
+                }
             }
         }
-        parser.process(&bytes[flushed..]);
+        if let Some(start) = ground_start {
+            parser.process(&bytes[start..]);
+        }
     }
 
-    /// Advance the scanner by one byte, reporting whether it is a newline that
-    /// may need rewriting.
-    fn step(&mut self, parser: &vt100::Parser, byte: u8) -> bool {
-        match self.scan {
-            Scan::Ground => match byte {
-                0x1b => {
-                    self.scan = Scan::Escape;
-                    false
-                }
-                // LF, VT and FF all index the cursor down one row.
-                b'\n' | 0x0b | 0x0c => true,
-                _ => false,
-            },
-            Scan::Escape => {
-                self.scan = match byte {
-                    b'[' => {
-                        self.params.clear();
-                        self.private = false;
-                        Scan::Csi
+    fn finish_csi(&mut self, parser: &mut vt100::Parser, final_byte: u8) {
+        let raw = std::mem::take(&mut self.pending);
+        if self.question_private && !self.other_private && matches!(final_byte, b'h' | b'l') {
+            self.handle_dec_private_mode(parser, final_byte == b'h', &raw);
+            return;
+        }
+        if !self.question_private && !self.other_private {
+            if final_byte == b'r' {
+                parser.process(&raw);
+                self.track_region(parser);
+                return;
+            }
+            if let Some(translated) = self.translate_plain_csi(final_byte) {
+                parser.process(&translated);
+                return;
+            }
+        }
+        parser.process(&raw);
+    }
+
+    fn handle_dec_private_mode(&mut self, parser: &mut vt100::Parser, set: bool, raw: &[u8]) {
+        let modes: Vec<u16> = self
+            .params
+            .split(|byte| *byte == b';')
+            .filter_map(|part| std::str::from_utf8(part).ok()?.parse::<u16>().ok())
+            .collect();
+        let needs_rewrite = modes.iter().any(|mode| matches!(mode, 1047 | 1048));
+        let mut entering_alt = false;
+        let mut leaving_alt = false;
+        for &mode in &modes {
+            match mode {
+                47 | 1047 | 1049 => {
+                    if set {
+                        entering_alt = true;
+                    } else {
+                        leaving_alt = true;
                     }
-                    b']' | b'P' | b'X' | b'^' | b'_' => Scan::Str,
-                    _ => Scan::Ground,
-                };
-                false
+                }
+                6 => self.origin_mode = set,
+                1004 => self.focus_events = set,
+                1007 => self.alternate_scroll = set,
+                _ => {}
             }
-            Scan::Csi => match byte {
-                // Private markers and intermediates: anything carrying them is
-                // not the plain DECSTBM we act on.
-                0x3c..=0x3f | 0x20..=0x2f => {
-                    self.private = true;
-                    false
+        }
+        if entering_alt && !self.in_alt {
+            if self.capture_primary_snapshot && !parser.screen().contents().trim().is_empty() {
+                self.primary_snapshot = Some(parser.screen().state_formatted());
+            } else {
+                self.primary_snapshot = None;
+            }
+            self.alt_region = None;
+            self.origin_mode = false;
+        }
+        if !needs_rewrite {
+            parser.process(raw);
+        } else {
+            let suffix = if set { 'h' } else { 'l' };
+            let mut passthrough = Vec::new();
+            let flush_passthrough = |parser: &mut vt100::Parser, items: &mut Vec<u16>| {
+                if items.is_empty() {
+                    return;
                 }
-                0x30..=0x3b => {
-                    self.params.push(byte);
-                    false
-                }
-                0x40..=0x7e => {
-                    self.scan = Scan::Ground;
-                    if byte == b'r' && !self.private {
-                        self.track_region(parser);
+                let joined = items
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(";");
+                parser.process(format!("\x1b[?{joined}{suffix}").as_bytes());
+                items.clear();
+            };
+            for &mode in &modes {
+                match mode {
+                    1047 => {
+                        flush_passthrough(parser, &mut passthrough);
+                        if set {
+                            parser.process(b"\x1b[?47h");
+                        } else {
+                            parser.process(b"\x1b[2J\x1b[?47l");
+                        }
                     }
-                    false
+                    1048 => {
+                        flush_passthrough(parser, &mut passthrough);
+                        parser.process(if set { b"\x1b7" } else { b"\x1b8" });
+                    }
+                    other => passthrough.push(other),
                 }
-                _ => false,
-            },
-            Scan::Str => {
-                self.scan = match byte {
-                    0x07 => Scan::Ground,
-                    0x1b => Scan::StrEscape,
-                    _ => Scan::Str,
-                };
-                false
             }
-            Scan::StrEscape => {
-                self.scan = if byte == b'\\' {
-                    Scan::Ground
-                } else {
-                    Scan::Str
-                };
-                false
-            }
+            flush_passthrough(parser, &mut passthrough);
+        }
+        self.in_alt = parser.screen().alternate_screen();
+        if leaving_alt && !self.in_alt {
+            self.primary_snapshot = None;
+            self.origin_mode = false;
+        }
+    }
+
+    fn translate_plain_csi(&self, final_byte: u8) -> Option<Vec<u8>> {
+        let param_str = std::str::from_utf8(&self.params).ok()?;
+        let first_or_one = || {
+            param_str
+                .split(';')
+                .next()
+                .and_then(|part| part.parse::<u16>().ok())
+                .unwrap_or(1)
+                .max(1)
+        };
+        match final_byte {
+            b's' if param_str.is_empty() => Some(b"\x1b7".to_vec()),
+            b'u' if param_str.is_empty() => Some(b"\x1b8".to_vec()),
+            b'E' => Some(format!("\x1b[{}B\r", first_or_one()).into_bytes()),
+            b'F' => Some(format!("\x1b[{}A\r", first_or_one()).into_bytes()),
+            b'f' => Some(format!("\x1b[{param_str}H").into_bytes()),
+            b'`' => Some(format!("\x1b[{}G", first_or_one()).into_bytes()),
+            b'a' => Some(format!("\x1b[{}C", first_or_one()).into_bytes()),
+            b'e' => Some(format!("\x1b[{}B", first_or_one()).into_bytes()),
+            _ => None,
         }
     }
 
@@ -683,22 +1038,35 @@ impl InlineScrollback {
         };
         let top = top - 1;
         let bottom = bottom.saturating_sub(1).min(rows.saturating_sub(1));
-        self.region = (top < bottom).then_some((top, bottom));
-        self.footer_top = (top == 0 && top < bottom && bottom + 1 < rows).then_some(bottom);
+        let region = (top < bottom).then_some((top, bottom));
+        if parser.screen().alternate_screen() {
+            self.alt_region = region;
+        } else {
+            self.primary_region = region;
+            self.primary_footer_top =
+                (top == 0 && top < bottom && bottom + 1 < rows).then_some(bottom);
+        }
     }
 
-    /// The `DECSTBM` that reinstalls the tracked region, for handing an
-    /// emulator the region without replaying the stream that set it.
+    /// The `DECSTBM` that reinstalls the active buffer's tracked region, for
+    /// handing an emulator the region without replaying the stream that set it.
     #[cfg(any(unix, test))]
     pub(crate) fn region_sequence(&self) -> Option<String> {
-        let (top, bottom) = self.region?;
+        let (top, bottom) = if self.in_alt {
+            self.alt_region?
+        } else {
+            self.primary_region?
+        };
         Some(format!("\x1b[{};{}r", top + 1, bottom + 1))
     }
 
     /// The sequence that performs the pending scroll while keeping the line
     /// that leaves the top of the screen, or `None` when vt100 already keeps it.
     fn scroll_rewrite(&self, parser: &vt100::Parser) -> Option<Vec<u8>> {
-        let bottom = self.footer_top?;
+        if self.origin_mode {
+            return None;
+        }
+        let bottom = self.primary_footer_top?;
         let screen = parser.screen();
         if screen.alternate_screen() {
             // The alternate screen has no scrollback anywhere.
@@ -714,10 +1082,6 @@ impl InlineScrollback {
             // cursor and no line leaves the screen.
             return None;
         }
-        // Scroll the whole screen so the top row is buffered, then insert the
-        // row the region scroll would have left blank, which pushes the footer
-        // back down and drops the blank row the whole-screen scroll added at
-        // the bottom. Both region changes home the cursor, so restore it last.
         Some(
             format!(
                 "\x1b[r\x1b[{rows};1H\n\
@@ -870,12 +1234,12 @@ fn buffered_rows(parser: &mut vt100::Parser, columns: u16, rows: u16) -> Vec<(Ve
     let depth = parser.screen().scrollback();
     // vt100 0.15 reads rows past the first screenful of scrollback through a
     // subtraction that underflows, so grow the screen to span the buffer and
-    // the screen at once before asking for them. The emulator is discarded by
-    // the caller, and rows that already scrolled off are never reflowed by a
-    // resize.
-    let tall = u16::try_from(depth)
-        .unwrap_or(u16::MAX)
-        .saturating_add(rows);
+    // the screen at once while bounding total cell allocation and keeping
+    // `tall - depth >= rows` so it can never underflow.
+    let max_rows = (MAX_REPLAY_CELLS / usize::from(columns.max(1)))
+        .clamp(usize::from(rows), usize::from(u16::MAX));
+    let depth = depth.min(max_rows.saturating_sub(usize::from(rows)));
+    let tall = u16::try_from(depth + usize::from(rows)).unwrap_or(u16::MAX);
     parser.set_size(tall, columns);
     parser.set_scrollback(depth);
     let deep = parser.screen();
@@ -920,10 +1284,18 @@ pub(crate) fn widest_column(mut stream: impl Read) -> Result<u16> {
     // correct before. A program that positions its own text does know the
     // width, and what it needs is where its rightmost word ends.
     let mut widest = 0u16;
-    let mut escape = false;
-    let mut bracket = false;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WideScan {
+        Ground,
+        Escape,
+        Csi,
+        Str { is_osc: bool },
+        StrEscape { is_osc: bool },
+    }
+    let mut scan = WideScan::Ground;
     let mut parameters: Vec<u16> = Vec::new();
     let mut digits: Option<u16> = None;
+    let mut csi_private = false;
     // The column the next printed character will land on, while text is being
     // placed by absolute moves rather than left to wrap.
     let mut placed: Option<u16> = None;
@@ -936,15 +1308,39 @@ pub(crate) fn widest_column(mut stream: impl Read) -> Result<u16> {
             Err(error) => return Err(error).context("failed to scan session history"),
         };
         for &byte in &buffer[..read] {
-            if escape {
-                if !bracket {
-                    // Only a control sequence carries a column; anything else
-                    // is stepped over, and its bytes are not text either.
-                    bracket = byte == b'[';
-                    escape = bracket;
-                    continue;
+            match scan {
+                WideScan::Escape => match byte {
+                    b'[' => {
+                        parameters.clear();
+                        digits = None;
+                        csi_private = false;
+                        scan = WideScan::Csi;
+                    }
+                    b']' => scan = WideScan::Str { is_osc: true },
+                    b'P' | b'X' | b'^' | b'_' => scan = WideScan::Str { is_osc: false },
+                    _ => scan = WideScan::Ground,
+                },
+                WideScan::Str { is_osc } => {
+                    if byte == 0x1b {
+                        scan = WideScan::StrEscape { is_osc };
+                    } else if is_osc && byte == 0x07 {
+                        scan = WideScan::Ground;
+                    }
                 }
-                match byte {
+                WideScan::StrEscape { is_osc } => {
+                    scan = match byte {
+                        b'\\' => WideScan::Ground,
+                        0x1b => WideScan::StrEscape { is_osc },
+                        _ => WideScan::Str { is_osc },
+                    };
+                }
+                WideScan::Csi => match byte {
+                    0x1b => {
+                        parameters.clear();
+                        digits = None;
+                        csi_private = false;
+                        scan = WideScan::Escape;
+                    }
                     b'0'..=b'9' => {
                         let held = digits.unwrap_or(0);
                         digits = Some(
@@ -952,44 +1348,49 @@ pub(crate) fn widest_column(mut stream: impl Read) -> Result<u16> {
                                 .saturating_add(u16::from(byte - b'0')),
                         );
                     }
-                    b';' => parameters.push(digits.take().unwrap_or(0)),
-                    _ => {
-                        parameters.push(digits.take().unwrap_or(0));
-                        let column = match byte {
-                            // Column only, and row-then-column.
-                            b'G' | b'`' => parameters.first().copied(),
-                            b'H' | b'f' => parameters.get(1).copied(),
-                            _ => None,
-                        };
-                        if let Some(column) = column.filter(|column| *column > 0) {
-                            placed = Some(column.min(REPLAY_COLUMNS_LIMIT));
-                            widest = widest.max(column.min(REPLAY_COLUMNS_LIMIT));
+                    b';' => {
+                        if parameters.len() < 16 {
+                            parameters.push(digits.take().unwrap_or(0));
+                        } else {
+                            digits = None;
+                        }
+                    }
+                    0x3c..=0x3f | 0x20..=0x2f => {
+                        csi_private = true;
+                    }
+                    0x40..=0x7e => {
+                        if parameters.len() < 16 {
+                            parameters.push(digits.take().unwrap_or(0));
+                        }
+                        if !csi_private {
+                            let column = match byte {
+                                b'G' | b'`' => parameters.first().copied(),
+                                b'H' | b'f' => parameters.get(1).copied(),
+                                _ => None,
+                            };
+                            if let Some(column) = column.filter(|column| *column > 0) {
+                                placed = Some(column.min(REPLAY_COLUMNS_LIMIT));
+                                widest = widest.max(column.min(REPLAY_COLUMNS_LIMIT));
+                            }
                         }
                         parameters.clear();
-                        escape = false;
-                        bracket = false;
+                        digits = None;
+                        csi_private = false;
+                        scan = WideScan::Ground;
                     }
-                }
-                continue;
-            }
-            match byte {
-                0x1b => escape = true,
-                // The line ends, and with it what was placed on it.
-                b'\r' | b'\n' => placed = None,
-                // A continuation byte is the rest of a character already
-                // counted, and a control byte occupies no column.
-                byte if byte < 0x20 || byte == 0x7f || (byte & 0xc0) == 0x80 => {}
-                _ => {
-                    if let Some(column) = placed {
-                        // This character occupies that column; the next one is
-                        // one further along. A character two cells wide is
-                        // counted as one, which can only make the answer
-                        // narrower than the truth, and the caller takes the
-                        // wider of this and the pane either way.
-                        widest = widest.max(column);
-                        placed = Some(column.saturating_add(1).min(REPLAY_COLUMNS_LIMIT));
+                    _ => {}
+                },
+                WideScan::Ground => match byte {
+                    0x1b => scan = WideScan::Escape,
+                    b'\r' | b'\n' => placed = None,
+                    byte if byte < 0x20 || byte == 0x7f || (byte & 0xc0) == 0x80 => {}
+                    _ => {
+                        if let Some(column) = placed {
+                            widest = widest.max(column);
+                            placed = Some(column.saturating_add(1).min(REPLAY_COLUMNS_LIMIT));
+                        }
                     }
-                }
+                },
             }
         }
     }
@@ -1296,31 +1697,25 @@ pub(crate) fn resize_parser(parser: &mut vt100::Parser, height: u16, width: u16)
             let _ = write!(
                 sequence,
                 "\x1b[r\x1b[{excess}S\x1b[{};{}H",
-                cursor_row - excess + 1,
+                cursor_row.saturating_sub(excess) + 1,
                 cursor_column + 1
             );
             parser.process(sequence.as_bytes());
         }
     }
     if width < previous_width {
-        // vt100 0.15 can leave the first half of a wide glyph in the new last
-        // column when shrinking a row. A later erase then indexes one cell
-        // past that row. Erase that boundary in both grids while it still has
-        // a valid continuation cell. Keeping the parser also preserves mouse,
-        // bracketed-paste, cursor, and other input modes.
+        let saved_scrollback = parser.screen().scrollback();
         let alternate = parser.screen().alternate_screen();
         scrub_shrink_boundary(parser, previous_height, width);
-        parser.process(if alternate {
-            b"\x1b[?47l"
-        } else {
-            b"\x1b[?47h"
-        });
-        scrub_shrink_boundary(parser, previous_height, width);
-        parser.process(if alternate {
-            b"\x1b[?47h"
-        } else {
-            b"\x1b[?47l"
-        });
+        if alternate {
+            // Also protect the underlying primary grid when shrinking on alt.
+            parser.process(b"\x1b[?47l");
+            scrub_shrink_boundary(parser, previous_height, width);
+            parser.process(b"\x1b[?47h");
+        }
+        if saved_scrollback > 0 {
+            parser.set_scrollback(saved_scrollback);
+        }
     }
     parser.set_size(height, width);
 }
@@ -1492,6 +1887,7 @@ fn encode_key(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
         }
         KeyCode::Enter => "\r".into(),
         KeyCode::Esc => "\x1b".into(),
+        KeyCode::Backspace if key.modifiers.contains(KeyModifiers::CONTROL) => "\x08".into(),
         KeyCode::Backspace => "\x7f".into(),
         KeyCode::Tab => "\t".into(),
         KeyCode::BackTab => "\x1b[Z".into(),
@@ -2653,6 +3049,78 @@ mod tests {
                 false
             ),
             Some("中".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn decset_1047_and_1048_enter_leave_alt_screen_and_save_cursor() {
+        let mut parser = vt100::Parser::new(10, 40, 20);
+        let mut inline = InlineScrollback::with_primary_snapshot();
+        inline.process(&mut parser, b"primary line\x1b[3;5H");
+        assert!(!parser.screen().alternate_screen());
+        assert_eq!(parser.screen().cursor_position(), (2, 4));
+
+        inline.process(&mut parser, b"\x1b[?1048;1047h\x1b[1;1HALT CONTENT");
+        assert!(parser.screen().alternate_screen());
+        assert!(parser.screen().contents().contains("ALT CONTENT"));
+        assert!(inline.primary_snapshot().is_some());
+
+        inline.process(&mut parser, b"\x1b[?1047;1048l");
+        assert!(!parser.screen().alternate_screen());
+        assert!(parser.screen().contents().contains("primary line"));
+        assert_eq!(parser.screen().cursor_position(), (2, 4));
+        assert!(inline.primary_snapshot().is_none());
+    }
+
+    #[test]
+    fn inline_scrollback_isolates_primary_and_alt_scroll_regions() {
+        let mut parser = vt100::Parser::new(10, 40, 20);
+        let mut inline = InlineScrollback::default();
+        inline.process(&mut parser, b"\x1b[1;7r");
+        assert_eq!(inline.region_sequence().as_deref(), Some("\x1b[1;7r"));
+
+        inline.process(&mut parser, b"\x1b[?1049h");
+        assert_eq!(inline.region_sequence(), None);
+
+        inline.process(&mut parser, b"\x1b[2;5r");
+        assert_eq!(inline.region_sequence().as_deref(), Some("\x1b[2;5r"));
+
+        inline.process(&mut parser, b"\x1b[?1049l");
+        assert_eq!(inline.region_sequence().as_deref(), Some("\x1b[1;7r"));
+    }
+
+    #[test]
+    fn synchronized_output_coalesces_split_frames_and_flushes_on_end() {
+        let (mut session, feed) = TerminalSession::queued(40, 6);
+        feed.send(TerminalEvent::Output(b"before\r\n".to_vec()))
+            .unwrap();
+        assert!(session.drain());
+        assert!(session.screen().contents().contains("before"));
+
+        feed.send(TerminalEvent::Output(
+            b"\x1b[?2026h\x1b[2J\x1b[1;1Hhalf".to_vec(),
+        ))
+        .unwrap();
+        assert!(!session.drain());
+        assert!(session.screen().contents().contains("before"));
+        assert!(!session.screen().contents().contains("half"));
+
+        feed.send(TerminalEvent::Output(b"-done\x1b[?2026l".to_vec()))
+            .unwrap();
+        assert!(session.drain());
+        assert!(session.screen().contents().contains("half-done"));
+    }
+
+    #[test]
+    fn widest_column_ignores_osc_window_titles_and_ctrl_backspace_encodes_bs() {
+        let stream = "\x1b[1Ghi\x1b]0;a very long window title that must not count\x07";
+        assert_eq!(widest_column(stream.as_bytes()).unwrap(), 2);
+        assert_eq!(
+            encode_key(
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+                false
+            ),
+            Some(vec![0x08])
         );
     }
 }

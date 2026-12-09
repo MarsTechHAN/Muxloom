@@ -2733,8 +2733,9 @@ fn plain_screen(text: &str) -> String {
                 let Some(final_byte) = bytes.get(end) else {
                     break;
                 };
-                if *final_byte == b'C' {
-                    // Cursor-forward: the blanks the renderer skipped over.
+                if matches!(*final_byte, b'C' | b'X') {
+                    // Cursor-forward (`CUF`) or erase-characters (`ECH`):
+                    // the blanks the renderer skipped over or painted with bg.
                     let count: usize = std::str::from_utf8(&bytes[index + 2..end])
                         .ok()
                         .and_then(|parameters| parameters.parse().ok())
@@ -2743,11 +2744,12 @@ fn plain_screen(text: &str) -> String {
                 }
                 index = end + 1;
             }
-            // OSC and the other string sequences run until BEL or ST.
-            Some(b']' | b'P' | b'X' | b'^' | b'_') => {
+            // OSC runs until BEL or ST; DCS/SOS/PM/APC run until ST.
+            Some(introducer @ (b']' | b'P' | b'X' | b'^' | b'_')) => {
+                let is_osc = *introducer == b']';
                 let mut end = index + 2;
                 while end < bytes.len() {
-                    if bytes[end] == 0x07 {
+                    if is_osc && bytes[end] == 0x07 {
                         end += 1;
                         break;
                     }

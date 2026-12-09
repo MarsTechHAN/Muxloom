@@ -4662,16 +4662,19 @@ impl App {
             // Read-only / archived history view: muxloom always owns paging.
             return true;
         }
+        let is_plain_terminal = self
+            .selected_session()
+            .is_some_and(|session| session.kind == AgentKind::Terminal);
         let Some(terminal) = self.terminal.as_mut() else {
             return false;
         };
         if terminal.max_scrollback() == 0 {
-            // Full-screen TUIs keep no primary-screen scrollback. Let
-            // Muxloom page the active session's rendered history in that one
-            // case; otherwise PageUp has nowhere to go and the view appears
-            // completely stuck. Its empty buffer says nothing about a
-            // position muxloom scrolled to in daemon history, so PageDown is
-            // ours too until the view is back at the live tail.
+            if self.history_offset == 0 && is_plain_terminal && terminal.screen().alternate_screen()
+            {
+                // Full-screen terminal programs (vim, less, htop, man) own
+                // PageUp/PageDown on the alternate screen at live.
+                return false;
+            }
             return older || self.history_offset > 0;
         }
         if older {
@@ -4952,11 +4955,13 @@ impl App {
         }
         match outcome {
             Ok(mut terminal) => {
-                // A re-attach can receive a differential TUI snapshot between
-                // frames. Nudge the child through one real size change so it
-                // paints a complete frame before the pending terminal is
-                // committed to the pane.
-                if let Err(error) = terminal.refresh() {
+                // Nudge managed agents so differential TUIs repaint cleanly;
+                // skip plain shells where a spurious SIGWINCH duplicates shell
+                // prompts and breaks prompt wrapping.
+                let is_plain_terminal = self
+                    .selected_session()
+                    .is_some_and(|session| session.kind == AgentKind::Terminal);
+                if !is_plain_terminal && let Err(error) = terminal.refresh() {
                     debug::log("pty", format!("attach refresh failed: {error:#}"));
                 }
                 self.pending_terminal = Some(terminal);
@@ -5039,16 +5044,21 @@ impl App {
                 self.cache_terminal(old_id, old_terminal);
             }
         }
+        let is_plain_terminal = self
+            .selected_session()
+            .is_some_and(|session| session.kind == AgentKind::Terminal);
         self.terminal = Some(terminal);
         self.terminal_session_id = Some(id);
         self.sync_terminal_size();
-        if let Some(terminal) = self.terminal.as_mut()
-            && let Err(error) = terminal.refresh()
-        {
-            debug::log("pty", format!("cached terminal refresh failed: {error:#}"));
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.set_scrollback(0);
+            if !is_plain_terminal && let Err(error) = terminal.refresh() {
+                debug::log("pty", format!("cached terminal refresh failed: {error:#}"));
+            }
         }
         self.refresh_terminal_screen();
         self.history_offset = 0;
+        self.terminal_scrollback_pin = 0;
         self.terminal_retry_at = None;
         self.terminal_failures = 0;
         self.interactive = take_input;
@@ -5205,6 +5215,10 @@ impl App {
         if changed && !closed {
             self.refresh_terminal_screen();
             if let Some(session_id) = self.terminal_session_id.clone() {
+                if self.history_offset == 0 && self.history.rendered {
+                    self.history = HistoryPage::default();
+                    self.history_cache.remove(&session_id);
+                }
                 let screen = std::mem::take(&mut self.terminal_screen);
                 self.sync_live_agent_activity(&session_id, &screen, activity);
                 self.terminal_screen = screen;
@@ -13032,7 +13046,15 @@ impl App {
         double_click
     }
 
-    fn forward_terminal_mouse(&mut self, mouse: MouseEvent) -> bool {
+    pub fn on_focus_change(&mut self, focused: bool) {
+        if let Some(terminal) = self.terminal.as_mut()
+            && let Err(error) = terminal.write_focus(focused)
+        {
+            debug::log("pty", format!("focus report failed: {error:#}"));
+        }
+    }
+
+    fn forward_terminal_mouse(&mut self, mut mouse: MouseEvent) -> bool {
         if !self.interactive || self.history_offset > 0 {
             return false;
         }
@@ -13050,6 +13072,12 @@ impl App {
         {
             return false;
         }
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+        ) {
+            mouse.modifiers.remove(KeyModifiers::ALT);
+        }
         self.focus = Focus::Recap;
         let column = mouse.column.saturating_sub(area.x + 1);
         let row = mouse
@@ -13058,7 +13086,33 @@ impl App {
             .saturating_add(self.terminal_view_top());
         if let Some(terminal) = self.terminal.as_mut() {
             match terminal.write_mouse(mouse, column, row) {
-                Ok(forwarded) => forwarded,
+                Ok(true) => true,
+                Ok(false)
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) && terminal.screen().alternate_screen()
+                        && terminal.alternate_scroll_mode() =>
+                {
+                    let code = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    let mut ok = true;
+                    for _ in 0..3 {
+                        if let Err(error) =
+                            terminal.write_key(KeyEvent::new(code, KeyModifiers::NONE))
+                        {
+                            self.status_message =
+                                format!("Mouse input failed: {}", short_error(&error.to_string()));
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                }
+                Ok(false) => false,
                 Err(error) => {
                     self.status_message =
                         format!("Mouse input failed: {}", short_error(&error.to_string()));
@@ -13960,7 +14014,7 @@ fn sanitize_terminal_text(output: &str) -> String {
                         // agent draws -- arrives with its gaps as escapes.
                         // Nothing downstream moves a cursor, so spend them as
                         // spaces and the columns survive the trip.
-                        Some('C') => {
+                        Some('C' | 'X') => {
                             let columns = parameters
                                 .parse::<usize>()
                                 .unwrap_or(1)
@@ -14000,8 +14054,9 @@ fn sanitize_terminal_text(output: &str) -> String {
             }
         } else if character == '\x08' {
             // A row that wraps a wide glyph is written as space-backspace-erase.
-            // Taking the space back leaves the line the width it renders at.
-            if !sanitized.ends_with('\n') {
+            // Taking the space back leaves the line the width it renders at,
+            // without ever popping bytes out of a trailing SGR escape sequence.
+            if !sanitized.ends_with('\n') && !ends_with_sgr(&sanitized) {
                 sanitized.pop();
             }
         } else if character == '\n' || character == '\t' || !character.is_control() {
@@ -14009,6 +14064,20 @@ fn sanitize_terminal_text(output: &str) -> String {
         }
     }
     sanitized
+}
+
+fn ends_with_sgr(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !bytes.ends_with(b"m") {
+        return false;
+    }
+    let Some(esc) = bytes.iter().rposition(|&byte| byte == 0x1b) else {
+        return false;
+    };
+    bytes.get(esc + 1) == Some(&b'[')
+        && bytes[esc + 2..bytes.len() - 1]
+            .iter()
+            .all(|&byte| (0x30..=0x3f).contains(&byte))
 }
 
 /// How far one cursor-forward escape is allowed to space a line out. Rendered
@@ -23967,5 +24036,31 @@ mod tests {
             app.user_folder(&Target::local()),
             profile.display().to_string()
         );
+    }
+
+    #[test]
+    fn sanitize_terminal_text_expands_ech_and_protects_sgr_from_backspace() {
+        let cleaned = sanitize_terminal_text("left\x1b[4Xright\n\x1b[31m\x08red");
+        assert!(cleaned.contains("left    right"), "{cleaned:?}");
+        assert!(cleaned.contains("\x1b[31mred"), "{cleaned:?}");
+    }
+
+    #[test]
+    fn plain_terminal_on_alt_screen_owns_pageup_at_live() {
+        let mut app = ux_test_app(vec![Target::local()]);
+        let mut session = waiting_session("muxloomd-term-alt", "idle");
+        session.kind = AgentKind::Terminal;
+        session.needs_attention = false;
+        session.attention_reason = None;
+        app.sessions = vec![session];
+        app.selected_session_id = Some("muxloomd-term-alt".into());
+        let mut term = TerminalSession::detached(40, 10);
+        term.process_output_for_test(b"\x1b[?1049hVIM");
+        app.terminal = Some(term);
+        app.terminal_session_id = Some("muxloomd-term-alt".into());
+        app.history_offset = 0;
+
+        assert!(!app.attached_scrollback_can_move(true));
+        assert!(!app.attached_scrollback_can_move(false));
     }
 }

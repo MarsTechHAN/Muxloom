@@ -326,8 +326,14 @@ fn handle_event(terminal: &mut Tui, app: &mut App, event: Event) -> Result<Actio
         Event::FocusGained => {
             // Terminal regained OS focus – the visible screen may have been
             // cleared or corrupted while we were in the background.  Force
-            // a full repaint on the next frame so the whole UI reappears.
+            // a full repaint on the next frame so the whole UI reappears, and
+            // forward focus reporting if the active child requested it.
+            app.on_focus_change(true);
             terminal.clear()?;
+            Action::Continue
+        }
+        Event::FocusLost => {
+            app.on_focus_change(false);
             Action::Continue
         }
         Event::Resize(_, _) => {

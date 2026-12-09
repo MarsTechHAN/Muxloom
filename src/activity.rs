@@ -246,6 +246,9 @@ impl ActivityTracker {
             },
             Scan::Escape => {
                 self.params.clear();
+                if byte == b'c' {
+                    self.cursor_hidden = false;
+                }
                 self.scan = match byte {
                     b'[' => Scan::Csi,
                     b']' => Scan::Osc,
@@ -255,7 +258,11 @@ impl ActivityTracker {
                 };
             }
             Scan::Csi => match byte {
-                0x20..=0x3f => self.params.push(byte),
+                0x20..=0x3f => {
+                    if self.params.len() < Self::OSC_LIMIT {
+                        self.params.push(byte);
+                    }
+                }
                 0x40..=0x7e => {
                     self.finish_csi(byte, now);
                     self.scan = Scan::Ground;

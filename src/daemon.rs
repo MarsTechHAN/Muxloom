@@ -488,6 +488,10 @@ mod platform {
         /// words went past the transcript the session was matched to.
         last_submission: AtomicU64,
         subscribers: Mutex<HashMap<u64, Subscriber>>,
+        /// Serializes concurrent `resize` calls so `columns`/`rows`,
+        /// `self.screen`, and the keeper PTY stay consistent without holding
+        /// `self.screen` across blocking keeper I/O.
+        resize_lock: Mutex<()>,
         screen: Mutex<vt100::Parser>,
         /// How many times the grid has been changed. Bumped under [`Self::screen`]
         /// by the only two things that can change it -- output arriving and a
@@ -2641,64 +2645,50 @@ mod platform {
                                     // on the adopted path is self-corrected.
                                     let force_repaint =
                                         repaints_on_resize && (rebuilt || (on_alt && size_changed));
-                                    if force_repaint {
-                                        // The preamble is an ending (alt buffer, region,
-                                        // clear), so it must be the first payload byte a
-                                        // client reads on this stream. The broadcast gate
-                                        // is the subscriber registration itself: nothing
-                                        // is written to an unregistered stream, so the
-                                        // preamble goes down first while the gate is
-                                        // still shut. A live frame that slipped in
-                                        // between an opened gate and the clear would be
-                                        // erased by it, and the repaint the nudge
-                                        // provokes would land on a screen the clear had
-                                        // already wiped behind it - leaving the client
-                                        // fed only later diffs, which a cached terminal
-                                        // then preserves across every switch back.
-                                        //
-                                        // The snapshot goes out behind that clear
-                                        // rather than the preamble alone, because the
-                                        // nudge is not a promise. Two resizes back to
-                                        // back end on the size the app already has, and
-                                        // an app that compares the size it is given
-                                        // against the size it holds has nothing to
-                                        // redraw and redraws nothing - so a path that
-                                        // sent a clear and waited left the client
-                                        // holding an emptied screen, recoverable only by
-                                        // a real resize the person did by hand. Both
-                                        // payloads are written while the gate is still
-                                        // shut, so the repaint, when it does come, lands
-                                        // after them and paints over. The screen it
-                                        // paints over is a bounded replay's account of
-                                        // the session rather than a guaranteed blank
-                                        // one, and being behind is worth more here than
-                                        // being empty.
-                                        write_stream_opened(&writer, &frame, None)?;
-                                        for chunk in
-                                            session.screen_snapshot().chunks(DATA_CHUNK_SIZE)
-                                        {
-                                            write_frame(
-                                                &writer,
-                                                &Frame::data(frame.stream_id, 0, chunk, true),
-                                            )?;
-                                        }
-                                    } else {
-                                        // The snapshot is an absolute screen state, so
-                                        // live frames interleaving ahead of it are
-                                        // harmless: it corrects them. Register before it
-                                        // is written, so no output is ever lost in a
-                                        // registration gap.
-                                        session
-                                            .subscribers
-                                            .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                            .insert(
-                                                subscriber_id,
-                                                Subscriber {
-                                                    stream_id: frame.stream_id,
-                                                    writer: Arc::clone(&writer),
-                                                },
+                                    // Atomically capture the screen snapshot and
+                                    // register the subscriber while holding this
+                                    // connection's writer lock so no live frame
+                                    // can interleave before StreamOpened or
+                                    // mid-snapshot, and no output is lost in a
+                                    // registration gap.
+                                    let opened_frame = Frame::json(
+                                        FrameKind::OpenStream,
+                                        frame.stream_id,
+                                        frame.request_id,
+                                        &StreamOpened {
+                                            initial_window: INITIAL_STREAM_WINDOW,
+                                            total_bytes: None,
+                                        },
+                                    )?;
+                                    {
+                                        let mut locked_writer = writer.lock().map_err(|_| {
+                                            anyhow!("daemon connection writer is poisoned")
+                                        })?;
+                                        let snapshot = {
+                                            let screen = session
+                                                .screen
+                                                .lock()
+                                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                            let inline = session
+                                                .inline
+                                                .lock()
+                                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                            let snapshot = ManagedSession::format_screen_snapshot(
+                                                &screen, &inline,
                                             );
+                                            session
+                                                .subscribers
+                                                .lock()
+                                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                                .insert(
+                                                    subscriber_id,
+                                                    Subscriber {
+                                                        stream_id: frame.stream_id,
+                                                        writer: Arc::clone(&writer),
+                                                    },
+                                                );
+                                            snapshot
+                                        };
                                         subscriptions.insert(
                                             frame.stream_id,
                                             ClientStream::Pty {
@@ -2706,51 +2696,34 @@ mod platform {
                                                 subscriber_id,
                                             },
                                         );
-                                        write_stream_opened(&writer, &frame, None)?;
-                                    }
-                                    if force_repaint {
-                                        // Open the gate only now, behind the clear, and
-                                        // then nudge: out and back is two real keeper
-                                        // RESIZE frames (old-keeper compatible), the app
-                                        // gets SIGWINCH, the final size is exactly the
-                                        // attach size, and the app's own repaint - now
-                                        // broadcast onto this stream - paints over the
-                                        // cleared screen.
-                                        session
-                                            .subscribers
-                                            .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                            .insert(
-                                                subscriber_id,
-                                                Subscriber {
-                                                    stream_id: frame.stream_id,
-                                                    writer: Arc::clone(&writer),
-                                                },
-                                            );
-                                        subscriptions.insert(
-                                            frame.stream_id,
-                                            ClientStream::Pty {
-                                                session: Arc::clone(&session),
-                                                subscriber_id,
-                                            },
-                                        );
-                                        session.resize(columns.saturating_add(1), rows)?;
-                                        session.resize(columns, rows)?;
-                                    } else {
-                                        for chunk in
-                                            session.screen_snapshot().chunks(DATA_CHUNK_SIZE)
-                                        {
-                                            write_frame(
-                                                &writer,
-                                                &Frame::data(frame.stream_id, 0, chunk, true),
-                                            )?;
+                                        opened_frame.write_to(&mut *locked_writer)?;
+                                        for chunk in snapshot.chunks(DATA_CHUNK_SIZE) {
+                                            Frame::data(frame.stream_id, 0, chunk, true)
+                                                .write_to(&mut *locked_writer)?;
                                         }
                                     }
-                                    // Delivered: the repaint (or the absolute snapshot)
-                                    // has been written to this stream, so the rebuild is
-                                    // answered and the next attach runs normally. An
-                                    // earlier `?` would have left the flag armed for the
-                                    // next attach instead.
+                                    if force_repaint {
+                                        // Clamp before computing the nudge so a
+                                        // narrow pane (`columns < 20`) or
+                                        // `u16::MAX` still produces two distinct
+                                        // real sizes. Post-open nudge failures
+                                        // are best-effort: StreamOpened is
+                                        // already on the wire.
+                                        let effective_columns = columns.max(20);
+                                        let nudge_columns = if effective_columns < u16::MAX {
+                                            effective_columns + 1
+                                        } else {
+                                            effective_columns - 1
+                                        };
+                                        if let Err(error) = session
+                                            .resize(nudge_columns, rows)
+                                            .and_then(|()| session.resize(effective_columns, rows))
+                                        {
+                                            eprintln!(
+                                                "muxloomd attach repaint nudge failed for {session_id}: {error:#}"
+                                            );
+                                        }
+                                    }
                                     session.screen_rebuilt.store(false, Ordering::Relaxed);
                                 }
                                 OpenStream::File {
@@ -4826,10 +4799,11 @@ mod platform {
             last_input: AtomicU64::new(0),
             last_submission: AtomicU64::new(0),
             subscribers: Mutex::new(HashMap::new()),
+            resize_lock: Mutex::new(()),
             screen: Mutex::new(vt100::Parser::new(rows.max(5), columns.max(20), 0)),
             screen_seq: AtomicU64::new(0),
             screen_text: Mutex::new(None),
-            inline: Mutex::new(InlineScrollback::default()),
+            inline: Mutex::new(InlineScrollback::with_primary_snapshot()),
             activity: Mutex::new(ActivityTracker::default()),
             draft_watch: Mutex::new(None),
             // A revival that reopens the thread carries the opening words too;
@@ -6076,10 +6050,11 @@ mod platform {
             last_input: AtomicU64::new(0),
             last_submission: AtomicU64::new(0),
             subscribers: Mutex::new(HashMap::new()),
+            resize_lock: Mutex::new(()),
             screen: Mutex::new(vt100::Parser::new(rows, columns, 0)),
             screen_seq: AtomicU64::new(0),
             screen_text: Mutex::new(None),
-            inline: Mutex::new(InlineScrollback::default()),
+            inline: Mutex::new(InlineScrollback::with_primary_snapshot()),
             activity: Mutex::new(ActivityTracker::default()),
             draft_watch: Mutex::new(None),
             // Read back out of the metadata, the same as the seed and the
@@ -7078,17 +7053,20 @@ mod platform {
         fn resize(&self, columns: u16, rows: u16) -> Result<()> {
             let columns = columns.max(20);
             let rows = rows.max(5);
+            // Serialize concurrent resizes under `resize_lock` while releasing
+            // `self.screen` before sending the keeper frame, avoiding both
+            // size-divergence races and cross-process stalls on `self.screen`.
+            let _resize_guard = self
+                .resize_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.columns.load(Ordering::Relaxed) == columns
                 && self.rows.load(Ordering::Relaxed) == rows
             {
-                // Re-attaching at an unchanged viewport must not re-SIGWINCH the
-                // child: a full-screen TUI (opencode) reflows its whole screen on
-                // a resize, so a redundant frame costs a redraw for no change.
                 return Ok(());
             }
             self.columns.store(columns, Ordering::Relaxed);
             self.rows.store(rows, Ordering::Relaxed);
-            // The repaint the child answers this with is not a turn.
             self.activity
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7098,19 +7076,8 @@ mod platform {
                     .screen
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // A reflow rewrites every row, so it counts as changing the
-                // grid every bit as much as output does.
                 self.screen_seq.fetch_add(1, Ordering::AcqRel);
                 resize_parser(&mut screen, rows, columns);
-                // And the region the app had set is measured in the grid that
-                // just stopped existing. The parser's own copy is clamped by
-                // the resize, but this one is handed to every client that
-                // attaches from here on - see `screen_snapshot` - and a client
-                // that installs a region shorter than its grid has an agent
-                // walking down with `ESC[1B` clamp at the region's last row,
-                // piling every remaining row of its interface onto that one
-                // and leaving everything below it blank. Forget it, and track
-                // the region the app sets next.
                 self.inline
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7281,11 +7248,29 @@ mod platform {
             out
         }
 
-        /// Serialises the current screen state as escape-sequence bytes that,
-        /// fed to a fresh vt100 parser of the same dimensions, reproduce the
-        /// exact visible state (contents, cursor, input modes, scroll region,
-        /// alt-screen flag).  Replaces the old "replay last 2 MiB of raw bytes"
-        /// approach which was lossy for alt-screen TUIs.
+        fn format_screen_snapshot(screen: &vt100::Parser, inline: &InlineScrollback) -> Vec<u8> {
+            let view = screen.screen();
+            let mut out = Vec::new();
+            if view.alternate_screen()
+                && let Some(primary) = inline.primary_snapshot()
+            {
+                // Restore non-empty primary screen contents first so exiting
+                // alt-screen after attaching on alt returns to the real
+                // primary screen rather than a blank buffer.
+                out.extend_from_slice(b"\x1b[?1049l\x1b[2J");
+                out.extend_from_slice(primary);
+            }
+            out.extend_from_slice(&Self::screen_preamble(view));
+            out.extend_from_slice(&view.state_formatted());
+            if let Some(region) = inline.region_sequence() {
+                out.extend_from_slice(b"\x1b7");
+                out.extend_from_slice(region.as_bytes());
+                out.extend_from_slice(b"\x1b8");
+            }
+            out
+        }
+
+        #[cfg(test)]
         fn screen_snapshot(&self) -> Vec<u8> {
             let screen = self
                 .screen
@@ -7295,28 +7280,7 @@ mod platform {
                 .inline
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut out = Self::screen_preamble(screen.screen());
-            // Full absolute redraw: all rows (with SGR) + cursor position +
-            // input modes + title. The clear already went out in the preamble
-            // — `state_formatted` only emits the rows that carry content, so
-            // without it a live frame interleaved before the rows (the writer
-            // is locked per frame) could leave bytes on a row the daemon's
-            // screen has blank.
-            out.extend_from_slice(&screen.screen().state_formatted());
-            // Reinstall the scroll region the app has set, so the client's
-            // InlineScrollback tracks the same region and subsequent scrolls
-            // behave identically. Only now, behind the rows: those step from
-            // one row to the next with a newline, and a newline on a region's
-            // last row scrolls the region instead of moving down - a footer
-            // pinned under it came out piled up the region's top and the rows
-            // below left blank. Installing a region homes the cursor, so the
-            // one the rows left is saved across it, pending wrap and all.
-            if let Some(region) = inline.region_sequence() {
-                out.extend_from_slice(b"\x1b7");
-                out.extend_from_slice(region.as_bytes());
-                out.extend_from_slice(b"\x1b8");
-            }
-            out
+            Self::format_screen_snapshot(&screen, &inline)
         }
 
         /// Take in everything the session has just written: the screen the
@@ -7769,22 +7733,30 @@ mod platform {
         let mut head = vec![0u8; reach];
         let read = read_fully(file, &mut head)?;
         let head = &head[..read];
-        // A control sequence is parameter bytes and then one final byte. If the
-        // window opens on a run of parameters that ends in a final byte, that
-        // is the tail of a sequence the seek cut, and everything the session
-        // meant by it is behind the window: resume just past it and lose the
-        // sequence rather than the words after it. Parameters only, so a line
-        // of ordinary text that happens to start with digits is not mistaken
-        // for one - a space is an intermediate byte and would let almost any
-        // sentence match.
-        // A seek that landed exactly on the `[` is inside a sequence too: the
-        // ESC that introduced it is the byte behind the window.
+        // Skip any leading UTF-8 continuation bytes so we never start mid-codepoint.
+        let utf8_skip = head
+            .iter()
+            .take(3)
+            .take_while(|&&byte| (byte & 0xc0) == 0x80)
+            .count();
+        let head = &head[utf8_skip..];
+        let start = start + utf8_skip as u64;
+        // Require a leading `[`, a CSI private marker (`?`, `<`, `=`, `>`), or
+        // a `;` parameter separator so ordinary digit-prefixed text (`"12px"`)
+        // is not misread as a severed CSI sequence.
         let from = usize::from(head.first() == Some(&b'['));
         let cut = head[from..]
             .iter()
             .position(|byte| !(0x30..=0x3f).contains(byte))
             .map(|at| at + from)
-            .filter(|at| *at > from && (0x40..=0x7e).contains(&head[*at]));
+            .filter(|at| {
+                *at > from
+                    && (0x40..=0x7e).contains(&head[*at])
+                    && (from == 1
+                        || head[from..*at]
+                            .iter()
+                            .any(|b| matches!(b, b';' | b'?' | b'<' | b'=' | b'>')))
+            });
         if let Some(at) = cut {
             return Ok(start + at as u64 + 1);
         }
@@ -13092,6 +13064,79 @@ mod platform {
             );
 
             session.stop().unwrap();
+            discard_root(paths.root);
+        }
+
+        #[test]
+        fn screen_snapshot_preserves_primary_screen_across_alt_attach() {
+            let state = test_state("snapshot-primary-alt");
+            let paths = state.paths.clone();
+            let session = launch_session(
+                &state,
+                "muxloomd-agy-snapshot-primary-alt".into(),
+                "agy".into(),
+                "/tmp".into(),
+                String::new(),
+                false,
+                "/bin/cat".into(),
+                vec![],
+                vec![],
+                1,
+                40,
+                10,
+                None,
+                None,
+                None,
+            )
+            .expect("launch");
+
+            session.record_output(b"PRIMARY-SHELL-CONTENT\r\n");
+            session.record_output(b"\x1b[?1049h\x1b[1;1HALT-SCREEN-VIEW");
+            let alt_snapshot = session.screen_snapshot();
+            let mut client = vt100::Parser::new(10, 40, 50);
+            let mut client_inline = InlineScrollback::default();
+            client_inline.process(&mut client, &alt_snapshot);
+            assert!(client.screen().alternate_screen());
+            assert!(client.screen().contents().contains("ALT-SCREEN-VIEW"));
+
+            client_inline.process(&mut client, b"\x1b[?1049l");
+            assert!(!client.screen().alternate_screen());
+            assert!(
+                client.screen().contents().contains("PRIMARY-SHELL-CONTENT"),
+                "primary screen content must survive exiting alt after attaching on alt: {:?}",
+                client.screen().contents()
+            );
+
+            session.stop().unwrap();
+            discard_root(paths.root);
+        }
+
+        #[test]
+        fn resync_offset_preserves_digit_prefixed_text_and_skips_utf8_continuations() {
+            let state = test_state("resync-utf8-digits");
+            let paths = state.paths.clone();
+            fs::create_dir_all(&paths.root).unwrap();
+            let path = paths.root.join("sample.ansi");
+            let mut bytes = b"xxxx".to_vec();
+            bytes.extend_from_slice("界".as_bytes());
+            bytes.extend_from_slice(b"12px\nnext");
+            fs::write(&path, &bytes).unwrap();
+            let mut file = File::open(&path).unwrap();
+            let end = bytes.len() as u64;
+
+            let aligned = resync_offset(&mut file, 5, end).unwrap();
+            let mut rest = String::new();
+            file.seek(SeekFrom::Start(aligned)).unwrap();
+            file.read_to_string(&mut rest).unwrap();
+            assert!(
+                rest.starts_with("12px") || rest.starts_with("next"),
+                "must never land mid-UTF-8 or chop valid text: {rest:?}"
+            );
+            assert!(
+                !rest.starts_with("px"),
+                "plain text starting with digits must not be misread as a cut CSI: {rest:?}"
+            );
+
             discard_root(paths.root);
         }
 
