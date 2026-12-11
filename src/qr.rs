@@ -17,6 +17,27 @@ pub struct Code {
     dark: Vec<bool>,
 }
 
+/// How to paint a [`Code`] into a terminal rectangle.
+///
+/// Full-cell mode uses two background-coloured spaces per module and zero
+/// Unicode block glyphs, so it is immune to font line-height gaps, ambiguous
+/// East Asian block widths, and terminal minimum-contrast rewriting. When the
+/// viewport cannot fit full-cell rows, half-block mode packs two module rows
+/// into each terminal row and steps the quiet zone down before giving up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrLayout {
+    FullCell { quiet: usize },
+    HalfBlock { quiet: usize },
+}
+
+impl QrLayout {
+    pub fn quiet(self) -> usize {
+        match self {
+            Self::FullCell { quiet } | Self::HalfBlock { quiet } => quiet,
+        }
+    }
+}
+
 /// Encode a link, at the lowest error correction the format allows.
 ///
 /// Low correction on purpose: the code is on a screen a foot from the camera,
@@ -36,31 +57,71 @@ pub fn encode(text: &str) -> Result<Code> {
 }
 
 impl Code {
-    /// Terminal columns this needs, quiet zone counted in. One module to a
-    /// column: a cell is about twice as tall as it is wide, so a module drawn
-    /// one column across and half a row down comes out square, which is what a
-    /// scanner is looking for.
-    pub fn columns(&self) -> usize {
-        self.width + QUIET * 2
+    /// Raw QR module count along one side, excluding the quiet zone.
+    pub fn width(&self) -> usize {
+        self.width
     }
 
-    /// Terminal rows this needs — half as many as columns, two module rows to
-    /// each row of half blocks.
+    /// Module span along one side with `quiet` light modules on each edge.
+    pub fn span(&self, quiet: usize) -> usize {
+        self.width + quiet * 2
+    }
+
+    /// Terminal columns this needs in half-block mode with the default quiet
+    /// zone.
+    pub fn columns(&self) -> usize {
+        self.span(QUIET)
+    }
+
+    /// Terminal rows this needs in half-block mode with the default quiet zone
+    /// — two module rows to each row of half blocks.
     pub fn rows(&self) -> usize {
         self.columns().div_ceil(2)
     }
 
-    /// Whether the module at these coordinates is dark, counting from the
-    /// outside of the quiet zone. Anything past the edge is light, so the
-    /// caller can walk a rectangle without minding where the code stops.
-    pub fn dark(&self, x: usize, y: usize) -> bool {
-        let (Some(x), Some(y)) = (x.checked_sub(QUIET), y.checked_sub(QUIET)) else {
+    /// Terminal `(columns, rows)` needed for a specific [`QrLayout`].
+    pub fn dimensions(&self, layout: QrLayout) -> (usize, usize) {
+        let span = self.span(layout.quiet());
+        match layout {
+            QrLayout::FullCell { .. } => (span * 2, span),
+            QrLayout::HalfBlock { .. } => (span, span.div_ceil(2)),
+        }
+    }
+
+    /// Pick the cleanest rendering layout that fits inside `max_cols × max_rows`.
+    pub fn fit(&self, max_cols: u16, max_rows: u16) -> Option<QrLayout> {
+        let max_cols = usize::from(max_cols);
+        let max_rows = usize::from(max_rows);
+        let candidates = [
+            QrLayout::FullCell { quiet: QUIET },
+            QrLayout::FullCell { quiet: 2 },
+            QrLayout::HalfBlock { quiet: QUIET },
+            QrLayout::HalfBlock { quiet: 2 },
+            QrLayout::HalfBlock { quiet: 1 },
+        ];
+        candidates.into_iter().find(|&layout| {
+            let (cols, rows) = self.dimensions(layout);
+            cols <= max_cols && rows <= max_rows
+        })
+    }
+
+    /// Whether the module at `(x, y)` is dark, counting from the outside of a
+    /// `quiet`-module border. Anything past the edge is light, so the caller
+    /// can walk a rectangle without minding where the code stops.
+    pub fn dark_with_quiet(&self, x: usize, y: usize, quiet: usize) -> bool {
+        let (Some(x), Some(y)) = (x.checked_sub(quiet), y.checked_sub(quiet)) else {
             return false;
         };
         if x >= self.width || y >= self.width {
             return false;
         }
         self.dark[y * self.width + x]
+    }
+
+    /// Whether the module at these coordinates is dark, counting from the
+    /// outside of the default [`QUIET`] border.
+    pub fn dark(&self, x: usize, y: usize) -> bool {
+        self.dark_with_quiet(x, y, QUIET)
     }
 }
 
@@ -104,5 +165,32 @@ mod tests {
     fn a_link_too_long_to_encode_is_refused_rather_than_drawn_wrong() {
         let far_too_much = "x".repeat(8000);
         assert!(encode(&far_too_much).is_err());
+    }
+
+    #[test]
+    fn fit_prefers_full_cell_then_steps_down_half_block_and_quiet_zone() {
+        let code = encode("https://open.feishu.cn/app").expect("encodable");
+        let w = code.width();
+        assert_eq!(
+            code.fit(((w + 8) * 2) as u16, (w + 8) as u16),
+            Some(QrLayout::FullCell { quiet: 4 })
+        );
+        assert_eq!(
+            code.fit(((w + 4) * 2) as u16, (w + 4) as u16),
+            Some(QrLayout::FullCell { quiet: 2 })
+        );
+        assert_eq!(
+            code.fit((w + 8) as u16, (w + 8).div_ceil(2) as u16),
+            Some(QrLayout::HalfBlock { quiet: 4 })
+        );
+        assert_eq!(
+            code.fit((w + 4) as u16, (w + 4).div_ceil(2) as u16),
+            Some(QrLayout::HalfBlock { quiet: 2 })
+        );
+        assert_eq!(
+            code.fit((w + 2) as u16, (w + 2).div_ceil(2) as u16),
+            Some(QrLayout::HalfBlock { quiet: 1 })
+        );
+        assert_eq!(code.fit(w as u16, w.div_ceil(2) as u16), None);
     }
 }

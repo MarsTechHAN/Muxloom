@@ -4,6 +4,7 @@ use std::{
     sync::LazyLock,
 };
 
+use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -24,8 +25,8 @@ use crate::{
         APPROVAL_ARMING, App, ApprovalPrompt, BoardForm, BoardTab, ChannelChats, ChannelKeys,
         ChannelScan, ChannelStep, ChannelsForm, FileManagerForm, Focus, HELP_CONTENT_ROWS,
         HelpForm, KeysField, LaunchField, LaunchForm, MachineRow, Modal, ModeratorForm,
-        ModeratorRow, PaneLayout, PathPickerForm, PortForwardForm, ResumeForm, ScanState,
-        SearchForm, SettingsForm, SettingsRow, SettingsScope,
+        ModeratorRow, PaneLayout, PathPickerForm, PhoneAction, PhoneButton, PortForwardForm,
+        ResumeForm, ScanState, SearchForm, SettingsForm, SettingsRow, SettingsScope,
     },
     channel::ChannelKind,
     debug,
@@ -43,6 +44,8 @@ const PI: Color = Color::Rgb(240, 196, 96);
 const AGY: Color = Color::Rgb(96, 165, 250);
 const TERMINAL: Color = Color::Green;
 const MUTED: Color = Color::DarkGray;
+/// Pill background for touch control keys on phone screens.
+const CONTROL_KEY_BG: Color = Color::Rgb(48, 55, 68);
 /// The stripe behind a folder row, so the folders read as separate blocks.
 const GROUP_BAND: Color = Color::Rgb(42, 48, 58);
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -66,10 +69,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         .filter(|size| size.width > 0 && size.height > 0)
         .map(|size| (size.width, size.height));
     let portrait = portrait_layout(area, pixels);
+    app.observe_viewport(area, portrait);
+    let phone = app.phone_mode();
     let was_compact = app
         .layout_debug_signature
         .is_some_and(|(_, _, _, _, _, compact)| compact);
-    let compact = compact_layout(was_compact, area, portrait);
+    let compact = phone || compact_layout(was_compact, area, portrait);
     let (pixel_width, pixel_height) = pixels.unwrap_or_default();
     let signature = (
         area.width,
@@ -83,11 +88,79 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         debug::log(
             "layout",
             format!(
-                "cells={}x{} pixels={}x{} portrait={} compact={}",
-                area.width, area.height, pixel_width, pixel_height, portrait, compact
+                "cells={}x{} pixels={}x{} portrait={} compact={} phone={}",
+                area.width, area.height, pixel_width, pixel_height, portrait, compact, phone
             ),
         );
         app.layout_debug_signature = Some(signature);
+    }
+    app.phone_buttons.clear();
+    if phone {
+        let has_attention = !app.attention_sessions().is_empty();
+        let show_controls = area.height >= 5;
+        let header_height = if area.height < 4 {
+            0
+        } else if has_attention && area.height >= 10 {
+            2
+        } else {
+            1
+        };
+        let footer_height = if area.height >= 2 { 1 } else { 0 };
+        let control_height = if show_controls { 1 } else { 0 };
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(header_height),
+                Constraint::Min(1),
+                Constraint::Length(control_height),
+                Constraint::Length(footer_height),
+            ])
+            .split(area);
+        let top_area = vertical[0];
+        let content_area = vertical[1];
+        let control_area = vertical[2];
+        let footer_area = vertical[3];
+
+        if header_height > 0 {
+            draw_phone_header(frame, app, top_area);
+        } else {
+            app.attention_banner = None;
+            app.attention_ids = app
+                .attention_sessions()
+                .into_iter()
+                .map(|session| session.id.clone())
+                .collect();
+        }
+        draw_content(frame, app, content_area, portrait, compact);
+        if footer_height > 0 {
+            draw_footer(frame, app, footer_area, true);
+        } else {
+            app.board_chip = None;
+            app.approvals_chip = None;
+        }
+        // Keep modals above the touch control bar so Esc, arrows, Tab, and
+        // Enter stay visible and tappable over every dialog.
+        let modal_area = if show_controls {
+            Rect::new(
+                area.x,
+                area.y,
+                area.width,
+                control_area.y.saturating_sub(area.y),
+            )
+        } else {
+            area
+        };
+        if app.modal.is_some() {
+            // Top pane tabs sit behind the modal, so only the modal's own
+            // bottom control buttons remain clickable.
+            app.phone_buttons.clear();
+            app.attention_banner = None;
+            draw_active_modal(frame, app, modal_area);
+        }
+        if show_controls {
+            draw_phone_controls(frame, app, control_area);
+        }
+        return;
     }
     // The solver honours `Min` before a trailing `Length`, so a content minimum
     // of 5 used to eat the whole footer below nine rows -- and the footer is the
@@ -109,8 +182,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     draw_header(frame, app, vertical[0]);
     draw_content(frame, app, vertical[1], portrait, compact);
-    draw_footer(frame, app, vertical[2]);
+    draw_footer(frame, app, vertical[2], false);
+    draw_active_modal(frame, app, area);
+}
 
+fn draw_active_modal(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // Which runtimes the machine offers is the app's knowledge, not the
     // form's, and the modal is drawn from a mutable borrow of it.
     let kinds = match app.modal.as_ref() {
@@ -293,6 +369,420 @@ fn draw_header(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn draw_phone_header(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        app.attention_banner = None;
+        return;
+    }
+    let online = app
+        .targets
+        .iter()
+        .filter(|target| target.state == ConnectionState::Online)
+        .count();
+    let enabled = app.targets.iter().filter(|target| target.enabled).count();
+    let running = app.sessions.iter().filter(|session| !session.dead).count();
+    let attention: Vec<_> = app
+        .attention_sessions()
+        .into_iter()
+        .map(|session| {
+            (
+                session.id.clone(),
+                session.target_id.clone(),
+                session.display_label().to_string(),
+            )
+        })
+        .collect();
+    app.attention_ids = attention.iter().map(|(id, _, _)| id.clone()).collect();
+    app.attention_banner = None;
+
+    let active_tab = Style::default()
+        .fg(Color::Black)
+        .bg(ACCENT)
+        .add_modifier(Modifier::BOLD);
+    let inactive_tab = Style::default().fg(Color::White).bg(GROUP_BAND);
+    let active_focus = if app.state.flatten && app.focus == Focus::Machines {
+        Focus::Agents
+    } else {
+        app.focus
+    };
+    let preview_open = app
+        .file_manager
+        .as_ref()
+        .is_some_and(|form| form.preview_path.is_some());
+    let mut spans = Vec::new();
+    let mut cursor_x = area.x;
+    let right_limit = area.x.saturating_add(area.width);
+    let brand = " MUXLOOM ";
+    let brand_width = UnicodeWidthStr::width(brand) as u16;
+    if area.width >= 34 && cursor_x.saturating_add(brand_width) <= right_limit {
+        spans.push(Span::styled(
+            brand,
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+        cursor_x = cursor_x.saturating_add(brand_width);
+    }
+    let wide = area.width >= 64;
+    let mut tabs: Vec<(&str, Focus)> = Vec::with_capacity(3);
+    if !app.state.flatten {
+        tabs.push((if wide { " Machines " } else { " Mach " }, Focus::Machines));
+    }
+    tabs.push((
+        if app.file_manager.is_some() {
+            " Files "
+        } else {
+            " Agents "
+        },
+        Focus::Agents,
+    ));
+    tabs.push((
+        if preview_open {
+            " Preview "
+        } else if wide {
+            " Terminal "
+        } else {
+            " Term "
+        },
+        Focus::Recap,
+    ));
+
+    for (index, (label, focus)) in tabs.into_iter().enumerate() {
+        let gap = u16::from(index > 0 || cursor_x > area.x);
+        let width = UnicodeWidthStr::width(label) as u16;
+        if cursor_x.saturating_add(gap).saturating_add(width) > right_limit {
+            break;
+        }
+        if gap > 0 {
+            spans.push(Span::raw(" "));
+            cursor_x = cursor_x.saturating_add(1);
+        }
+        let style = if active_focus == focus {
+            active_tab
+        } else {
+            inactive_tab
+        };
+        app.phone_buttons.push(PhoneButton {
+            area: Rect::new(cursor_x, area.y, width, 1),
+            action: PhoneAction::Focus(focus),
+        });
+        spans.push(Span::styled(label.to_string(), style));
+        cursor_x = cursor_x.saturating_add(width);
+    }
+
+    // On a single-row phone header, fold any attention alert into a compact
+    // yellow chip right next to the tabs so it stays one tap away.
+    if area.height == 1 && !attention.is_empty() {
+        let chip = format!(" !{} ", attention.len());
+        let width = UnicodeWidthStr::width(chip.as_str()) as u16;
+        if cursor_x.saturating_add(1).saturating_add(width) <= right_limit {
+            spans.push(Span::raw(" "));
+            cursor_x = cursor_x.saturating_add(1);
+            app.attention_banner = Some(Rect::new(cursor_x, area.y, width, 1));
+            spans.push(Span::styled(
+                chip,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            cursor_x = cursor_x.saturating_add(width);
+        }
+    }
+
+    // Help button on the far right, plus compact fleet counts if room allows.
+    let help_label = " ? ";
+    let help_width = UnicodeWidthStr::width(help_label) as u16;
+    let counts = format!("{online}/{enabled} {running}r");
+    let counts_width = UnicodeWidthStr::width(counts.as_str()) as u16;
+    let remaining = right_limit.saturating_sub(cursor_x);
+    if remaining >= counts_width + help_width + 3 {
+        let pad = remaining - counts_width - help_width - 2;
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad as usize)));
+            cursor_x = cursor_x.saturating_add(pad);
+        }
+        spans.push(Span::styled(counts, Style::default().fg(MUTED)));
+        spans.push(Span::raw(" "));
+        cursor_x = cursor_x.saturating_add(counts_width + 1);
+        app.phone_buttons.push(PhoneButton {
+            area: Rect::new(cursor_x, area.y, help_width, 1),
+            action: PhoneAction::Key(KeyCode::Char('?'), KeyModifiers::NONE),
+        });
+        spans.push(Span::styled(
+            help_label,
+            Style::default().fg(Color::Gray).bg(GROUP_BAND),
+        ));
+    } else if remaining > help_width {
+        let pad = remaining - help_width - 1;
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad as usize)));
+            cursor_x = cursor_x.saturating_add(pad);
+        }
+        spans.push(Span::raw(" "));
+        cursor_x = cursor_x.saturating_add(1);
+        app.phone_buttons.push(PhoneButton {
+            area: Rect::new(cursor_x, area.y, help_width, 1),
+            action: PhoneAction::Key(KeyCode::Char('?'), KeyModifiers::NONE),
+        });
+        spans.push(Span::styled(
+            help_label,
+            Style::default().fg(Color::Gray).bg(GROUP_BAND),
+        ));
+    }
+
+    let mut lines = vec![Line::from(spans)];
+    if area.height >= 2
+        && let Some((_, target, label)) = attention.first()
+    {
+        let badge = format!(" INPUT REQUIRED {} ", attention.len());
+        let rest_room =
+            (area.width as usize).saturating_sub(UnicodeWidthStr::width(badge.as_str()) + 2);
+        let detail = truncate(&format!("{target} / {label}"), rest_room);
+        lines.push(Line::from(vec![
+            Span::styled(
+                badge,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {detail}"), Style::default().fg(Color::Yellow)),
+        ]));
+        app.attention_banner = Some(Rect::new(area.x, area.y + 1, area.width, 1));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// On-screen control keys for phone terminals (such as Termius / Terminus),
+/// where Esc, arrows, Tab, Enter, Ctrl-C, and paging are awkward on a soft
+/// keyboard. Buttons are added in priority order (with directional pairs kept
+/// together) and each rendered pill records its exact cell rectangle.
+fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let esc_style = Style::default()
+        .fg(Color::Yellow)
+        .bg(CONTROL_KEY_BG)
+        .add_modifier(Modifier::BOLD);
+    let key_style = Style::default()
+        .fg(Color::White)
+        .bg(CONTROL_KEY_BG)
+        .add_modifier(Modifier::BOLD);
+    let nav_style = Style::default().fg(Color::Gray).bg(CONTROL_KEY_BG);
+    let primary_style = Style::default()
+        .fg(Color::Black)
+        .bg(ACCENT)
+        .add_modifier(Modifier::BOLD);
+    let ok_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Green)
+        .add_modifier(Modifier::BOLD);
+    let danger_style = Style::default()
+        .fg(Color::LightRed)
+        .bg(CONTROL_KEY_BG)
+        .add_modifier(Modifier::BOLD);
+
+    let key = |code: KeyCode| PhoneAction::Key(code, KeyModifiers::NONE);
+    let ctrl = |ch: char| PhoneAction::Key(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    let ch = |c: char| PhoneAction::Key(KeyCode::Char(c), KeyModifiers::NONE);
+    let pg_up_label = if area.width >= 50 {
+        " Pg↑ "
+    } else {
+        " P↑ "
+    };
+    let pg_dn_label = if area.width >= 50 {
+        " Pg↓ "
+    } else {
+        " P↓ "
+    };
+
+    // Each group is placed atomically so pairs like ←/→ or Pg↑/Pg↓ never
+    // appear with only one half on a narrow phone.
+    let mut groups: Vec<Vec<(&str, Style, PhoneAction)>> = Vec::new();
+    if let Some(modal) = app.modal.as_ref() {
+        match modal {
+            Modal::Approval(_) => {
+                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                groups.push(vec![(" Allow ", ok_style, ch('y'))]);
+                groups.push(vec![(" Always ", primary_style, ch('a'))]);
+                groups.push(vec![(" Deny ", danger_style, ch('n'))]);
+                groups.push(vec![
+                    (" ← ", key_style, key(KeyCode::Left)),
+                    (" → ", key_style, key(KeyCode::Right)),
+                ]);
+            }
+            Modal::ConfirmKill { .. }
+            | Modal::ConfirmInstall { .. }
+            | Modal::ConfirmArchivedResume { .. }
+            | Modal::ConfirmHistoryReference { .. }
+            | Modal::ConfirmForcedUpdate { .. }
+            | Modal::UpdatePrompt(_) => {
+                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                groups.push(vec![(" Yes ", ok_style, ch('y'))]);
+                groups.push(vec![(" No ", danger_style, ch('n'))]);
+                groups.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
+            }
+            Modal::Help(_) => {
+                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                groups.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                groups.push(vec![
+                    (pg_up_label, nav_style, key(KeyCode::PageUp)),
+                    (pg_dn_label, nav_style, key(KeyCode::PageDown)),
+                ]);
+            }
+            _ => {
+                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                groups.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                groups.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
+                groups.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
+                groups.push(vec![
+                    (" ← ", key_style, key(KeyCode::Left)),
+                    (" → ", key_style, key(KeyCode::Right)),
+                ]);
+            }
+        }
+    } else if let Some(form) = app.file_manager.as_ref() {
+        if form.preview_path.is_some() {
+            groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+            groups.push(vec![
+                (" ↑ ", key_style, key(KeyCode::Up)),
+                (" ↓ ", key_style, key(KeyCode::Down)),
+            ]);
+            groups.push(vec![(" Top ", nav_style, ch('g'))]);
+            groups.push(vec![(
+                " End ",
+                nav_style,
+                PhoneAction::Key(KeyCode::Char('G'), KeyModifiers::SHIFT),
+            )]);
+            groups.push(vec![(" Rld ", nav_style, ch('r'))]);
+        } else {
+            groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+            groups.push(vec![
+                (" ↑ ", key_style, key(KeyCode::Up)),
+                (" ↓ ", key_style, key(KeyCode::Down)),
+            ]);
+            groups.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
+            groups.push(vec![(" Up ", key_style, key(KeyCode::Left))]);
+            groups.push(vec![(" Close ", danger_style, ctrl('f'))]);
+        }
+    } else {
+        let active_focus = if app.state.flatten && app.focus == Focus::Machines {
+            Focus::Agents
+        } else {
+            app.focus
+        };
+        match active_focus {
+            Focus::Recap if app.interactive => {
+                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                groups.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                groups.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
+                groups.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
+                groups.push(vec![(" ^C ", danger_style, ctrl('c'))]);
+                groups.push(vec![
+                    (" ← ", key_style, key(KeyCode::Left)),
+                    (" → ", key_style, key(KeyCode::Right)),
+                ]);
+                groups.push(vec![
+                    (pg_up_label, nav_style, key(KeyCode::PageUp)),
+                    (pg_dn_label, nav_style, key(KeyCode::PageDown)),
+                ]);
+                groups.push(vec![(
+                    " S-Tab ",
+                    nav_style,
+                    PhoneAction::Key(KeyCode::BackTab, KeyModifiers::SHIFT),
+                )]);
+            }
+            Focus::Recap => {
+                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                groups.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                groups.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
+                groups.push(vec![(" Files ", nav_style, ctrl('f'))]);
+            }
+            Focus::Agents => {
+                if !app.state.flatten {
+                    groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                }
+                groups.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                groups.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
+                groups.push(vec![(" New ", key_style, ch('n'))]);
+                groups.push(vec![(" Tmp ", key_style, ch('t'))]);
+                groups.push(vec![(" Files ", nav_style, ctrl('f'))]);
+                groups.push(vec![(" / ", nav_style, ch('/'))]);
+            }
+            Focus::Machines => {
+                groups.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                groups.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
+                groups.push(vec![(" Toggle ", key_style, ch(' '))]);
+                groups.push(vec![(" New ", key_style, ch('n'))]);
+                groups.push(vec![(" Set ", nav_style, ch(','))]);
+                groups.push(vec![(" / ", nav_style, ch('/'))]);
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    let mut cursor_x = area.x;
+    let right_limit = area.x.saturating_add(area.width);
+    if cursor_x < right_limit {
+        spans.push(Span::raw(" "));
+        cursor_x = cursor_x.saturating_add(1);
+    }
+    let mut placed_any = false;
+    for group in groups {
+        let group_width: u16 = group
+            .iter()
+            .enumerate()
+            .map(|(index, (label, _, _))| {
+                UnicodeWidthStr::width(*label) as u16 + u16::from(index > 0)
+            })
+            .sum();
+        let leading_gap = u16::from(placed_any);
+        if cursor_x
+            .saturating_add(leading_gap)
+            .saturating_add(group_width)
+            > right_limit
+        {
+            continue;
+        }
+        for (label, style, action) in group {
+            if placed_any {
+                spans.push(Span::raw(" "));
+                cursor_x = cursor_x.saturating_add(1);
+            }
+            let width = UnicodeWidthStr::width(label) as u16;
+            app.phone_buttons.push(PhoneButton {
+                area: Rect::new(cursor_x, area.y, width, 1),
+                action,
+            });
+            spans.push(Span::styled(label.to_string(), style));
+            cursor_x = cursor_x.saturating_add(width);
+            placed_any = true;
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn draw_content(frame: &mut Frame<'_>, app: &mut App, area: Rect, portrait: bool, compact: bool) {
     let panes = compute_layout(app, area, portrait, compact);
     app.pane_layout = panes.clone();
@@ -314,6 +804,40 @@ fn draw_content(frame: &mut Frame<'_>, app: &mut App, area: Rect, portrait: bool
 }
 
 fn compute_layout(app: &App, area: Rect, portrait: bool, compact: bool) -> PaneLayout {
+    if app.phone_mode() {
+        if let Some(form) = app.file_manager.as_ref() {
+            return if app.focus == Focus::Machines && !app.state.flatten {
+                PaneLayout {
+                    machines: Some(area),
+                    ..PaneLayout::default()
+                }
+            } else if app.focus == Focus::Recap && form.preview_path.is_some() {
+                PaneLayout {
+                    recap: Some(area),
+                    ..PaneLayout::default()
+                }
+            } else {
+                PaneLayout {
+                    agents: Some(area),
+                    ..PaneLayout::default()
+                }
+            };
+        }
+        return match app.focus {
+            Focus::Machines if !app.state.flatten => PaneLayout {
+                machines: Some(area),
+                ..PaneLayout::default()
+            },
+            Focus::Recap => PaneLayout {
+                recap: Some(area),
+                ..PaneLayout::default()
+            },
+            _ => PaneLayout {
+                agents: Some(area),
+                ..PaneLayout::default()
+            },
+        };
+    }
     if app.file_manager_fills_the_terminal_pane() {
         let maximum = area.width.saturating_sub(24).max(12);
         let file_width = app.state.file_width.clamp(12, maximum);
@@ -1621,7 +2145,7 @@ fn ansi_basic_color(index: u16, bright: bool) -> Color {
     }
 }
 
-fn draw_footer(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+fn draw_footer(frame: &mut Frame<'_>, app: &mut App, area: Rect, phone: bool) {
     app.board_chip = None;
     app.approvals_chip = None;
     let busy = if app.busy_operations > 0 {
@@ -1680,7 +2204,9 @@ fn draw_footer(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         );
         return;
     }
-    let help = if let Some(form) = app.file_manager.as_ref() {
+    let help = if phone {
+        ""
+    } else if let Some(form) = app.file_manager.as_ref() {
         // The browser swallows every key while it is open, so the footer has to
         // advertise its own bindings rather than the pane ones underneath.
         if form.preview_path.is_some() {
@@ -3799,6 +4325,14 @@ fn draw_help_modal(frame: &mut Frame<'_>, form: &mut HelpForm, outer: Rect) {
         help_row("Drop local files", "Upload them into the visible directory"),
         Line::raw(""),
         help_header("Touch Screens"),
+        help_row(
+            "Phone mode",
+            "Single-window layout with top pane tabs and bottom key buttons",
+        ),
+        help_row(
+            "Bottom control bar",
+            "Tap Esc, ↑/↓, ←/→, ⏎, Tab, ^C, Pg↑/Pg↓ (works in modals too)",
+        ),
         help_row("Swipe a list", "Scroll it; a tap selects what it lands on"),
         help_row("Swipe the terminal", "Walk through the scrollback"),
         help_row(
@@ -5346,19 +5880,38 @@ fn moderator_item_line(item: &crate::app::ScopeItem) -> String {
 /// machine's: a binding written here is pushed to every enabled machine, so
 /// that an agent finishing something at three in the morning on a machine
 /// nobody is watching can still say so.
+fn qr_modal_rect(outer: Rect) -> Rect {
+    let width = if outer.width <= 54 {
+        outer.width.max(1)
+    } else {
+        92u16.min(outer.width.saturating_sub(2)).max(1)
+    };
+    let height = if outer.height <= 26 {
+        outer.height.max(1)
+    } else {
+        52u16.min(outer.height.saturating_sub(2)).max(1)
+    };
+    Rect {
+        x: outer.x + outer.width.saturating_sub(width) / 2,
+        y: outer.y + outer.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
 fn draw_channels_modal(frame: &mut Frame<'_>, form: &ChannelsForm, outer: Rect) {
     // Every step with a code on it takes the window it needs. A code has to
     // come out square and big enough for a phone to read across a desk, and on
     // the credentials step the two fields above it are three rows of nothing
     // much — there is no reason to make the code pay for them.
     let area = match &form.step {
-        Some(ChannelStep::Scan(_) | ChannelStep::Keys(_)) => centered_rect(76, 40, outer),
+        Some(ChannelStep::Scan(_) | ChannelStep::Keys(_)) => qr_modal_rect(outer),
         // A chooser with nothing to choose from turns into a code as well, and
         // a code has to come out square and big enough to read across a desk.
         Some(ChannelStep::Chats(chats))
             if chats.found.as_deref().is_some_and(|found| found.is_empty()) =>
         {
-            centered_rect(76, 40, outer)
+            qr_modal_rect(outer)
         }
         _ => centered_rect(76, 18, outer),
     };
@@ -5398,6 +5951,7 @@ fn draw_channels_modal(frame: &mut Frame<'_>, form: &ChannelsForm, outer: Rect) 
         (None, Some(note)) => (truncate(note, inner.width as usize), Color::Green),
         (None, None) => (String::new(), MUTED),
     };
+    let has_message = !message.0.is_empty();
     if let Some(row) = modal_row(inner, inner.height.saturating_sub(2)) {
         frame.render_widget(
             Paragraph::new(message.0).style(Style::default().fg(message.1)),
@@ -5410,9 +5964,12 @@ fn draw_channels_modal(frame: &mut Frame<'_>, form: &ChannelsForm, outer: Rect) 
             row,
         );
     }
-    // Two rows at the bottom are the message and the hints, whatever the step.
+    // Keep the bottom hints row, and only reserve a message row above it when
+    // there is actually an error or note to show — freeing vertical room for
+    // QR codes on shorter terminals.
+    let reserved = if has_message { 2 } else { 1 };
     let body = Rect {
-        height: inner.height.saturating_sub(3),
+        height: inner.height.saturating_sub(reserved),
         ..inner
     };
     match &form.step {
@@ -5584,85 +6141,101 @@ fn draw_channel_scan(frame: &mut Frame<'_>, scan: &ChannelScan, inner: Rect) {
             row,
         );
     }
-    let grid = Rect {
+    let roomy_grid = Rect {
         y: inner.y.saturating_add(2),
-        height: inner.height.saturating_sub(3),
+        height: inner.height.saturating_sub(2),
+        ..inner
+    };
+    let tight_grid = Rect {
+        y: inner.y.saturating_add(1),
+        height: inner.height.saturating_sub(1),
         ..inner
     };
     let drawn = matches!(scan.state, ScanState::Showing | ScanState::Scanned)
-        && scan
-            .code
-            .as_ref()
-            .is_some_and(|code| draw_qr(frame, grid, code));
-    // A window too small for the code is not a dead end: the same link opened
-    // on the phone does the same thing.
-    if !drawn
-        && !scan.link.is_empty()
-        && let Some(row) = modal_row(inner, inner.height.saturating_sub(1))
-    {
+        && scan.code.as_ref().is_some_and(|code| {
+            draw_qr(frame, roomy_grid, code) || draw_qr(frame, tight_grid, code)
+        });
+    // A window too small for the code is not a dead end: wrap the full link
+    // so it is never truncated mid-URL.
+    if !drawn && !scan.link.is_empty() && tight_grid.height > 0 {
+        let fallback = if roomy_grid.height > 0 {
+            roomy_grid
+        } else {
+            tight_grid
+        };
         frame.render_widget(
-            Paragraph::new(truncate(
-                &format!(
-                    "Too small to draw the code here. Open on your phone: {}",
-                    scan.link
-                ),
-                inner.width as usize,
+            Paragraph::new(format!(
+                "Too small to draw the code here. Open on your phone:\n{}",
+                scan.link
             ))
-            .style(Style::default().fg(MUTED)),
-            row,
+            .style(Style::default().fg(MUTED))
+            .wrap(Wrap { trim: false }),
+            fallback,
         );
     }
 }
 
+const QR_DARK: Color = Color::Rgb(0, 0, 0);
+const QR_LIGHT: Color = Color::Rgb(255, 255, 255);
+
 /// Paint a QR code into `area`, centred, and say whether there was room.
 ///
-/// Half blocks: the top half of a cell is one module and the bottom half is the
-/// module under it. A terminal cell is about twice as tall as it is wide, so
-/// this is the only way to get modules that come out square — and a scanner
-/// wants them square.
-///
-/// Black on white whatever the terminal's own colours are. A scanner reads
-/// contrast and does not know about themes; a code painted in a dark palette's
-/// foreground on its background is a code that will not scan.
+/// Prefers full-cell pure-background spaces (`"  "` per module, zero Unicode
+/// block glyphs) whenever the viewport fits them, because spaces are immune to
+/// line-height seams, East Asian ambiguous block widths, and font fallback
+/// quirks. Falls back to half-block rendering on tighter viewports, using true
+/// RGB black/white (`#000000` / `#FFFFFF`) and never drawing a glyph with
+/// matching foreground and background so terminal minimum-contrast features
+/// cannot stripe solid modules.
 fn draw_qr(frame: &mut Frame<'_>, area: Rect, code: &crate::qr::Code) -> bool {
-    let (columns, rows) = (code.columns(), code.rows());
+    let Some(layout) = code.fit(area.width, area.height) else {
+        return false;
+    };
+    let (columns, rows) = code.dimensions(layout);
     let (Ok(width), Ok(height)) = (u16::try_from(columns), u16::try_from(rows)) else {
         return false;
     };
-    if area.width < width || area.height < height {
-        return false;
+    let x0 = area.x + (area.width - width) / 2;
+    let y0 = area.y + (area.height - height) / 2;
+    let buffer = frame.buffer_mut();
+    let solid_dark = Style::reset().bg(QR_DARK);
+    let solid_light = Style::reset().bg(QR_LIGHT);
+    let half = Style::reset().fg(QR_DARK).bg(QR_LIGHT);
+    match layout {
+        crate::qr::QrLayout::FullCell { quiet } => {
+            let span = code.span(quiet);
+            for row in 0..span {
+                for column in 0..span {
+                    let style = if code.dark_with_quiet(column, row, quiet) {
+                        solid_dark
+                    } else {
+                        solid_light
+                    };
+                    let x = x0 + (column * 2) as u16;
+                    let y = y0 + row as u16;
+                    buffer[(x, y)].set_symbol(" ").set_style(style);
+                    buffer[(x + 1, y)].set_symbol(" ").set_style(style);
+                }
+            }
+        }
+        crate::qr::QrLayout::HalfBlock { quiet } => {
+            for row in 0..rows {
+                for column in 0..columns {
+                    let top = code.dark_with_quiet(column, row * 2, quiet);
+                    let bottom = code.dark_with_quiet(column, row * 2 + 1, quiet);
+                    let (symbol, style) = match (top, bottom) {
+                        (true, true) => (" ", solid_dark),
+                        (false, false) => (" ", solid_light),
+                        (true, false) => ("▀", half),
+                        (false, true) => ("▄", half),
+                    };
+                    let x = x0 + column as u16;
+                    let y = y0 + row as u16;
+                    buffer[(x, y)].set_symbol(symbol).set_style(style);
+                }
+            }
+        }
     }
-    let dark = Style::default().fg(Color::Black).bg(Color::White);
-    let lines = (0..rows)
-        .map(|row| {
-            Line::from(
-                (0..columns)
-                    .map(|column| {
-                        // The upper half block is drawn in the foreground and
-                        // the lower half is whatever shows through behind it.
-                        Span::styled(
-                            "▀",
-                            match (code.dark(column, row * 2), code.dark(column, row * 2 + 1)) {
-                                (true, true) => dark.fg(Color::Black).bg(Color::Black),
-                                (true, false) => dark,
-                                (false, true) => dark.fg(Color::White).bg(Color::Black),
-                                (false, false) => dark.fg(Color::White).bg(Color::White),
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(lines),
-        Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        ),
-    );
     true
 }
 
@@ -5762,13 +6335,30 @@ fn draw_channel_keys(frame: &mut Frame<'_>, form: &ChannelsForm, keys: &ChannelK
     // Under everything, and only if the window left room. A code that will not
     // fit is simply absent: the address two rows from the top is the part that
     // cannot go missing, and it is text, so it survives any panel at all.
-    let grid = Rect {
-        y: inner.y.saturating_add(below).saturating_add(2),
-        height: inner.height.saturating_sub(below.saturating_add(2)),
+    let top_offset = if footnote.0.is_empty() {
+        below
+    } else {
+        below.saturating_add(2)
+    };
+    let roomy_grid = Rect {
+        y: inner.y.saturating_add(top_offset),
+        height: inner.height.saturating_sub(top_offset),
         ..inner
     };
-    if let Some(code) = console_code() {
-        draw_qr(frame, grid, code);
+    let tight_offset = if footnote.0.is_empty() {
+        below
+    } else {
+        below.saturating_add(1)
+    };
+    let tight_grid = Rect {
+        y: inner.y.saturating_add(tight_offset),
+        height: inner.height.saturating_sub(tight_offset),
+        ..inner
+    };
+    if let Some(code) = console_code()
+        && !draw_qr(frame, roomy_grid, code)
+    {
+        draw_qr(frame, tight_grid, code);
     }
     if let Some((x, y)) = cursor {
         frame.set_cursor_position((x, y));
@@ -5853,25 +6443,42 @@ fn draw_channel_chats(frame: &mut Frame<'_>, chats: &ChannelChats, inner: Rect) 
 /// while this is up, so the hands that are holding the phone never have to come
 /// back to the keyboard to say they are done.
 fn draw_channel_bot_code(frame: &mut Frame<'_>, chats: &ChannelChats, inner: Rect) {
-    for (offset, (line, colour)) in [
-        (
-            "No chat with this bot yet — that's normal for a fresh bot.".to_string(),
-            Color::Yellow,
-        ),
-        (String::new(), MUTED),
-        (
-            "Scan to open its bot in Lark, then just send it a message —".to_string(),
-            MUTED,
-        ),
-        (
-            "直接私聊即可；群聊可选：群设置 › 群机器人 › 添加机器人.".to_string(),
-            MUTED,
-        ),
-        (watch_line(chats), ACCENT),
-    ]
-    .iter()
-    .enumerate()
-    {
+    let header_lines: Vec<(String, Color)> = if inner.height <= 24 {
+        vec![
+            (
+                "No chat with this bot yet — that's normal for a fresh bot.".to_string(),
+                Color::Yellow,
+            ),
+            (
+                "Scan to open its bot in Lark, then send it a message —".to_string(),
+                MUTED,
+            ),
+            (
+                "直接私聊即可；群聊可选：群设置 › 群机器人 › 添加机器人.".to_string(),
+                MUTED,
+            ),
+            (watch_line(chats), ACCENT),
+        ]
+    } else {
+        vec![
+            (
+                "No chat with this bot yet — that's normal for a fresh bot.".to_string(),
+                Color::Yellow,
+            ),
+            (String::new(), MUTED),
+            (
+                "Scan to open its bot in Lark, then just send it a message —".to_string(),
+                MUTED,
+            ),
+            (
+                "直接私聊即可；群聊可选：群设置 › 群机器人 › 添加机器人.".to_string(),
+                MUTED,
+            ),
+            (watch_line(chats), ACCENT),
+        ]
+    };
+    let header_rows = header_lines.len() as u16;
+    for (offset, (line, colour)) in header_lines.iter().enumerate() {
         let Some(row) = modal_row(inner, offset as u16) else {
             return;
         };
@@ -5881,29 +6488,34 @@ fn draw_channel_bot_code(frame: &mut Frame<'_>, chats: &ChannelChats, inner: Rec
             row,
         );
     }
-    let grid = Rect {
-        y: inner.y.saturating_add(6),
-        height: inner.height.saturating_sub(7),
+    let roomy_grid = Rect {
+        y: inner.y.saturating_add(header_rows + 1),
+        height: inner.height.saturating_sub(header_rows + 1),
+        ..inner
+    };
+    let tight_grid = Rect {
+        y: inner.y.saturating_add(header_rows),
+        height: inner.height.saturating_sub(header_rows),
         ..inner
     };
     let drawn = chats
         .code
         .as_ref()
-        .is_some_and(|code| draw_qr(frame, grid, code));
-    if !drawn
-        && !chats.link.is_empty()
-        && let Some(row) = modal_row(inner, inner.height.saturating_sub(1))
-    {
+        .is_some_and(|code| draw_qr(frame, roomy_grid, code) || draw_qr(frame, tight_grid, code));
+    if !drawn && !chats.link.is_empty() && tight_grid.height > 0 {
+        let fallback = if roomy_grid.height > 0 {
+            roomy_grid
+        } else {
+            tight_grid
+        };
         frame.render_widget(
-            Paragraph::new(truncate(
-                &format!(
-                    "No room for the code here. Open on your phone: {}",
-                    chats.link
-                ),
-                inner.width as usize,
+            Paragraph::new(format!(
+                "No room for the code here. Open on your phone:\n{}",
+                chats.link
             ))
-            .style(Style::default().fg(MUTED)),
-            row,
+            .style(Style::default().fg(MUTED))
+            .wrap(Wrap { trim: false }),
+            fallback,
         );
     }
 }
@@ -6308,6 +6920,7 @@ fn truncate(value: &str, max: usize) -> String {
 mod tests {
     use std::path::PathBuf;
 
+    use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -7367,6 +7980,211 @@ mod tests {
         let agents = compute_layout(&app, area, true, true);
         assert!(agents.agents.is_some());
         assert!(agents.recap.is_some());
+    }
+
+    #[test]
+    fn phone_mode_uses_single_window_layout_for_every_pane() {
+        let config = Config {
+            touch: "on".into(),
+            ..Config::default()
+        };
+        let worker = Worker::start(Runtime::new(&config));
+        let mut app = App::new(
+            config,
+            PathBuf::from("unused-config.toml"),
+            State::default(),
+            PathBuf::from("unused-state.json"),
+            vec![Target::local()],
+            worker,
+        );
+        let area = Rect::new(0, 0, 44, 32);
+
+        app.focus = Focus::Machines;
+        let machines = compute_layout(&app, area, true, true);
+        assert_eq!(machines.machines, Some(area));
+        assert!(machines.agents.is_none());
+        assert!(machines.recap.is_none());
+
+        // Unlike desktop compact mode, phone mode gives Agents the whole window.
+        app.focus = Focus::Agents;
+        let agents = compute_layout(&app, area, true, true);
+        assert_eq!(agents.agents, Some(area));
+        assert!(agents.machines.is_none());
+        assert!(agents.recap.is_none());
+
+        app.focus = Focus::Recap;
+        let terminal = compute_layout(&app, area, true, true);
+        assert_eq!(terminal.recap, Some(area));
+        assert!(terminal.machines.is_none());
+        assert!(terminal.agents.is_none());
+    }
+
+    #[test]
+    fn phone_buttons_match_rendered_cells_and_stay_visible_under_modals() {
+        for (w, h) in [(40u16, 20u16), (44, 36), (56, 40)] {
+            let config = Config {
+                touch: "on".into(),
+                ..Config::default()
+            };
+            let worker = Worker::start(Runtime::new(&config));
+            let mut state = State::default();
+            state.enabled_hosts.insert("local".into());
+            let mut app = App::new(
+                config,
+                PathBuf::from("unused-config.toml"),
+                state,
+                PathBuf::from("unused-state.json"),
+                vec![Target::local()],
+                worker,
+            );
+            app.focus = Focus::Recap;
+            app.interactive = true;
+
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Key(KeyCode::Esc, KeyModifiers::NONE)),
+                "Esc button missing at {w}x{h}"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Key(KeyCode::Up, KeyModifiers::NONE)),
+                "Up button missing at {w}x{h}"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Key(KeyCode::Down, KeyModifiers::NONE)),
+                "Down button missing at {w}x{h}"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Focus(Focus::Agents)),
+                "Agents tab missing at {w}x{h}"
+            );
+
+            for button in &app.phone_buttons {
+                assert!(button.area.x + button.area.width <= w);
+                assert!(button.area.y < h);
+                let drawn: String = (button.area.x..button.area.x + button.area.width)
+                    .map(|x| buffer[(x, button.area.y)].symbol())
+                    .collect();
+                assert!(
+                    !drawn.trim().is_empty(),
+                    "empty phone button rect {:?} at {w}x{h}",
+                    button.area
+                );
+            }
+
+            // Modals must clear top tabs behind them while keeping the bottom
+            // Esc / Up / Down control bar rendered and clickable.
+            app.modal = Some(Modal::Help(HelpForm::default()));
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .all(|b| !matches!(b.action, PhoneAction::Focus(_))),
+                "top pane tabs must not stay clickable behind a modal"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Key(KeyCode::Esc, KeyModifiers::NONE)),
+                "modal Esc button missing at {w}x{h}"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Key(KeyCode::Up, KeyModifiers::NONE)),
+                "modal Up button missing at {w}x{h}"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Key(KeyCode::Down, KeyModifiers::NONE)),
+                "modal Down button missing at {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn qr_renderer_uses_full_cells_when_roomy_and_high_contrast_half_blocks_when_tight() {
+        let code = crate::qr::encode("https://open.feishu.cn/app").expect("encodable");
+        let w = code.width() as u16;
+
+        // Roomy viewport: zero-glyph full-cell mode (2 spaces per module).
+        let roomy_w = (w + 8) * 2 + 4;
+        let roomy_h = w + 10;
+        let mut terminal = Terminal::new(TestBackend::new(roomy_w, roomy_h)).unwrap();
+        let mut drew_roomy = false;
+        terminal
+            .draw(|frame| {
+                drew_roomy = draw_qr(frame, frame.area(), &code);
+            })
+            .unwrap();
+        assert!(drew_roomy);
+        let buf = terminal.backend().buffer();
+        let mut dark_cells = 0usize;
+        let mut light_cells = 0usize;
+        for y in 0..roomy_h {
+            for x in 0..roomy_w {
+                let cell = &buf[(x, y)];
+                if cell.bg == QR_DARK {
+                    assert_eq!(cell.symbol(), " ", "full-cell dark must use space");
+                    dark_cells += 1;
+                } else if cell.bg == QR_LIGHT {
+                    assert_eq!(cell.symbol(), " ", "full-cell light must use space");
+                    light_cells += 1;
+                }
+            }
+        }
+        assert!(dark_cells > 0 && light_cells > 0);
+
+        // Tight viewport: half-block mode, never drawing a glyph with fg == bg.
+        let tight_w = w + 4;
+        let tight_h = (w + 4).div_ceil(2);
+        let mut terminal = Terminal::new(TestBackend::new(tight_w, tight_h)).unwrap();
+        let mut drew_tight = false;
+        terminal
+            .draw(|frame| {
+                drew_tight = draw_qr(frame, frame.area(), &code);
+            })
+            .unwrap();
+        assert!(drew_tight);
+        let buf = terminal.backend().buffer();
+        let mut saw_upper = false;
+        let mut saw_lower = false;
+        for y in 0..tight_h {
+            for x in 0..tight_w {
+                let cell = &buf[(x, y)];
+                match cell.symbol() {
+                    " " => assert!(
+                        cell.bg == QR_DARK || cell.bg == QR_LIGHT,
+                        "unexpected space bg {:?}",
+                        cell.bg
+                    ),
+                    "▀" => {
+                        saw_upper = true;
+                        assert_eq!(cell.fg, QR_DARK);
+                        assert_eq!(cell.bg, QR_LIGHT);
+                    }
+                    "▄" => {
+                        saw_lower = true;
+                        assert_eq!(cell.fg, QR_DARK);
+                        assert_eq!(cell.bg, QR_LIGHT);
+                    }
+                    other => panic!("unexpected QR symbol {other:?}"),
+                }
+            }
+        }
+        assert!(saw_upper && saw_lower);
     }
 
     #[test]

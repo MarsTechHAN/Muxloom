@@ -882,7 +882,7 @@ pub struct HelpForm {
     pub offset: usize,
 }
 
-pub const HELP_CONTENT_ROWS: usize = 96;
+pub const HELP_CONTENT_ROWS: usize = 98;
 
 /// Wall-clock milliseconds each agent-spinner frame is shown. Deriving the
 /// frame index from elapsed time divided by this keeps the animation speed
@@ -1346,7 +1346,7 @@ impl SettingsForm {
                 SettingsRow::Field("Update prompt (ask/auto/never)"),
                 SettingsRow::Field("Update channel (auto/nightly/stable)"),
                 SettingsRow::Section("Input"),
-                SettingsRow::Field("Touch gestures (auto/on/off)"),
+                SettingsRow::Field("Touch / phone mode (auto/on/off)"),
             ]);
         }
         rows
@@ -1589,13 +1589,14 @@ const PANE_SWIPE_COLUMNS: u16 = 8;
 /// more than a screen, and a wild report must not walk a list for a second.
 const MAX_SWIPE_STEPS: u16 = 32;
 
-/// Terminals that name themselves in `TERM_PROGRAM`, all of which are windows
-/// on a desktop with a pointing device in front of them.
-const DESKTOP_TERM_PROGRAMS: [&str; 12] = [
+/// Terminals that name themselves in `TERM_PROGRAM` or `LC_TERMINAL`, all of
+/// which are windows on a desktop with a pointing device in front of them.
+const DESKTOP_TERM_PROGRAMS: [&str; 13] = [
     "apple_terminal",
     "ghostty",
     "hyper",
     "iterm.app",
+    "iterm2",
     "kitty",
     "konsole",
     "rio",
@@ -1605,6 +1606,9 @@ const DESKTOP_TERM_PROGRAMS: [&str; 12] = [
     "wezterm",
     "windowsterminal",
 ];
+/// Terminals that exist only on touch devices, naming themselves in
+/// `TERM_PROGRAM` or `LC_TERMINAL`.
+const MOBILE_TERM_PROGRAMS: [&str; 5] = ["blink", "ish", "laterminal", "prompt", "shelly"];
 /// Terminals that identify themselves in `TERM` instead, which is the one
 /// variable that survives an SSH hop.
 const DESKTOP_TERMS: [&str; 7] = [
@@ -1620,30 +1624,79 @@ const DESKTOP_TERMS: [&str; 7] = [
 /// What the terminal muxloom is drawn in says about how it is pointed at,
 /// before a single report has arrived.
 ///
-/// `Some(true)` is a terminal that can only ever be touched — Termux runs on a
-/// phone and nothing else. `Some(false)` is a desktop terminal emulator, where
-/// every pointer report comes from a mouse or a trackpad however jumpy it
-/// looks, so the motion heuristic must not be allowed to guess otherwise.
-/// `None` is everything else — an unknown `TERM` over SSH, a mobile SSH client
-/// — which only the pointer's own behavior can settle.
+/// `Some(true)` is a terminal that can only ever be touched — Termux, Blink,
+/// Prompt, iSH and their kind run on phones and tablets. `Some(false)` is a
+/// desktop terminal emulator, where every pointer report comes from a mouse or
+/// a trackpad however jumpy it looks, so the motion and geometry heuristics
+/// must not be allowed to guess otherwise. `None` is everything else — an
+/// unknown `TERM` over SSH, or a cross-platform SSH client such as Termius —
+/// which the viewport shape and the pointer's own behavior settle.
 fn terminal_touch_hint() -> Option<bool> {
-    let termux = std::env::var_os("TERMUX_VERSION").is_some()
-        || std::env::var_os("TERMUX_APP_PID").is_some();
+    let mobile_env = std::env::var_os("TERMUX_VERSION").is_some()
+        || std::env::var_os("TERMUX_APP_PID").is_some()
+        || std::env::var_os("ISH_VERSION").is_some();
     let term = std::env::var("TERM").unwrap_or_default();
     let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
-    touch_hint_from(&term, &program, termux)
+    let lc_terminal = std::env::var("LC_TERMINAL").unwrap_or_default();
+    touch_hint_from_env(&term, &program, &lc_terminal, mobile_env)
 }
 
+#[cfg(test)]
 fn touch_hint_from(term: &str, term_program: &str, termux: bool) -> Option<bool> {
-    if termux {
+    touch_hint_from_env(term, term_program, "", termux)
+}
+
+fn touch_hint_from_env(
+    term: &str,
+    term_program: &str,
+    lc_terminal: &str,
+    mobile_env: bool,
+) -> Option<bool> {
+    if mobile_env {
         return Some(true);
     }
     let program = term_program.trim().to_ascii_lowercase();
+    let lc = lc_terminal.trim().to_ascii_lowercase();
     let term = term.trim().to_ascii_lowercase();
-    if DESKTOP_TERM_PROGRAMS.contains(&program.as_str()) || DESKTOP_TERMS.contains(&term.as_str()) {
+    if MOBILE_TERM_PROGRAMS.contains(&program.as_str())
+        || MOBILE_TERM_PROGRAMS.contains(&lc.as_str())
+    {
+        return Some(true);
+    }
+    if DESKTOP_TERM_PROGRAMS.contains(&program.as_str())
+        || DESKTOP_TERM_PROGRAMS.contains(&lc.as_str())
+        || DESKTOP_TERMS.contains(&term.as_str())
+    {
         return Some(false);
     }
     None
+}
+
+/// Whether a viewport has the dimensions of a phone terminal — either portrait
+/// on a handset (with or without its soft keyboard open) or a narrow mobile
+/// viewport where the soft keyboard leaves fewer rows than half the width.
+/// Portrait desktop monitors are taller than 64 rows; desktop landscape windows
+/// are wider than 54 columns.
+pub(crate) fn phone_geometry(area: Rect, portrait: bool) -> bool {
+    if area.width == 0 || area.height == 0 {
+        return false;
+    }
+    (portrait && area.width <= 64 && area.height <= 64) || (area.width <= 54 && area.height <= 36)
+}
+
+/// One clickable button drawn on the phone chrome — either a pane tab along the
+/// top or a control key along the bottom. The UI paints each one and records
+/// its exact cell rectangle so taps hit only what was drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhoneButton {
+    pub area: Rect,
+    pub action: PhoneAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneAction {
+    Focus(Focus),
+    Key(KeyCode, KeyModifiers),
 }
 
 /// The pane a press landed in. A gesture keeps steering that pane until the
@@ -1930,6 +1983,10 @@ pub struct App {
     labels_migrating: HashSet<String>,
     pub attention_banner: Option<Rect>,
     pub terminal_back: Option<Rect>,
+    /// Interactive buttons drawn by the phone single-window chrome: pane tabs
+    /// on the top bar and control keys (Esc, arrows, Enter, Tab, Ctrl-C, etc.)
+    /// along the bottom bar.
+    pub phone_buttons: Vec<PhoneButton>,
     pub layout_debug_signature: Option<(u16, u16, u16, u16, bool, bool)>,
     pub attention_ids: Vec<String>,
     /// Prompts the user has already been shown, keyed by session id and holding
@@ -1982,6 +2039,12 @@ pub struct App {
     /// Whether this run has seen a pointer move the way only a finger moves.
     /// Consulted when `touch` is left on "auto".
     touch_detected: bool,
+    /// Whether this run looks like a phone terminal (from a mobile terminal
+    /// identity, phone-shaped viewport without a desktop emulator, or touch
+    /// pointer evidence). Enables single-window mode and on-screen control
+    /// buttons while `touch` is `"auto"`, and is retracted on the first mouse
+    /// hover unless the terminal itself is mobile-only.
+    phone_detected: bool,
     /// Whether a pointer has hovered: moved with no button held. Only a mouse
     /// can do that — nothing hovers over a touch screen — so this is the proof
     /// that the jumpy reports are a mouse being moved quickly.
@@ -2154,6 +2217,7 @@ impl App {
             labels_migrating: HashSet::new(),
             attention_banner: None,
             terminal_back: None,
+            phone_buttons: Vec::new(),
             layout_debug_signature: None,
             attention_ids: Vec::new(),
             attention_ack: HashMap::new(),
@@ -2185,6 +2249,7 @@ impl App {
             pointer: None,
             touch_hint: terminal_touch_hint(),
             touch_detected: terminal_touch_hint() == Some(true),
+            phone_detected: terminal_touch_hint() == Some(true),
             pointer_hovered: false,
             last_refresh: Instant::now(),
             last_activity_refresh: Instant::now(),
@@ -3043,9 +3108,26 @@ impl App {
                 self.open_rename_agent();
                 Action::Continue
             }
+            KeyCode::Enter if self.focus == Focus::Machines => {
+                self.focus = Focus::Agents;
+                self.release_terminal_input("Agent pane focused");
+                Action::Continue
+            }
             KeyCode::Enter if matches!(self.focus, Focus::Agents | Focus::Recap) => {
                 self.focus = Focus::Recap;
                 self.activate_terminal();
+                Action::Continue
+            }
+            KeyCode::Esc if self.focus == Focus::Recap => {
+                self.release_terminal_input("Returned to agent list");
+                self.focus = Focus::Agents;
+                Action::Continue
+            }
+            KeyCode::Esc
+                if self.focus == Focus::Agents && !self.state.flatten && self.phone_mode() =>
+            {
+                self.release_terminal_input("Machine pane focused");
+                self.focus = Focus::Machines;
                 Action::Continue
             }
             KeyCode::Char(' ') if self.focus == Focus::Agents => {
@@ -3357,6 +3439,15 @@ impl App {
         {
             self.last_machine_click = None;
         }
+        // Phone chrome buttons (pane tabs and on-screen control keys) sit
+        // outside the panes and stay live over modals so Esc, arrows, Tab, and
+        // Enter remain one tap away on a mobile terminal.
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(action) = self.phone_button_at(mouse.column, mouse.row)
+        {
+            self.pointer = None;
+            return self.handle_phone_action(action);
+        }
         if self.modal.is_some() {
             return self.handle_modal_mouse(mouse);
         }
@@ -3645,6 +3736,78 @@ impl App {
         None
     }
 
+    /// Whether single-window phone mode and on-screen control buttons are
+    /// active. Configured `"on"` enables it everywhere, `"off"` disables it
+    /// everywhere, and `"auto"` activates it for mobile terminals, touch
+    /// evidence, or phone-shaped viewports that are not known desktop
+    /// emulators and have never hovered.
+    pub fn phone_mode(&self) -> bool {
+        match self.config.touch.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => self.touch_detected || self.phone_detected,
+        }
+    }
+
+    /// Observe the terminal viewport on each frame. On `"auto"`, an
+    /// unidentified terminal (such as Termius/Terminus over SSH) with
+    /// phone-shaped dimensions latches phone mode right away so the user gets
+    /// single-window layout and control buttons before needing to swipe. A
+    /// desktop emulator never latches it, and a single mouse hover retracts it.
+    pub(crate) fn observe_viewport(&mut self, area: Rect, portrait: bool) {
+        if self.phone_detected
+            || self.config.touch != "auto"
+            || self.touch_hint == Some(false)
+            || self.pointer_hovered
+        {
+            return;
+        }
+        if phone_geometry(area, portrait) {
+            self.phone_detected = true;
+            debug::log(
+                "layout",
+                format!(
+                    "phone viewport detected cells={}x{} portrait={portrait}",
+                    area.width, area.height
+                ),
+            );
+        }
+    }
+
+    fn phone_button_at(&self, column: u16, row: u16) -> Option<PhoneAction> {
+        self.phone_buttons
+            .iter()
+            .find(|button| inside(button.area, column, row))
+            .map(|button| button.action)
+    }
+
+    fn handle_phone_action(&mut self, action: PhoneAction) -> Action {
+        match action {
+            PhoneAction::Focus(Focus::Machines) if !self.state.flatten => {
+                self.release_terminal_input("Machine pane focused");
+                self.focus = Focus::Machines;
+                Action::Continue
+            }
+            PhoneAction::Focus(Focus::Agents) => {
+                if let Some(form) = self.file_manager.as_mut()
+                    && form.preview_path.is_some()
+                {
+                    Self::clear_file_preview(form);
+                }
+                self.release_terminal_input("Agent pane focused");
+                self.focus = Focus::Agents;
+                Action::Continue
+            }
+            PhoneAction::Focus(Focus::Recap) => {
+                self.focus = Focus::Recap;
+                self.focus_recap_pane();
+                Action::Continue
+            }
+            PhoneAction::Focus(Focus::Machines) => Action::Continue,
+            PhoneAction::Key(code, modifiers) => self.handle_key(KeyEvent::new(code, modifiers)),
+        }
+    }
+
     /// Whether a drag in the terminal pane or the file preview scrolls instead
     /// of selecting: configured on, or left on auto with a touch screen seen.
     fn touch_gestures_active(&self) -> bool {
@@ -3673,22 +3836,28 @@ impl App {
             return;
         }
         self.touch_detected = true;
+        self.phone_detected = true;
         self.status_message =
-            "Touch screen detected: swipe scrolls, long-press starts a selection".into();
+            "Touch screen detected: single-window mode on, swipe scrolls, long-press selects"
+                .into();
     }
 
     /// A pointer moved with no button held. Nothing hovers over a touch screen
     /// — a finger is either on the glass or off it — so this is the one report
-    /// that proves a pointing device, and it takes back a touch screen the
-    /// motion heuristic guessed at.
+    /// that proves a pointing device, and it takes back a touch screen or phone
+    /// layout the heuristics guessed at.
     fn note_pointer_hover(&mut self) {
         if self.pointer_hovered {
             return;
         }
         self.pointer_hovered = true;
-        if self.config.touch == "auto" && self.touch_detected && self.touch_hint != Some(true) {
+        if self.config.touch == "auto" && self.touch_hint != Some(true) {
+            let had_touch = self.touch_detected;
             self.touch_detected = false;
-            self.status_message = "Mouse detected: drag selects text again".into();
+            self.phone_detected = false;
+            if had_touch {
+                self.status_message = "Mouse detected: drag selects text again".into();
+            }
         }
     }
 
@@ -3906,10 +4075,11 @@ impl App {
         let Some(gesture) = self.pointer else {
             return false;
         };
-        let compact = self
-            .layout_debug_signature
-            .is_some_and(|(_, _, _, _, _, compact)| compact);
-        if gesture.switched || !compact {
+        let single_pane = self.phone_mode()
+            || self
+                .layout_debug_signature
+                .is_some_and(|(_, _, _, _, _, compact)| compact);
+        if gesture.switched || !single_pane {
             return false;
         }
         let sideways = mouse.column.abs_diff(gesture.origin_column);
@@ -8383,6 +8553,20 @@ impl App {
     }
 
     fn compact_focus(&self, direction: FocusDirection) -> Option<Focus> {
+        if self.phone_mode() {
+            return match (self.focus, direction) {
+                (Focus::Machines, FocusDirection::Right) => Some(Focus::Agents),
+                (Focus::Agents, FocusDirection::Left) if !self.state.flatten => {
+                    Some(Focus::Machines)
+                }
+                (Focus::Agents, FocusDirection::Right) => Some(Focus::Recap),
+                (Focus::Recap, FocusDirection::Left) => Some(Focus::Agents),
+                (Focus::Recap, FocusDirection::Down) => Some(Focus::Agents),
+                (Focus::Agents, FocusDirection::Up) => Some(Focus::Recap),
+                (Focus::Machines, FocusDirection::Up) => Some(Focus::Recap),
+                _ => None,
+            };
+        }
         let (_, _, _, _, portrait, compact) = self.layout_debug_signature?;
         if !compact {
             return None;
@@ -13026,6 +13210,8 @@ impl App {
             }
             match hit {
                 Some((MachineRow::Machine(target_index), item_line)) => {
+                    let already_selected =
+                        self.selected_machine_row() == MachineRow::Machine(target_index);
                     self.select_machine_row(MachineRow::Machine(target_index));
                     self.ensure_session_selection();
                     let target_id = self.targets[target_index].target.id.clone();
@@ -13040,20 +13226,32 @@ impl App {
                         self.toggle_target(target_index);
                     } else if !checkbox_hit {
                         self.last_machine_click = None;
+                        if self.phone_mode() && already_selected {
+                            self.focus = Focus::Agents;
+                        }
                     }
                 }
                 // Neither the moderators row nor a forwarded machine has a
                 // checkbox to hit: one is not a machine, and the other is one
                 // this dashboard has no route to enable or disable.
                 Some((MachineRow::Moderators, _)) => {
+                    let already_selected = self.selected_machine_row() == MachineRow::Moderators;
                     self.select_machine_row(MachineRow::Moderators);
                     self.ensure_session_selection();
                     self.last_machine_click = None;
+                    if self.phone_mode() && already_selected {
+                        self.focus = Focus::Agents;
+                    }
                 }
                 Some((MachineRow::Forwarded(index), _)) => {
+                    let already_selected =
+                        self.selected_machine_row() == MachineRow::Forwarded(index);
                     self.select_machine_row(MachineRow::Forwarded(index));
                     self.ensure_session_selection();
                     self.last_machine_click = None;
+                    if self.phone_mode() && already_selected {
+                        self.focus = Focus::Agents;
+                    }
                 }
                 None => self.last_machine_click = None,
             }
@@ -13084,7 +13282,12 @@ impl App {
                 if self.archive_row == Some(row_index) {
                     self.toggle_archived();
                 } else if let Some(id) = id {
+                    let already_selected = self.selected_session_id.as_deref() == Some(id.as_str());
                     self.select_session(id);
+                    if self.phone_mode() && already_selected {
+                        self.focus = Focus::Recap;
+                        self.activate_terminal();
+                    }
                 }
             }
             return;
@@ -16749,6 +16952,148 @@ mod tests {
 
         // The panes follow the finger: dragging left brings in the pane on the
         // right, and one swipe moves exactly one pane.
+        assert_eq!(app.focus, Focus::Agents);
+    }
+
+    #[test]
+    fn phone_viewport_detection_handles_mobile_ssh_desktop_emulators_and_hover() {
+        assert_eq!(
+            touch_hint_from_env("xterm-256color", "Blink", "", false),
+            Some(true)
+        );
+        assert_eq!(
+            touch_hint_from_env("xterm-256color", "", "Prompt", false),
+            Some(true)
+        );
+        assert_eq!(
+            touch_hint_from_env("xterm-256color", "", "iTerm2", false),
+            Some(false)
+        );
+        // Termius / Terminus over SSH often leaves TERM_PROGRAM unset or names
+        // a cross-platform client; geometry and pointer behavior settle it.
+        assert_eq!(
+            touch_hint_from_env("xterm-256color", "Termius", "", false),
+            None
+        );
+        assert!(phone_geometry(Rect::new(0, 0, 44, 36), true));
+        // Soft keyboard open in portrait can leave height*2 <= width.
+        assert!(phone_geometry(Rect::new(0, 0, 44, 18), false));
+        assert!(!phone_geometry(Rect::new(0, 0, 80, 24), false));
+        assert!(!phone_geometry(Rect::new(0, 0, 80, 8), false));
+        assert!(!phone_geometry(Rect::new(0, 0, 60, 100), true));
+
+        let mut app = touch_test_app();
+        app.touch_hint = None;
+        app.phone_detected = false;
+        assert!(!app.phone_mode());
+
+        // First portrait phone frame latches phone mode, and rotating to
+        // landscape keeps it active.
+        app.observe_viewport(Rect::new(0, 0, 44, 36), true);
+        assert!(app.phone_mode());
+        app.observe_viewport(Rect::new(0, 0, 88, 20), false);
+        assert!(app.phone_mode());
+
+        // A mouse hover proves a pointing device and retracts the guess.
+        app.handle_mouse(pointer(MouseEventKind::Moved, 10, 5));
+        assert!(!app.phone_mode());
+
+        // Desktop emulators never auto-latch phone mode even when narrow.
+        let mut desktop = touch_test_app();
+        desktop.touch_hint = Some(false);
+        desktop.phone_detected = false;
+        desktop.observe_viewport(Rect::new(0, 0, 44, 36), true);
+        assert!(!desktop.phone_mode());
+
+        // Explicit config overrides auto detection in both directions.
+        desktop.config.touch = "on".into();
+        assert!(desktop.phone_mode());
+        desktop.config.touch = "off".into();
+        assert!(!desktop.phone_mode());
+    }
+
+    #[test]
+    fn phone_control_buttons_switch_panes_navigate_lists_and_close_modals() {
+        let mut app = ux_test_app(vec![Target::local(), Target::ssh("gpu")]);
+        app.config.touch = "on".into();
+        app.focus = Focus::Machines;
+        app.selected_target = 0;
+
+        // Down button walks the machine list, Enter button opens Agents.
+        app.phone_buttons = vec![
+            PhoneButton {
+                area: Rect::new(1, 18, 3, 1),
+                action: PhoneAction::Key(KeyCode::Down, KeyModifiers::NONE),
+            },
+            PhoneButton {
+                area: Rect::new(5, 18, 6, 1),
+                action: PhoneAction::Key(KeyCode::Enter, KeyModifiers::NONE),
+            },
+            PhoneButton {
+                area: Rect::new(12, 18, 5, 1),
+                action: PhoneAction::Key(KeyCode::Esc, KeyModifiers::NONE),
+            },
+            PhoneButton {
+                area: Rect::new(1, 0, 8, 1),
+                action: PhoneAction::Focus(Focus::Recap),
+            },
+        ];
+
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 2, 18));
+        assert_eq!(app.selected_target, 1);
+
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 6, 18));
+        assert_eq!(app.focus, Focus::Agents);
+
+        // Esc button on Agents returns to Machines in single-window phone mode.
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 13, 18));
+        assert_eq!(app.focus, Focus::Machines);
+
+        // Top pane tab jumps directly to Recap.
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 3, 0));
+        assert_eq!(app.focus, Focus::Recap);
+
+        // Control bar Esc stays live over modals and closes them.
+        app.modal = Some(Modal::Help(HelpForm::default()));
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 13, 18));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn phone_mode_sideways_swipe_moves_across_all_three_panes_in_portrait() {
+        let mut app = ux_test_app(vec![Target::local()]);
+        app.config.touch = "on".into();
+        app.focus = Focus::Machines;
+        app.pane_layout = PaneLayout {
+            machines: Some(Rect::new(0, 1, 44, 30)),
+            ..PaneLayout::default()
+        };
+        app.layout_debug_signature = Some((44, 36, 0, 0, true, true));
+
+        // Swipe left: Machines -> Agents.
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 32, 10));
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 10, 11));
+        app.handle_mouse(pointer(MouseEventKind::Up(MouseButton::Left), 10, 11));
+        assert_eq!(app.focus, Focus::Agents);
+
+        // Swipe left again: Agents -> Recap (even in portrait).
+        app.pane_layout = PaneLayout {
+            agents: Some(Rect::new(0, 1, 44, 30)),
+            ..PaneLayout::default()
+        };
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 32, 10));
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 10, 11));
+        app.handle_mouse(pointer(MouseEventKind::Up(MouseButton::Left), 10, 11));
+        assert_eq!(app.focus, Focus::Recap);
+
+        // Swipe right: Recap -> Agents.
+        app.pane_layout = PaneLayout {
+            recap: Some(Rect::new(0, 1, 44, 30)),
+            ..PaneLayout::default()
+        };
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 10, 10));
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 32, 11));
+        app.handle_mouse(pointer(MouseEventKind::Up(MouseButton::Left), 32, 11));
         assert_eq!(app.focus, Focus::Agents);
     }
 

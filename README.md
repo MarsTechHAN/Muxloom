@@ -567,33 +567,42 @@ double-click lands directly on its `[x]`; clicks elsewhere only select it. When
 the embedded program enables mouse reporting, Muxloom forwards encoded mouse
 events unless the gesture is reserved for text selection.
 
-### Touch screens
+### Touch screens and phone terminals
 
-Muxloom is usable with a finger from a mobile terminal such as Termius or
-Terminus, over the same SGR mouse reports a mouse sends.
+Muxloom is usable with a finger from a mobile terminal such as Termius,
+Terminus, Blink, or Termux, over the same SGR mouse reports a mouse sends.
+
+When phone use is detected (or `touch = "on"`), Muxloom switches to a
+**single-window mode** — one full-screen pane at a time — with tappable pane
+tabs across the top (`Mach`, `Agents`, `Term`) and an on-screen **control key
+bar** along the bottom (`Esc`, `↑`, `↓`, `⏎`, `Tab`, `^C`, `←`, `→`, `Pg↑`,
+`Pg↓`, plus list, file, and modal actions) so keys that are awkward on a phone
+soft keyboard remain one tap away, including while a modal is open.
 
 | Gesture | Action |
 | --- | --- |
+| Top pane tabs / bottom buttons | Switch panes or send `Esc`, `↑`/`↓`, `←`/`→`, `⏎`, `Tab`, `^C`, `Pg↑`/`Pg↓` |
 | Swipe a list, help, or search results | Scroll it one row per row of travel |
-| Tap | Select the row, button, or pane under the finger |
+| Tap | Select the row, button, or pane under the finger (tap selected row again to open in phone mode) |
 | Swipe the terminal or a preview | Walk through the scrollback or the file |
 | Long-press, then drag | Select terminal or file preview text |
 | Swipe sideways | Move one pane, where the layout shows only one |
 
-Lists, modals, and the file browser always follow the finger. Only the terminal
-pane and the file preview have to choose between scrolling and selecting text,
-and `touch` in the configuration decides for them: `"on"` assumes a touch screen
-from the start, `"off"` keeps every drag a text selection, and `"auto"` — the
-default — works it out.
+Lists, modals, and the file browser always follow the finger. `touch` in the
+configuration decides phone mode and whether drags in the terminal pane or file
+preview scroll or select text: `"on"` enables phone mode and touch gestures from
+the start, `"off"` keeps multi-pane layout and text-selection drags, and
+`"auto"` — the default — works it out.
 
-On `"auto"`, the terminal is asked first. Termux is touch-only; a terminal that
-names itself in `TERM_PROGRAM` or `TERM` — iTerm2, Terminal.app, VS Code,
-WezTerm, Ghostty, Kitty, Alacritty, Windows Terminal and their kind — is a
-window on a desktop, and nothing its pointer does is ever read as a finger.
-Where the terminal says nothing, a pointer that jumps further between two
-reports than a mouse can reveals a touch screen — and a pointer that later
-hovers with no button held takes that back for the rest of the run, because
-nothing hovers over a touch screen.
+On `"auto"`, the terminal is asked first. Mobile-only terminals (Termux, Blink,
+Prompt, iSH, Shelly) enable phone mode immediately; a desktop terminal emulator
+that names itself in `TERM_PROGRAM`, `LC_TERMINAL`, or `TERM` — iTerm2,
+Terminal.app, VS Code, WezTerm, Ghostty, Kitty, Alacritty, Windows Terminal and
+their kind — never auto-latches phone or touch mode. Where the terminal says
+nothing (such as Termius or Terminus over SSH), a phone-shaped viewport switches
+to single-window phone mode immediately and a pointer jump reveals a touch
+screen — and a pointer that later hovers with no button held retracts both for
+the rest of the run, because nothing hovers over a touch screen.
 
 ## Configuration
 

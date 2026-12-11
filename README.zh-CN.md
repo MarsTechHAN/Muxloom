@@ -328,28 +328,36 @@ Reporting 的程序。
 
 <a id="zh-touch"></a>
 
-### 触摸屏
+### 触摸屏与手机终端
 
-用 Termius、Terminus 这类手机终端连上来时，手指的操作走的是和鼠标一样的 SGR 上报，
-因此可以直接用：
+用 Termius、Terminus、Blink、Termux 这类手机终端连上来时，手指的操作走的是和鼠标一样的
+SGR 上报，因此可以直接操作。
 
-| 手势 | 行为 |
+检测到手机终端（或配置 `touch = "on"`）时，Muxloom 会自动切换为**单窗口模式**（一次只
+全屏显示当前一个 Pane），并在顶部提供一键切换的 Pane 标签（`Mach` / `Agents` /
+`Term`），在底部提供可直接点击的**控制按键栏**（`Esc`、`↑`、`↓`、`⏎`、`Tab`、`^C`、
+`←`、`→`、`Pg↑`、`Pg↓`，以及列表、文件浏览器与弹窗快捷按钮），弹窗打开时也始终可见
+可点，避免在手机软键盘上反复寻找方向键或 Esc。
+
+| 手势 / 按钮 | 行为 |
 | --- | --- |
+| 顶部标签 / 底部按键栏 | 一键切换 Pane，或发送 `Esc`、`↑`/`↓`、`←`/`→`、`⏎`、`Tab`、`^C`、`Pg↑`/`Pg↓` |
 | 在列表、Help、搜索结果上滑动 | 划过一行滚动一行 |
-| 轻点 | 选中手指落点处的行、按钮或 Pane |
+| 轻点 | 选中手指落点处的行、按钮或 Pane（手机模式下再次轻点已选中行直接打开） |
 | 在 Terminal 或 Preview 上滑动 | 翻阅 scrollback 或文件 |
 | 长按后拖动 | 选择 Terminal 或 Preview 文本 |
 | 横向滑动 | 单 Pane 布局下切换到相邻 Pane，一次滑动一格 |
 
-列表、弹窗和文件浏览器永远跟随手指；只有 Terminal Pane 和 Preview 需要在滚动和选择文本
-之间二选一，由配置项 `touch` 决定：`"on"` 从一开始就按触摸屏处理，`"off"` 则所有拖拽都是
-选择文本，`"auto"`（默认）自己判断。
+列表、弹窗和文件浏览器永远跟随手指；配置项 `touch` 同时决定手机单窗口模式以及 Terminal
+和 Preview 上的拖拽行为：`"on"` 始终开启手机模式与触摸手势，`"off"` 保持桌面多窗格布局与
+拖拽选字，`"auto"`（默认）自动判断。
 
-`"auto"` 先问终端本身：Termux 只有触摸；而在 `TERM_PROGRAM` 或 `TERM` 里报出名字的终端
-——iTerm2、Terminal.app、VS Code、WezTerm、Ghostty、Kitty、Alacritty、Windows Terminal
-之类——都是桌面上的窗口，无论指针跳得多快都不会被当成手指。终端没给出答案时，才看指针
-自己的动作：某次上报的跳变超出鼠标可能的幅度就认定是触摸屏，而之后只要出现一次不按键的
-悬停上报，这个判断就在本次运行里被撤销——触摸屏上没有悬停。
+`"auto"` 先问终端本身：Termux、Blink、Prompt、iSH、Shelly 等纯移动终端会立刻启用手机模
+式；而在 `TERM_PROGRAM`、`LC_TERMINAL` 或 `TERM` 里报出名字的桌面终端——iTerm2、
+Terminal.app、VS Code、WezTerm、Ghostty、Kitty、Alacritty、Windows Terminal 之类——
+永远不会自动误判为手机或触摸屏。终端未说明身份时（如通过 SSH 连接的 Termius / Terminus），
+手机尺寸的视口会立刻进入单窗口模式并显示控制按钮，指针大幅跳变会进一步识别触摸滚动；一旦
+出现不按键的鼠标悬停上报，这些自动判断会在本次运行中立即撤销——触摸屏上没有悬停。
 
 <a id="zh-configuration"></a>
 

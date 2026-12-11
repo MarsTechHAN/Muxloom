@@ -138,6 +138,20 @@ fn no_modal_never_panics() {
 }
 
 #[test]
+fn phone_mode_never_panics_across_sizes_and_modals() {
+    for (w, h) in SIZES {
+        for modal in [None, Some(Modal::Help(HelpForm::default()))] {
+            let mut app = make_app();
+            app.config.touch = "on".into();
+            app.modal = modal;
+            let backend = TestBackend::new(*w, *h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn port_forward_modal_never_panics() {
     for (w, h) in SIZES {
         for count in [0u64, 1, 4, 12] {
@@ -249,19 +263,47 @@ fn the_lark_step_nobody_can_skip_has_a_code_on_it() {
         step: Some(ChannelStep::Keys(ChannelKeys::default())),
         ..ChannelsForm::default()
     };
-    let drawn = render_rows(Some(Modal::Channels(form.clone())), 120, 44).1;
-    let code_rows = drawn.iter().filter(|row| row.contains('▀')).count();
-    assert!(code_rows >= 17, "no code was drawn, only {code_rows} rows");
+    let qr_rows = |w: u16, h: u16| -> (usize, String) {
+        let mut app = make_app();
+        app.modal = Some(Modal::Channels(form.clone()));
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..h)
+            .filter(|&y| {
+                (0..w).any(|x| {
+                    let cell = &buffer[(x, y)];
+                    cell.bg == ratatui::style::Color::Rgb(0, 0, 0)
+                        || cell.bg == ratatui::style::Color::Rgb(255, 255, 255)
+                })
+            })
+            .count();
+        let text: String = (0..h)
+            .flat_map(|y| (0..w).map(move |x| buffer[(x, y)].symbol()))
+            .collect();
+        (rows, text)
+    };
+    let (code_rows, drawn) = qr_rows(120, 44);
+    assert!(code_rows >= 14, "no code was drawn, only {code_rows} rows");
     assert!(
-        drawn.join("").contains("open.feishu.cn/app"),
+        drawn.contains("open.feishu.cn/app"),
         "and the address is written out as well, for whoever would rather type"
+    );
+
+    // Even on a standard 30-row laptop terminal, adaptive quiet-zone + tight
+    // modal spacing keeps the QR code visible.
+    let (laptop_rows, _) = qr_rows(120, 30);
+    assert!(
+        laptop_rows >= 14,
+        "code should fit on a 120x30 terminal, got {laptop_rows} rows"
     );
 
     // On a window with no room for one, there is simply no code — and the
     // address, which is the part that cannot be missing, is still there.
-    let cramped = render_text(Some(Modal::Channels(form)), 120, 20);
+    let (cramped_rows, cramped) = qr_rows(120, 20);
     assert!(cramped.contains("open.feishu.cn/app"));
-    assert!(!cramped.contains('▀'));
+    assert_eq!(cramped_rows, 0);
 }
 
 #[test]
