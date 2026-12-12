@@ -2750,7 +2750,7 @@ fn screen_page(read: &ScreenRead, raw: bool) -> String {
 /// reader of this tool wants the screen rather than the paint: colours are
 /// noise, and a run of blanks arrives as a jump over them, so dropping the
 /// escapes outright would close up the columns an agent aligned its output on.
-fn plain_screen(text: &str) -> String {
+pub(crate) fn plain_screen(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut plain: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0;

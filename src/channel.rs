@@ -1903,9 +1903,20 @@ pub enum Route {
     Agent(Correspondent),
     /// Point this chat at whoever matches these words, from here on.
     Aim(String),
-    /// List the machines, or (with a machine number) the agents on one of
-    /// them. `arg` carries the part after `/list`.
+    /// Point this chat at `target` (e.g. `1-2` or `1`) and immediately deliver
+    /// `message` in one round trip.
+    Direct { target: String, message: String },
+    /// List the machines, or (with a machine number or name) the agents on one
+    /// of them. `arg` carries the part after `/list`.
     List(String),
+    /// Peek at the live plain-text terminal screen of the aimed agent (or the
+    /// agent named in `arg`).
+    Peek(String),
+    /// Send Esc (`\x1b`) to the aimed agent to cancel a prompt or interrupt a turn.
+    Esc,
+    /// Send one or more terminal keys (e.g. `down enter`, `esc`, `1`) to the
+    /// aimed agent.
+    Key(String),
     /// Start a new agent. `arg` carries what came after `/new` — a folder, if
     /// one was given.
     New(String),
@@ -1966,6 +1977,15 @@ pub fn route(
     inbox: &Inbox,
 ) -> (Route, String) {
     let text = text.trim();
+    // Mobile Chinese keyboards often emit a full-width slash `／`; normalise a
+    // leading one so `／list` and `／1-2 你好` work like `/list` and `/1-2 你好`.
+    let normalized;
+    let text = if let Some(after) = text.strip_prefix('／') {
+        normalized = format!("/{after}");
+        normalized.as_str()
+    } else {
+        text
+    };
     // A bare approval reply (`approve-12`, `always-12`, `reject-12`) answers
     // a cross-machine write the controller parked and asked about. It is not a
     // slash command; intercept it whole so it never reaches a session as prose.
@@ -1974,18 +1994,47 @@ pub fn route(
     }
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let rest = rest.trim().to_string();
+    // Direct numbered shorthand: `/1-2` or `/1` aims; `/1-2 <text>` or `/1 <text>`
+    // aims and immediately delivers `<text>` in one round trip.
+    if let Some(target) = parse_numeric_slash(word) {
+        return if rest.is_empty() {
+            (Route::Aim(target.to_string()), target.to_string())
+        } else {
+            (
+                Route::Direct {
+                    target: target.to_string(),
+                    message: rest.clone(),
+                },
+                rest,
+            )
+        };
+    }
     // A command is a command wherever it was typed, including in a reply: the
     // person who writes `/who` under a card wants the list, not to send the
     // word `/who` to an agent.
     match word.to_lowercase().as_str() {
-        "/select" | "/s" => return (Route::Aim(rest.clone()), rest),
-        "/list" | "/l" => return (Route::List(rest.clone()), rest),
+        "/select" | "/s" => {
+            if let Some((target, message)) = split_numeric_target_and_message(&rest) {
+                return (
+                    Route::Direct {
+                        target: target.to_string(),
+                        message: message.to_string(),
+                    },
+                    message.to_string(),
+                );
+            }
+            return (Route::Aim(rest.clone()), rest);
+        }
+        "/list" | "/l" | "/ls" => return (Route::List(rest.clone()), rest),
+        "/peek" | "/screen" | "/v" | "/view" => return (Route::Peek(rest.clone()), rest),
+        "/esc" => return (Route::Esc, rest),
+        "/key" | "/k" => return (Route::Key(rest.clone()), rest),
         "/call" => return (Route::Call(rest.clone()), rest),
         "/agent" | "/model" => return (Route::AgentKind(rest.clone()), rest),
-        "/current" => return (Route::Current, rest),
+        "/current" | "/status" | "/c" => return (Route::Current, rest),
         "/stop" => return (Route::Stop, rest),
         "/new" => return (Route::New(rest.clone()), rest),
-        "/who" => return (Route::Who, rest),
+        "/who" | "/w" => return (Route::Who, rest),
         "/help" | "/h" | "/?" => return (Route::Help, rest),
         "/clear" => return (Route::Clear, rest),
         "/all" => return (Route::Board { asked: true }, rest),
@@ -2021,6 +2070,65 @@ pub fn route(
 /// about. A bare `/tmp` at the very start of a message is the one case this
 /// reads wrongly, and the answer it gets says how to send it anyway — which is
 /// a far smaller price than a silently misdelivered `/slect`.
+fn parse_numeric_slash(word: &str) -> Option<&str> {
+    let body = word.strip_prefix('/')?;
+    is_numeric_target(body).then_some(body)
+}
+
+fn is_numeric_target(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if let Some((left, right)) = value.split_once('-') {
+        !left.is_empty()
+            && !right.is_empty()
+            && left.chars().all(|c| c.is_ascii_digit())
+            && right.chars().all(|c| c.is_ascii_digit())
+    } else {
+        value.chars().all(|c| c.is_ascii_digit())
+    }
+}
+
+fn split_numeric_target_and_message(rest: &str) -> Option<(&str, &str)> {
+    let (head, tail) = rest.split_once(char::is_whitespace)?;
+    let tail = tail.trim();
+    if tail.is_empty() || !is_numeric_target(head) {
+        return None;
+    }
+    Some((head, tail))
+}
+
+fn encode_chat_keys(spec: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let tokens: Vec<&str> = spec.split_whitespace().collect();
+    if tokens.is_empty() {
+        anyhow::bail!("no key specified");
+    }
+    for token in tokens {
+        match token.to_ascii_lowercase().as_str() {
+            "esc" | "escape" => bytes.push(0x1b),
+            "enter" | "ret" | "return" | "cr" => bytes.push(b'\r'),
+            "tab" => bytes.push(b'\t'),
+            "s-tab" | "shift-tab" | "backtab" => bytes.extend_from_slice(b"\x1b[Z"),
+            "space" | "spc" => bytes.push(b' '),
+            "bs" | "backspace" => bytes.push(0x7f),
+            "up" | "↑" => bytes.extend_from_slice(b"\x1b[A"),
+            "down" | "↓" => bytes.extend_from_slice(b"\x1b[B"),
+            "right" | "→" => bytes.extend_from_slice(b"\x1b[C"),
+            "left" | "←" => bytes.extend_from_slice(b"\x1b[D"),
+            "ctrl-c" | "^c" | "c-c" => bytes.push(3),
+            "ctrl-d" | "^d" | "c-d" => bytes.push(4),
+            "ctrl-u" | "^u" | "c-u" => bytes.push(21),
+            "ctrl-z" | "^z" | "c-z" => bytes.push(26),
+            _ if token.chars().count() == 1 => bytes.extend_from_slice(token.as_bytes()),
+            other => anyhow::bail!(
+                "unknown key `{other}` (supported: esc, enter, up, down, left, right, tab, s-tab, space, ctrl-c, or a single char like 1/2/y/n)"
+            ),
+        }
+    }
+    Ok(bytes)
+}
+
 /// Resolve a `/agent` switch word to an agent kind, case-insensitively.
 pub fn parse_kind(word: &str) -> Option<AgentKind> {
     match word.trim().to_ascii_lowercase().as_str() {
@@ -3789,6 +3897,19 @@ impl<'a> Desk<'a> {
             .count()
     }
 
+    /// All active top-level agents across every machine in the exact order
+    /// `/list` prints them, paired with their `machine-agent` number (`(m, a)`).
+    fn all_listed_numbered(&mut self) -> Vec<(usize, usize, Correspondent)> {
+        let machines = self.machines_ordered();
+        let mut all = Vec::new();
+        for (m_index, machine) in machines.iter().enumerate() {
+            for (a_index, agent) in self.listed_agents(&machine.id).into_iter().enumerate() {
+                all.push((m_index + 1, a_index + 1, agent));
+            }
+        }
+        all
+    }
+
     /// Resolve a `/select <machine>-<agent>` pair of 1-based numbers to the
     /// agent they name, from the same orderings `/list` printed.
     fn resolve_numbered(&mut self, machine_no: usize, agent_no: usize) -> Option<Correspondent> {
@@ -3798,12 +3919,113 @@ impl<'a> Desk<'a> {
         agents.get(agent_no.checked_sub(1)?).cloned()
     }
 
-    /// Parse a `/select machine-agent` string of two numbers and resolve it.
+    /// Parse a `/select machine-agent` string of two numbers (or a single
+    /// 1-based global index across all active agents) and resolve it.
     fn resolve_numbered_from(&mut self, words: &str) -> Option<Correspondent> {
-        let (machine, agent) = words.trim().split_once('-')?;
-        let machine: usize = machine.trim().parse().ok()?;
-        let agent: usize = agent.trim().parse().ok()?;
-        self.resolve_numbered(machine, agent)
+        let trimmed = words.trim();
+        if let Some((machine, agent)) = trimmed.split_once('-') {
+            let machine: usize = machine.trim().parse().ok()?;
+            let agent: usize = agent.trim().parse().ok()?;
+            return self.resolve_numbered(machine, agent);
+        }
+        let global: usize = trimmed.parse().ok()?;
+        let all = self.all_listed_numbered();
+        all.get(global.checked_sub(1)?)
+            .map(|(_, _, who)| who.clone())
+    }
+
+    /// Resolve a machine by 1-based `/list` number or by machine id/label.
+    fn resolve_machine(&self, token: &str) -> Option<Target> {
+        let trimmed = token.trim();
+        let machines = self.machines_ordered();
+        if let Ok(number) = trimmed.parse::<usize>() {
+            return machines.get(number.checked_sub(1)?).cloned();
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        machines.into_iter().find(|m| {
+            m.id.to_ascii_lowercase() == needle || m.label_or_id().to_ascii_lowercase() == needle
+        })
+    }
+
+    /// Resolve a target query (`1-2`, `1`, or fuzzy name) to a running agent.
+    fn resolve_target(&mut self, words: &str) -> std::result::Result<Correspondent, String> {
+        let words = words.trim();
+        if let Some(only) = self.resolve_numbered_from(words) {
+            return Ok(only);
+        }
+        let (live, finished): (Vec<Correspondent>, Vec<Correspondent>) = self
+            .sessions()
+            .iter()
+            .filter(|who| who.answers_to(words))
+            .cloned()
+            .partition(|who| who.alive);
+        match live.as_slice() {
+            [] if !finished.is_empty() => Err(format!(
+                "· {} has finished, so there is nobody to aim at — `/who` lists what is running",
+                finished[0].name()
+            )),
+            [] => Err(format!(
+                "· nothing here answers to `{words}` — `/list` or `/who` shows what is running"
+            )),
+            [only] => Ok(only.clone()),
+            several => Err(format!(
+                "· `{words}` fits {} of them: {}",
+                several.len(),
+                several
+                    .iter()
+                    .map(Correspondent::name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// Compact numbered roster lines for inline guidance whenever the user
+    /// needs to pick an agent without wasting another round trip.
+    fn quick_roster_lines(&mut self, aimed_id: Option<&str>) -> Vec<String> {
+        let all = self.all_listed_numbered();
+        all.into_iter()
+            .take(8)
+            .map(|(m, a, who)| {
+                let mark = if aimed_id == Some(who.session_id.as_str()) {
+                    " ★"
+                } else {
+                    ""
+                };
+                format!("  /{m}-{a}  {} · {}{mark}", who.name(), who.state())
+            })
+            .collect()
+    }
+
+    fn send_keys(&self, who: &Correspondent, bytes: Vec<u8>) -> Result<()> {
+        let target = self
+            .target(&who.machine)
+            .ok_or_else(|| anyhow!("{} is on a machine we cannot reach", who.machine))?;
+        self.runtime
+            .bridge_pool()
+            .send_input(target, who.session_id.clone(), bytes)
+    }
+
+    fn peek_screen(&self, who: &Correspondent) -> Result<String> {
+        let target = self
+            .target(&who.machine)
+            .ok_or_else(|| anyhow!("{} is on a machine we cannot reach", who.machine))?;
+        let page =
+            self.runtime
+                .bridge_pool()
+                .read_screen_page(target, who.session_id.clone(), 0, 28)?;
+        let text = String::from_utf8_lossy(&page.bytes);
+        let plain = crate::control::plain_screen(&text);
+        let mut lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        while lines.first().is_some_and(|line| line.is_empty()) {
+            lines.remove(0);
+        }
+        let keep = lines.len().saturating_sub(24);
+        let body = lines[keep..].join("\n");
+        Ok(clip(&body, 950))
     }
 
     /// Start a fresh agent session of `kind` in `folder` on `target`. When
@@ -3902,7 +4124,11 @@ impl<'a> Desk<'a> {
 /// The state is on the name's own line, not in the recap: the recap is the
 /// last thing the model said, and the last thing a model said reads exactly
 /// the same whether it said it ten seconds ago or yesterday.
-fn folder_grouped(machine_no: usize, agents: &[&Correspondent]) -> Vec<String> {
+fn folder_grouped(
+    machine_no: usize,
+    agents: &[&Correspondent],
+    aimed_id: Option<&str>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let mut heading: Option<&str> = None;
     // Counted straight along the list it was handed, and never re-ordered
@@ -3918,8 +4144,13 @@ fn folder_grouped(machine_no: usize, agents: &[&Correspondent]) -> Vec<String> {
             lines.push(folder_shown(folder));
             heading = Some(folder);
         }
+        let star = if aimed_id == Some(who.session_id.as_str()) {
+            " ★"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "  {machine_no}-{}  {} · {}",
+            "  {machine_no}-{}  {} · {}{star}",
             index + 1,
             who.list_name(),
             who.state()
@@ -4004,24 +4235,46 @@ fn handle(
     match decision {
         Route::Who => {
             // The ones still running, which are the ones there is any point
-            // aiming at. A machine that has been up for days carries dozens of
-            // finished sessions, and a roster where the agents you can still
-            // talk to are outnumbered several times over by the ones you
-            // cannot is a roster nobody reads to the end on a phone. The same
-            // goes for the subagents those running agents started: whoever
-            // gave the work out is the one to ask about it. Dropping either
-            // without a word would be its own kind of lie, so the counts stay.
-            let (live, finished): (Vec<&Correspondent>, Vec<&Correspondent>) =
-                desk.sessions().iter().partition(|who| who.alive);
-            let finished = finished.len();
-            let helpers = live.iter().filter(|who| who.parent.is_some()).count();
-            let mut lines: Vec<String> = live
-                .iter()
-                .filter(|who| who.parent.is_none())
-                .map(|who| format!("- {} · {}", who.name(), who.state()))
-                .collect();
-            if lines.is_empty() {
+            // aiming at. Include each agent's `[m-a]` number so the human can
+            // jump straight to `/m-a <text>` without a second `/list` trip.
+            let aimed_id = inbox
+                .aimed
+                .get(&binding.id)
+                .map(|who| who.session_id.clone());
+            let (live_count, finished, helpers) = {
+                let sessions = desk.sessions();
+                let finished = sessions.iter().filter(|who| !who.alive).count();
+                let helpers = sessions
+                    .iter()
+                    .filter(|who| who.alive && who.parent.is_some())
+                    .count();
+                let live_count = sessions
+                    .iter()
+                    .filter(|who| who.alive && who.parent.is_none())
+                    .count();
+                (live_count, finished, helpers)
+            };
+            let numbered = desk.all_listed_numbered();
+            let mut lines: Vec<String> = Vec::new();
+            if let Some(aimed) = inbox.aimed.get(&binding.id) {
+                lines.push(format!("★ current: {}", aimed.name()));
+                lines.push(String::new());
+            }
+            if live_count == 0 {
                 lines.push("- nobody is running".into());
+            } else {
+                for (m, a, who) in &numbered {
+                    let star = if aimed_id.as_deref() == Some(who.session_id.as_str()) {
+                        " ★"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "- {} · {}  [{m}-{a}]{star}",
+                        who.name(),
+                        who.state()
+                    ));
+                }
             }
             if helpers > 0 {
                 lines.push(format!("- ({helpers} working under them)"));
@@ -4031,154 +4284,280 @@ fn handle(
             }
             lines.push(String::new());
             lines.push(match binding.kind.solo() {
-                // A chat with one person in it needs no ceremony to answer in,
-                // so the commands are offered as the extras they are.
-                true => "Just type — it goes to whoever spoke to you last. \
-                         `/select <name>` to aim somewhere else, `/clear` to stop aiming, \
-                         `/all <text>` to put something where every agent reads it."
+                true => "Send `/1-1 <text>` to switch & talk in one step, or just type for the current agent · `/peek` view screen · `/help` all commands"
                     .into(),
-                false => "`/select <name>` to aim this chat · `/clear` to stop · \
-                          `/all <text>` for the board · replying to a card answers \
-                          whoever sent it"
+                false => "`/1-1 <text>` switch & send · `/select 1-1` aim · `/peek` screen · `/clear` stop · `/all <text>` board"
                     .into(),
             });
             lines.join("\n")
         }
         Route::List(arg) if arg.trim().is_empty() => {
-            // Numbered over the stable ordering, so the same list reads the
-            // same wherever it is printed and a number a human re-types names
-            // the same machine on any node.
             let machines = desk.machines_ordered();
             if machines.is_empty() {
                 "· no machines to list".into()
             } else {
-                // With a count beside each, because a bare list of machine
-                // names does not say which one to open, and opening the wrong
-                // one on a phone costs a round trip to find out it was empty.
+                let aimed_id = inbox
+                    .aimed
+                    .get(&binding.id)
+                    .map(|who| who.session_id.clone());
+                let mut per_machine: Vec<(usize, Target, Vec<Correspondent>)> = Vec::new();
+                let mut total_agents = 0usize;
+                for (index, m) in machines.into_iter().enumerate() {
+                    let agents = desk.listed_agents(&m.id);
+                    total_agents += agents.len();
+                    per_machine.push((index + 1, m, agents));
+                }
                 let mut lines: Vec<String> = Vec::new();
-                for (index, m) in machines.iter().enumerate() {
-                    let agents = desk.listed_agents(&m.id).len();
-                    lines.push(match agents {
-                        0 => format!("{}  {} · no agents", index + 1, m.label_or_id()),
-                        1 => format!("{}  {} · 1 agent", index + 1, m.label_or_id()),
-                        n => format!("{}  {} · {n} agents", index + 1, m.label_or_id()),
+                if let Some(aimed) = inbox.aimed.get(&binding.id) {
+                    lines.push(format!("★ current: {}", aimed.name()));
+                    lines.push(String::new());
+                }
+                for (number, m, agents) in &per_machine {
+                    lines.push(match agents.len() {
+                        0 => format!("{number}  {} · no agents", m.label_or_id()),
+                        1 => format!("{number}  {} · 1 agent", m.label_or_id()),
+                        n => format!("{number}  {} · {n} agents", m.label_or_id()),
                     });
                 }
-                lines.push(String::new());
-                lines.push(
-                    "`/list 1` shows that machine's agents · `/select 1-2` aims this chat at one"
-                        .into(),
-                );
+                // When the whole fleet fits on one phone screen, expand active
+                // agents right away so the person does not spend a second round
+                // trip typing `/list 1`.
+                if total_agents > 0 && total_agents <= 12 {
+                    lines.push(String::new());
+                    for (number, m, agents) in &per_machine {
+                        if agents.is_empty() {
+                            continue;
+                        }
+                        if per_machine.len() > 1 {
+                            lines.push(format!("[{number}] {}", m.label_or_id()));
+                        }
+                        let refs: Vec<&Correspondent> = agents.iter().collect();
+                        lines.extend(folder_grouped(*number, &refs, aimed_id.as_deref()));
+                    }
+                    lines.push(
+                        "`/1-1 <msg>` switches & sends in one step · `/peek` views screen · `/new` starts one"
+                            .into(),
+                    );
+                } else {
+                    lines.push(String::new());
+                    lines.push(
+                        "`/list 1` shows that machine's agents · `/1-2 <msg>` switches & sends · `/select 1-2` aims"
+                            .into(),
+                    );
+                }
                 lines.join("\n")
             }
         }
         Route::List(arg) => {
-            // A machine number lists the *active* agents on it, grouped by the
-            // folder they run in, each carrying a glance at what it is doing.
-            match arg.trim().parse::<usize>() {
-                Ok(number) => {
-                    let machines = desk.machines_ordered();
-                    match machines.get(number.checked_sub(1).unwrap_or(usize::MAX)) {
-                        Some(m) => {
-                            // The very list `/select <machine>-<n>` counts
-                            // along, printed with those numbers on it.
-                            let agents = desk.listed_agents(&m.id);
-                            let active: Vec<&Correspondent> = agents.iter().collect();
-                            if active.is_empty() {
-                                format!("· {} has no active agents", m.label_or_id())
-                            } else {
-                                // The example is a real number off this very
-                                // list rather than `<machine>-<agent>`: a
-                                // placeholder is one more thing to work out on
-                                // a phone, and the first row is always there.
-                                let mut lines = folder_grouped(number, &active);
-                                lines.push(format!(
-                                    "`/select {number}-1` aims this chat · `/new {number}` starts a fresh agent here"
-                                ));
-                                lines.push(match desk.helpers_on(&m.id) {
-                                    0 => "· active agents only".to_string(),
-                                    n => format!(
-                                        "· active agents only, and {n} more working under the ones listed"
-                                    ),
-                                });
-                                lines.join("\n")
-                            }
-                        }
-                        None => format!("· no machine numbered `{arg}` — `/list` shows them"),
+            let aimed_id = inbox
+                .aimed
+                .get(&binding.id)
+                .map(|who| who.session_id.clone());
+            let machines = desk.machines_ordered();
+            let found = if let Ok(number) = arg.trim().parse::<usize>() {
+                machines
+                    .get(number.checked_sub(1).unwrap_or(usize::MAX))
+                    .map(|m| (number, m.clone()))
+            } else {
+                let needle = arg.trim().to_ascii_lowercase();
+                machines
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| {
+                        m.id.to_ascii_lowercase() == needle
+                            || m.label_or_id().to_ascii_lowercase() == needle
+                    })
+                    .map(|(i, m)| (i + 1, m.clone()))
+            };
+            match found {
+                Some((number, m)) => {
+                    let agents = desk.listed_agents(&m.id);
+                    let active: Vec<&Correspondent> = agents.iter().collect();
+                    if active.is_empty() {
+                        format!(
+                            "· {} has no active agents — `/new {number}` starts one",
+                            m.label_or_id()
+                        )
+                    } else {
+                        let mut lines = folder_grouped(number, &active, aimed_id.as_deref());
+                        lines.push(format!(
+                            "`/{number}-1 <msg>` switches & sends · `/select {number}-1` aims · `/new {number}` starts a fresh agent"
+                        ));
+                        lines.push(match desk.helpers_on(&m.id) {
+                            0 => "· active agents only".to_string(),
+                            n => format!(
+                                "· active agents only, and {n} more working under the ones listed"
+                            ),
+                        });
+                        lines.join("\n")
                     }
                 }
-                Err(_) => format!(
-                    "· `/list` takes a machine number from `/list` — `{}` is not one",
+                None => format!(
+                    "· no machine matching `{}` — `/list` shows them",
                     arg.trim()
                 ),
             }
         }
         Route::Help => {
             let mut lines: Vec<String> = vec![
-                "Commands this chat understands:".into(),
-                "  /call <text>        run <text> with a fresh one-shot agent (the one /call last used), once".into(),
-                "  /list              the machines, with how many agents are running on each".into(),
-                "  /list <num>        one machine's agents, grouped by folder, with what each is doing".into(),
-                "  /select <num>-<n>  aim this chat at one agent, until another writes or /clear".into(),
-                "  /select <name>     aim at an agent by name".into(),
-                "  /who               every running agent everywhere, in one flat list".into(),
-                "  /clear             stop aiming; plain messages then go nowhere until you aim again".into(),
-                "  /all <text>        put something on the board every agent reads".into(),
-                "  /new <machine>     start a fresh agent there, in a scratch folder, aimed at this chat".into(),
-                "  /help              this list".into(),
+                "Switch & Talk (one-step shortcuts):".into(),
+                "  /1-2 <text>        aim at agent 1-2 AND send <text> immediately (also /1 <text>)".into(),
+                "  /list  (/l)        machines + active agents (expanded when <= 12)".into(),
+                "  /list <num|name>   one machine's agents grouped by folder".into(),
+                "  /who   (/w)        all running agents with their [m-a] codes".into(),
+                "  /select <ref>      aim at an agent by 1-2, 1, or name (optional <text> after number)".into(),
+                "  /current (/c)      show current target, live status, and default agent kind".into(),
+                "  /clear             stop aiming".into(),
+                String::new(),
+                "Inspect & Control:".into(),
+                "  /peek [ref] (/v)   view the agent's live terminal screen (plain text)".into(),
+                "  /esc               send Esc to cancel a prompt or interrupt a turn".into(),
+                "  /key <keys> (/k)   send terminal keys (e.g. `/key down enter`, `/key 2`, `/key ctrl-c`)".into(),
+                "  /stop              send Ctrl-C to the aimed agent".into(),
+                String::new(),
+                "Launch & Fleet:".into(),
+                "  /new [machine] [prompt]  start a fresh scratch agent (auto-picks if only 1 machine)".into(),
+                "  /call <text>       one-shot agent on local with <text>, aimed at this chat".into(),
+                "  /agent <kind>      set default runtime (claude / codex / pi / opencode / agy)".into(),
+                "  /all <text>        post a note on the shared board".into(),
+                "  /help  (/h)        this list".into(),
             ];
             lines.push(String::new());
             lines.push(match binding.kind.solo() {
-                true => "Just type a plain sentence and it goes to whoever you last talked to — /select picks that up front, and reply to a card to answer that agent instead.".into(),
-                false => "Just type a plain sentence and it goes where this chat is aimed — aim with /select, or use /all to put something on the board. A reply to a card always reaches the agent who sent it.".into(),
+                true => "Tip: reply to any card to answer that agent directly, or send `/1-1 <text>` to jump and talk in one message.".into(),
+                false => "Tip: reply to a card to answer its sender, use `/1-1 <text>` to switch & send, or `/all <text>` for the board.".into(),
             });
             lines.join("\n")
         }
+        Route::Peek(arg) => {
+            let target_who = if arg.trim().is_empty() {
+                match inbox.aimed.get(&binding.id).cloned() {
+                    Some(who) => Ok(who),
+                    None => {
+                        let roster = desk.quick_roster_lines(None);
+                        if roster.is_empty() {
+                            Err("· nothing is aimed and no agents are running".into())
+                        } else {
+                            Err(format!(
+                                "· nothing is aimed — try `/peek 1-1` or pick one:\n{}",
+                                roster.join("\n")
+                            ))
+                        }
+                    }
+                }
+            } else {
+                desk.resolve_target(&arg)
+            };
+            match target_who {
+                Err(msg) => msg,
+                Ok(who) => {
+                    let live = desk.locate(&who).unwrap_or(who);
+                    desk.last_agent = Some(live.clone());
+                    match desk.peek_screen(&live) {
+                        Ok(screen) if screen.trim().is_empty() => {
+                            format!("📺 {} · {}\n(screen is empty)", live.name(), live.state())
+                        }
+                        Ok(screen) => {
+                            let hint = if live.needs_attention {
+                                "\n\n· waiting for input — reply directly, or `/key enter` / `/esc`"
+                            } else {
+                                ""
+                            };
+                            format!(
+                                "📺 {} · {}\n```\n{screen}\n```{hint}",
+                                live.name(),
+                                live.state()
+                            )
+                        }
+                        Err(error) => {
+                            format!("· could not read {}'s screen: {error:#}", live.name())
+                        }
+                    }
+                }
+            }
+        }
+        Route::Esc => match inbox.aimed.get(&binding.id) {
+            Some(who) => {
+                desk.last_agent = Some(who.clone());
+                match desk.send_keys(who, vec![0x1b]) {
+                    Ok(()) => format!("· sent Esc to {} — `/peek` to check screen", who.name()),
+                    Err(error) => format!("· could not send Esc to {}: {error:#}", who.name()),
+                }
+            }
+            None => "· nothing is aimed — `/select 1-1` first".into(),
+        },
+        Route::Key(spec) => {
+            let Some(who) = inbox.aimed.get(&binding.id) else {
+                return "· nothing is aimed — `/select 1-1` first".into();
+            };
+            if spec.trim().is_empty() {
+                return "· `/key <keys>` — e.g. `/key enter`, `/key down enter`, `/key esc`, `/key 2`, `/key ctrl-c`".into();
+            }
+            match encode_chat_keys(&spec) {
+                Ok(bytes) => {
+                    desk.last_agent = Some(who.clone());
+                    match desk.send_keys(who, bytes) {
+                        Ok(()) => format!(
+                            "· sent `{}` to {} — `/peek` to check screen",
+                            spec.trim(),
+                            who.name()
+                        ),
+                        Err(error) => {
+                            format!("· could not send keys to {}: {error:#}", who.name())
+                        }
+                    }
+                }
+                Err(error) => format!("· {error}"),
+            }
+        }
         Route::New(arg) => {
-            // Which machine has to be said. A chat is read on a phone, from
-            // anywhere, and the controller's own current directory is not a
-            // place the person can see; guessing it means an agent quietly
-            // starting on the wrong side of the fleet.
             let machines = desk.machines_ordered();
-            let Ok(number) = arg.trim().parse::<usize>() else {
-                let mut lines = vec![match arg.trim().is_empty() {
-                    true => "· `/new <machine>` — which machine:".to_string(),
-                    false => format!(
-                        "· `/new` takes a machine number — `{}` is not one:",
-                        arg.trim()
-                    ),
-                }];
-                lines.extend(
-                    machines
-                        .iter()
-                        .enumerate()
-                        .map(|(index, m)| format!("{}  {}", index + 1, m.label_or_id())),
-                );
-                return lines.join("\n");
+            let trimmed = arg.trim();
+            let (target, initial_prompt) = if trimmed.is_empty() {
+                if machines.len() == 1 {
+                    (machines[0].clone(), None)
+                } else {
+                    let mut lines =
+                        vec!["· `/new <machine> [prompt]` — which machine:".to_string()];
+                    lines.extend(
+                        machines
+                            .iter()
+                            .enumerate()
+                            .map(|(index, m)| format!("{}  {}", index + 1, m.label_or_id())),
+                    );
+                    return lines.join("\n");
+                }
+            } else {
+                let (first, tail) = trimmed
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((trimmed, ""));
+                if let Some(found) = desk.resolve_machine(first) {
+                    let prompt = tail.trim();
+                    (found, (!prompt.is_empty()).then(|| prompt.to_string()))
+                } else if machines.len() == 1 {
+                    // Single machine in the fleet: treat the whole text after
+                    // `/new` as the initial prompt on that machine.
+                    (machines[0].clone(), Some(trimmed.to_string()))
+                } else {
+                    let mut lines = vec![format!(
+                        "· `/new` takes a machine number or name — `{first}` is not one:"
+                    )];
+                    lines.extend(
+                        machines
+                            .iter()
+                            .enumerate()
+                            .map(|(index, m)| format!("{}  {}", index + 1, m.label_or_id())),
+                    );
+                    return lines.join("\n");
+                }
             };
-            let Some(target) = machines
-                .get(number.checked_sub(1).unwrap_or(usize::MAX))
-                .cloned()
-            else {
-                return format!("· no machine numbered `{number}` — `/list` shows them");
-            };
-            // The kind is this chat's default (set by /agent), defaulting to
-            // claude.
             let kind = inbox
                 .default_kind
                 .get(&binding.id)
                 .copied()
                 .unwrap_or(AgentKind::Claude);
-            // In muxloom's own scratch folder, made and removed by the daemon
-            // on that machine. An agent started from a chat has no project
-            // behind it — nobody chose a repository, and moving into whichever
-            // directory the controller happened to be launched from leaves its
-            // droppings somewhere that never asked for them.
-            match desk.launch(&target, kind, ".", true, None, &chat_name) {
+            match desk.launch(&target, kind, ".", true, initial_prompt.clone(), &chat_name) {
                 Ok(session_id) => {
-                    // A scratch session is not in `/list`, so nothing could aim
-                    // at it afterwards: aim this chat at it now, which is what
-                    // somebody who just started an agent meant anyway.
                     let who = Correspondent {
                         machine: target.id.clone(),
                         session_id: session_id.clone(),
@@ -4188,11 +4567,19 @@ fn handle(
                     };
                     desk.last_agent = Some(who.clone());
                     inbox.aim(&binding.id, who);
-                    format!(
-                        "· started {} on {} in a scratch folder, and aimed this chat at it — just type",
-                        kind.as_str(),
-                        target.label_or_id()
-                    )
+                    match initial_prompt {
+                        Some(prompt) => format!(
+                            "· started {} on {} with `{}` — aimed here (`/peek` to watch)",
+                            kind.as_str(),
+                            target.label_or_id(),
+                            clip(&prompt, 80)
+                        ),
+                        None => format!(
+                            "· started {} on {} in a scratch folder, and aimed this chat at it — just type",
+                            kind.as_str(),
+                            target.label_or_id()
+                        ),
+                    }
                 }
                 Err(error) => format!("· could not start an agent: {error:#}"),
             }
@@ -4211,15 +4598,25 @@ fn handle(
             } else {
                 Some(text.clone())
             };
-            match desk.launch(&Target::local(), kind, ".", true, prompt, &chat_name) {
-                Ok(_) => {
+            let target = Target::local();
+            match desk.launch(&target, kind, ".", true, prompt, &chat_name) {
+                Ok(session_id) => {
+                    let who = Correspondent {
+                        machine: target.id.clone(),
+                        session_id,
+                        label: chat_name.clone(),
+                        alive: true,
+                        ..Default::default()
+                    };
+                    desk.last_agent = Some(who.clone());
+                    inbox.aim(&binding.id, who);
                     let what = if text.is_empty() {
                         "(no instruction given)".to_string()
                     } else {
                         text
                     };
                     format!(
-                        "· {} running `{what}` in a scratch folder — one-shot",
+                        "· {} running `{what}` in a scratch folder — aimed here (`/peek` to watch)",
                         kind.as_str()
                     )
                 }
@@ -4258,8 +4655,11 @@ fn handle(
                 .copied()
                 .unwrap_or(AgentKind::Claude);
             parts.push(format!("default kind: {}", kind.as_str()));
-            match inbox.aimed.get(&binding.id) {
-                Some(who) => parts.push(format!("aimed at: {}", who.name())),
+            match inbox.aimed.get(&binding.id).cloned() {
+                Some(who) => {
+                    let live = desk.locate(&who).unwrap_or(who);
+                    parts.push(format!("aimed at: {} ({})", live.name(), live.state()));
+                }
                 None => parts.push("aimed at: nothing".into()),
             }
             if let Some(k) = inbox.last_call_kind.get(&binding.id) {
@@ -4272,10 +4672,13 @@ fn handle(
             // byte as typing, which is what an attached terminal's Ctrl-C does.
             match inbox.aimed.get(&binding.id) {
                 Some(who) => match desk.stop(who) {
-                    Ok(()) => format!("· interrupted {}", who.name()),
+                    Ok(()) => format!(
+                        "· interrupted {} (^C) — `/peek` to check screen",
+                        who.name()
+                    ),
                     Err(error) => format!("· could not interrupt {}: {error:#}", who.name()),
                 },
-                None => "· nothing is aimed — `/select <num>-<n>` first, or reply to a card".into(),
+                None => "· nothing is aimed — `/select 1-1` first, or reply to a card".into(),
             }
         }
         Route::Approval { id, verdict } => {
@@ -4331,122 +4734,56 @@ fn handle(
              instead, take the slash off."
         ),
         Route::Aim(words) if words.is_empty() => {
-            "· `/select` needs a name — `/who` lists them".into()
+            let aimed_id = inbox
+                .aimed
+                .get(&binding.id)
+                .map(|who| who.session_id.clone());
+            let mut lines = Vec::new();
+            if let Some(aimed) = inbox.aimed.get(&binding.id) {
+                lines.push(format!("★ currently aimed at {}", aimed.name()));
+            } else {
+                lines.push("· `/select <ref>` — pick an agent:".into());
+            }
+            let roster = desk.quick_roster_lines(aimed_id.as_deref());
+            if roster.is_empty() {
+                lines.push("· no active agents right now — `/new` starts one".into());
+            } else {
+                lines.extend(roster);
+                lines.push("Send `/1-1 <msg>` to switch & talk in one step".into());
+            }
+            lines.join("\n")
         }
-        Route::Aim(words) => {
-            // A numbered `machine-agent` pair, as `/list` printed it, aims at
-            // one agent without needing to match names. Numbers are settled
-            // before names so a session whose id looks like two numbers still
-            // yields to what the human was just shown.
-            if let Some(only) = desk.resolve_numbered_from(&words) {
+        Route::Aim(words) => match desk.resolve_target(&words) {
+            Ok(only) => {
                 let name = only.name();
                 desk.last_agent = Some(only.clone());
+                inbox.aim(&binding.id, only);
+                format!("· aimed at {name}")
+            }
+            Err(error) => error,
+        },
+        Route::Direct {
+            target,
+            message: body,
+        } => match desk.resolve_target(&target) {
+            Ok(only) => {
                 inbox.aim(&binding.id, only.clone());
-                return format!("· aimed at {name}");
+                deliver_to_agent(desk, binding, message, inbox, &called, &only, body)
             }
-            // A name is matched against the running agents, the same ones
-            // `/list` numbers and `/who` prints. The dead outnumber them many
-            // times over on a machine that has been up a while, and a name
-            // that fits both a finished session and the live one that took its
-            // place must not land on the corpse - nor read as ambiguous
-            // because of it.
-            let (live, finished): (Vec<Correspondent>, Vec<Correspondent>) = desk
-                .sessions()
-                .iter()
-                .filter(|who| who.answers_to(&words))
-                .cloned()
-                .partition(|who| who.alive);
-            match live.as_slice() {
-                // Saying which finished session it was is the whole answer
-                // here: the human typed a name they remember, and what they
-                // need to hear is that it is over, not that it never existed.
-                [] if !finished.is_empty() => format!(
-                    "· {} has finished, so there is nobody to aim at — `/who` lists what is running",
-                    finished[0].name()
-                ),
-                [] => format!("· nothing here answers to `{words}` — `/who` lists what does"),
-                [only] => {
-                    let name = only.name();
-                    desk.last_agent = Some(only.clone());
-                    inbox.aim(&binding.id, only.clone());
-                    format!("· aimed at {name}")
-                }
-                several => format!(
-                    "· `{words}` fits {} of them: {}",
-                    several.len(),
-                    several
-                        .iter()
-                        .map(Correspondent::name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            }
-        }
-        Route::Agent(who) => {
-            let Some(who) = desk.locate(&who) else {
-                inbox.forget(&binding.id, &who.session_id);
-                return format!(
-                    "· {} is not running any more, so that went nowhere. `/who` lists what is.",
-                    who.name()
-                );
-            };
-            let Some(target) = desk.target(&who.machine).cloned() else {
-                return format!("· {} is on a machine muxloom cannot reach", who.name());
-            };
-            // When they replied by quoting one of this agent's own messages,
-            // the quoted platform id is the one thing the agent needs to answer
-            // quoting the same exchange, and nothing else carries it across the
-            // delivery. It travels on the author's return address rather than
-            // pasted into the message: the words in the body are the person's,
-            // and muxloom adding a line to them is muxloom putting words in
-            // their mouth. Only a quote that matches this agent's own receipt
-            // counts — a quote of somebody else's message is not theirs to
-            // answer quoting.
-            let quoted = message.reply_to.as_deref().filter(|quoted| {
-                inbox
-                    .sender_of(quoted)
-                    .is_some_and(|from| from.session_id == who.session_id)
-            });
-            let mut author = desk.author(&called, &binding.id);
-            author.voice.channel_quote = quoted.map(str::to_string);
-            let draft = crate::talk::TalkDraft {
-                scope: crate::talk::TalkScope::Machine {
-                    machine: String::new(),
-                },
-                author,
-                kind: crate::talk::TalkKind::Direct,
-                to: Some(crate::talk::TalkAddress {
-                    machine: String::new(),
-                    session_id: who.session_id.clone(),
-                }),
-                reply_to: None,
-                text,
-            };
-            desk.last_agent = Some(who.clone());
-            match desk.runtime.bridge_pool().talk_deliver(
-                &target,
-                draft,
-                crate::talk::TalkDeliver::Auto,
-                true,
-            ) {
-                Ok((_, delivery, reason)) => match reason {
-                    Some(reason) => format!("→ {} ({delivery}: {reason})", who.name()),
-                    None => format!("→ {} ({delivery})", who.name()),
-                },
-                Err(error) => format!("· {} did not get that: {error:#}", who.name()),
-            }
-        }
+            Err(error) => error,
+        },
+        Route::Agent(who) => deliver_to_agent(desk, binding, message, inbox, &called, &who, text),
         // Nothing is aimed and nobody has written, so there is no one this was
-        // for. It does not go on the board: the board is a broadcast, read by
-        // every agent on the machine and owed an answer by none of them, and a
-        // person's sentence sitting in it is both unanswered and in everybody's
-        // way. Far better to say so straight back — they are holding the phone
-        // they typed it on, and one `/select` makes the next one land.
+        // for. Reply with both the hint and the currently running agents so the
+        // person can immediately send `/1-1 <msg>` without another round trip.
         Route::Board { asked: false } => {
-            "· nothing is aimed, so that went nowhere. `/who` lists who is here and `/select` \
-             points this chat at one of them — or `/all <text>` to put something on the board for \
-             whoever picks it up."
-                .into()
+            let roster = desk.quick_roster_lines(None);
+            let mut msg = "· nothing is aimed, so that went nowhere. `/select` points this chat at an agent (or `/1-1 <text>` to switch & send), or `/all <text>` for the board.".to_string();
+            if !roster.is_empty() {
+                msg.push_str("\n\n");
+                msg.push_str(&roster.join("\n"));
+            }
+            msg
         }
         Route::Board { asked: true } => {
             let draft = crate::talk::TalkDraft {
@@ -4472,6 +4809,60 @@ fn handle(
                 Err(error) => format!("· the board did not take that: {error:#}"),
             }
         }
+    }
+}
+
+fn deliver_to_agent(
+    desk: &mut Desk<'_>,
+    binding: &ChannelBinding,
+    message: &Incoming,
+    inbox: &mut Inbox,
+    called: &str,
+    who: &Correspondent,
+    text: String,
+) -> String {
+    let Some(who) = desk.locate(who) else {
+        inbox.forget(&binding.id, &who.session_id);
+        return format!(
+            "· {} is not running any more, so that went nowhere. `/who` lists what is.",
+            who.name()
+        );
+    };
+    let Some(target) = desk.target(&who.machine).cloned() else {
+        return format!("· {} is on a machine muxloom cannot reach", who.name());
+    };
+    let quoted = message.reply_to.as_deref().filter(|quoted| {
+        inbox
+            .sender_of(quoted)
+            .is_some_and(|from| from.session_id == who.session_id)
+    });
+    let mut author = desk.author(called, &binding.id);
+    author.voice.channel_quote = quoted.map(str::to_string);
+    let draft = crate::talk::TalkDraft {
+        scope: crate::talk::TalkScope::Machine {
+            machine: String::new(),
+        },
+        author,
+        kind: crate::talk::TalkKind::Direct,
+        to: Some(crate::talk::TalkAddress {
+            machine: String::new(),
+            session_id: who.session_id.clone(),
+        }),
+        reply_to: None,
+        text,
+    };
+    desk.last_agent = Some(who.clone());
+    match desk.runtime.bridge_pool().talk_deliver(
+        &target,
+        draft,
+        crate::talk::TalkDeliver::Auto,
+        true,
+    ) {
+        Ok((_, delivery, reason)) => match reason {
+            Some(reason) => format!("→ {} ({delivery}: {reason})", who.name()),
+            None => format!("→ {} ({delivery})", who.name()),
+        },
+        Err(error) => format!("· {} did not get that: {error:#}", who.name()),
     }
 }
 
@@ -5838,7 +6229,7 @@ mod tests {
 
         let listed = desk.listed_agents("local");
         let refs: Vec<&Correspondent> = listed.iter().collect();
-        let printed = folder_grouped(1, &refs).join("\n");
+        let printed = folder_grouped(1, &refs, None).join("\n");
         assert!(
             !printed.contains("yesterday") && !printed.contains("last week"),
             "only the live ones are printed: {printed}"
@@ -5905,7 +6296,7 @@ mod tests {
             "only the agents a person started belong in a chat list"
         );
         let refs: Vec<&Correspondent> = listed.iter().collect();
-        let printed = folder_grouped(1, &refs).join("\n");
+        let printed = folder_grouped(1, &refs, None).join("\n");
         assert!(
             !printed.contains("reviewing the"),
             "a subagent is not printed: {printed}"
@@ -5992,6 +6383,115 @@ mod tests {
     }
 
     #[test]
+    fn channel_ux_supports_one_step_shortcuts_fullwidth_slash_keys_and_inline_list() {
+        let inbox = Inbox::default();
+        // Full-width slash from mobile Chinese keyboards works like ASCII `/`.
+        assert_eq!(
+            route("／list", None, "wechat-1", true, &inbox).0,
+            Route::List(String::new())
+        );
+        assert_eq!(
+            route("／1-2 帮我看下报错", None, "wechat-1", true, &inbox),
+            (
+                Route::Direct {
+                    target: "1-2".into(),
+                    message: "帮我看下报错".into()
+                },
+                "帮我看下报错".into()
+            )
+        );
+        assert_eq!(
+            route("/1 check logs", None, "wechat-1", true, &inbox).0,
+            Route::Direct {
+                target: "1".into(),
+                message: "check logs".into()
+            }
+        );
+        assert_eq!(
+            route("/s 1-2 hello", None, "wechat-1", true, &inbox).0,
+            Route::Direct {
+                target: "1-2".into(),
+                message: "hello".into()
+            }
+        );
+        assert_eq!(
+            route("/peek 1-2", None, "wechat-1", true, &inbox).0,
+            Route::Peek("1-2".into())
+        );
+        assert_eq!(route("/esc", None, "wechat-1", true, &inbox).0, Route::Esc);
+        assert_eq!(
+            route("/key down enter", None, "wechat-1", true, &inbox).0,
+            Route::Key("down enter".into())
+        );
+        assert_eq!(encode_chat_keys("esc").unwrap(), vec![0x1b]);
+        assert_eq!(
+            encode_chat_keys("down enter").unwrap(),
+            vec![0x1b, b'[', b'B', b'\r']
+        );
+        assert_eq!(encode_chat_keys("ctrl-c").unwrap(), vec![3]);
+        assert_eq!(encode_chat_keys("2").unwrap(), b"2");
+        assert!(encode_chat_keys("boguskey").is_err());
+
+        // `/list` auto-expands active agents when the fleet is small, marks the
+        // aimed agent with ★, and `/who` prints selectable `[m-a]` codes.
+        let config = crate::config::Config::default();
+        let runtime = Runtime::new(&config);
+        let mut desk = Desk::new(&runtime, &[], &config);
+        desk.sessions = Some(vec![
+            Correspondent {
+                machine: "local".into(),
+                session_id: "s-1".into(),
+                label: "build".into(),
+                path: "/works/muxloom".into(),
+                alive: true,
+                working: true,
+                ..Default::default()
+            },
+            Correspondent {
+                machine: "local".into(),
+                session_id: "s-2".into(),
+                label: "api".into(),
+                path: "/works/api".into(),
+                alive: true,
+                ..Default::default()
+            },
+        ]);
+        let binding = wechat("wechat-1");
+        let mut inbox = Inbox::default();
+        let said = |text: &str| Incoming {
+            text: text.into(),
+            ..Default::default()
+        };
+
+        // Empty-aim reply includes the numbered roster inline so no extra `/who`
+        // round trip is needed.
+        let unaimed = handle(&mut desk, &binding, &said("hello"), &mut inbox);
+        assert!(unaimed.contains("went nowhere"), "{unaimed}");
+        assert!(unaimed.contains("/1-1"), "{unaimed}");
+        assert!(unaimed.contains("/1-2"), "{unaimed}");
+
+        // Single-number `/1` aims at the first global active agent.
+        let aimed = handle(&mut desk, &binding, &said("/1"), &mut inbox);
+        assert!(aimed.contains("aimed at api"), "{aimed}");
+
+        let list = handle(&mut desk, &binding, &said("/list"), &mut inbox);
+        assert!(list.contains("1-1  api"), "{list}");
+        assert!(list.contains("1-2  build"), "{list}");
+        assert!(list.contains("★"), "{list}");
+
+        let who = handle(&mut desk, &binding, &said("/who"), &mut inbox);
+        assert!(who.contains("[1-1]"), "{who}");
+        assert!(who.contains("[1-2]"), "{who}");
+        assert!(who.contains("★"), "{who}");
+
+        let help = handle(&mut desk, &binding, &said("/help"), &mut inbox);
+        assert!(help.contains("/peek"), "{help}");
+        assert!(help.contains("/esc"), "{help}");
+        assert!(help.contains("/key"), "{help}");
+        assert!(help.contains("/agent"), "{help}");
+    }
+
+    #[test]
     fn list_groups_active_agents_by_folder_and_carries_their_recap() {
         // Two folders, a working agent and an idle one, and a dead one that
         // must not show up at all.
@@ -6034,7 +6534,7 @@ mod tests {
         // grouping are the handler's. So we exercise the pure renderer here
         // over exactly the active subset the handler would pass it.
         let active: Vec<&Correspondent> = agents.iter().filter(|a| a.alive).collect();
-        let lines = folder_grouped(1, &active);
+        let lines = folder_grouped(1, &active, None);
         let rendered = lines.join("\n");
         assert!(rendered.contains("/works/x"), "folder is the heading");
         assert!(rendered.contains("lexer"), "the labelled agent is there");
@@ -6086,7 +6586,7 @@ mod tests {
             agent("/home/b/works/api", "two"),
         ];
         let listed: Vec<&Correspondent> = agents.iter().collect();
-        let rendered = folder_grouped(2, &listed).join("\n");
+        let rendered = folder_grouped(2, &listed, None).join("\n");
         assert_eq!(
             rendered.matches("…/works/api").count(),
             2,
@@ -6121,7 +6621,7 @@ mod tests {
             agent("done", false, false),
         ];
         let listed: Vec<&Correspondent> = agents.iter().collect();
-        let rendered = folder_grouped(1, &listed).join("\n");
+        let rendered = folder_grouped(1, &listed, None).join("\n");
         assert!(rendered.contains("  1-1  busy · working"), "{rendered}");
         assert!(
             rendered.contains("  1-2  asking · waiting for you"),
