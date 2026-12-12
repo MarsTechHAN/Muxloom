@@ -1,6 +1,10 @@
 use std::{
     io::{Read, Write},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -86,6 +90,9 @@ pub struct TerminalSession {
     closed: bool,
     width: u16,
     height: u16,
+    /// Monotonic counter incremented on every resize/refresh so a delayed
+    /// refresh restore never overwrites a newer user resize.
+    resize_seq: Arc<AtomicU64>,
 }
 
 struct DaemonTerminal {
@@ -232,6 +239,7 @@ impl TerminalSession {
             closed: false,
             width,
             height,
+            resize_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -274,6 +282,7 @@ impl TerminalSession {
             closed: false,
             width,
             height,
+            resize_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -463,6 +472,7 @@ impl TerminalSession {
             closed: false,
             width,
             height,
+            resize_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -532,6 +542,7 @@ impl TerminalSession {
         if self.width == width && self.height == height {
             return Ok(());
         }
+        self.resize_seq.fetch_add(1, Ordering::Relaxed);
         if let Some(daemon) = &self.daemon {
             // Fire and forget: the controller resizes from the render loop, so
             // waiting for the daemon's acknowledgement would stall every pane
@@ -561,32 +572,62 @@ impl TerminalSession {
         Ok(())
     }
 
-    /// Ask the attached runtime to repaint at the current size.  Reattaching
-    /// an agent can restore an absolute snapshot that was captured between
-    /// two frames of a differential TUI; a real resize is the reliable way to
-    /// make it emit a complete frame again, even when the dimensions did not
-    /// change.
+    /// Re-assert the current `width × height` on the daemon PTY without
+    /// altering the local parser. When another viewer (e.g. a phone terminal)
+    /// resized the same daemon session in the meantime, this snaps the child
+    /// back to this viewer's dimensions on focus or re-activation.
+    pub fn sync_daemon_size(&mut self) -> Result<()> {
+        let Some(daemon) = &self.daemon else {
+            return Ok(());
+        };
+        daemon.bridges.resize_detached(
+            &daemon.target,
+            daemon.session_id.clone(),
+            self.width,
+            self.height,
+        )
+    }
+
+    /// Ask the attached runtime to repaint at the current size. Reattaching an
+    /// agent can restore a snapshot captured between two frames of a
+    /// differential TUI; nudging the PTY size down by 1 column (never wider
+    /// than our local parser, so a transient frame cannot wrap past the right
+    /// edge) and restoring after a brief pause ensures Node/Ink/Rust TUIs such
+    /// as `agy`, Claude Code, and Codex do not coalesce the two SIGWINCHes and
+    /// always finish painted at the exact true `width × height`.
     pub fn refresh(&mut self) -> Result<()> {
         let width = self.width;
         let height = self.height;
+        let nudge = if width > 20 {
+            width - 1
+        } else {
+            width.saturating_add(1)
+        };
+        let seq = self.resize_seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(daemon) = &self.daemon {
             daemon.bridges.resize_detached(
                 &daemon.target,
                 daemon.session_id.clone(),
-                width.saturating_add(1),
+                nudge,
                 height,
             )?;
-            daemon.bridges.resize_detached(
-                &daemon.target,
-                daemon.session_id.clone(),
-                width,
-                height,
-            )?;
+            let bridges = daemon.bridges.clone();
+            let target = daemon.target.clone();
+            let session_id = daemon.session_id.clone();
+            let guard = Arc::clone(&self.resize_seq);
+            let _ = thread::Builder::new()
+                .name("muxloom-refresh".into())
+                .spawn(move || {
+                    thread::sleep(Duration::from_millis(30));
+                    if guard.load(Ordering::Relaxed) == seq {
+                        let _ = bridges.resize_detached(&target, session_id, width, height);
+                    }
+                });
         } else if let Some(master) = &self.master {
             master
                 .resize(PtySize {
                     rows: height,
-                    cols: width.saturating_add(1),
+                    cols: nudge,
                     pixel_width: 0,
                     pixel_height: 0,
                 })
@@ -600,7 +641,10 @@ impl TerminalSession {
                 })
                 .context("failed to restore embedded PTY size")?;
         }
-        debug::log("pty", format!("refreshed at {width}x{height}"));
+        debug::log(
+            "pty",
+            format!("refreshed at {width}x{height} (nudge={nudge})"),
+        );
         self.activity.note_redraw(now_ms());
         Ok(())
     }

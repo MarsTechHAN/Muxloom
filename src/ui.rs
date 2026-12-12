@@ -69,7 +69,6 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         .filter(|size| size.width > 0 && size.height > 0)
         .map(|size| (size.width, size.height));
     let portrait = portrait_layout(area, pixels);
-    app.observe_viewport(area, portrait);
     let phone = app.phone_mode();
     let was_compact = app
         .layout_debug_signature
@@ -97,7 +96,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     app.phone_buttons.clear();
     if phone {
         let has_attention = !app.attention_sessions().is_empty();
-        let show_controls = area.height >= 5;
+        let show_controls = if app.modal.is_some() {
+            area.height >= 8
+        } else {
+            area.height >= 5
+        };
         let header_height = if area.height < 4 {
             0
         } else if has_attention && area.height >= 10 {
@@ -1875,25 +1878,67 @@ fn render_vt_screen(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, s
     {
         let buffer = frame.buffer_mut();
         for row in 0..area.height.min(rows - top) {
+            let mut skip_next = false;
             for col in 0..area.width.min(cols) {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
                 let Some(source) = screen.cell(top + row, col) else {
                     continue;
                 };
                 if source.is_wide_continuation() {
                     continue;
                 }
-                let destination = &mut buffer[(area.x + col, area.y + row)];
+                let style = vt_style(source);
                 let contents = source.contents();
+                let next_blank = col + 1 < area.width
+                    && screen.cell(top + row, col + 1).is_none_or(|next| {
+                        let c = next.contents();
+                        c.is_empty() || c == " "
+                    });
                 // A pane narrower than the grid ends where it ends: a wide
                 // glyph whose second half lies past it would be drawn over
                 // the border.
                 let clipped = source.is_wide() && col + 1 >= area.width;
-                destination.set_symbol(if contents.is_empty() || clipped {
+                let symbol = if contents.is_empty() || clipped {
                     " "
                 } else {
-                    cell_symbol(&contents, source.is_wide())
-                });
-                destination.set_style(vt_style(source));
+                    let chosen = cell_symbol(&contents, source.is_wide());
+                    let measured = UnicodeWidthStr::width(chosen);
+                    if measured == 0 {
+                        // A width-0 glyph advances the outer terminal cursor by
+                        // 0 while ratatui advances x by 1, shifting every
+                        // following cell on the row left by 1 column.
+                        " "
+                    } else if measured > 1 && !source.is_wide() {
+                        // vt100 (unicode-width 0.1) gave this glyph 1 column
+                        // while ratatui (unicode-width 0.2) measures 2 columns
+                        // (e.g. ✨, ⚡, ✅). Span both cells only when the next
+                        // cell is blank; otherwise never eat the next glyph or
+                        // overwrite the right border.
+                        if col + 1 < area.width && next_blank {
+                            chosen
+                        } else {
+                            "·"
+                        }
+                    } else {
+                        chosen
+                    }
+                };
+                let symbol_width = UnicodeWidthStr::width(symbol);
+                buffer[(area.x + col, area.y + row)]
+                    .set_symbol(symbol)
+                    .set_style(style);
+                if (source.is_wide() || symbol_width > 1) && col + 1 < area.width {
+                    // Explicitly clear and style the continuation cell so a
+                    // stale symbol or background never lingers when vt100 and
+                    // ratatui disagree on width.
+                    buffer[(area.x + col + 1, area.y + row)]
+                        .set_symbol(" ")
+                        .set_style(style);
+                    skip_next = true;
+                }
             }
         }
     }
@@ -7815,6 +7860,40 @@ mod tests {
         );
         assert_eq!(row(1), "1y");
         assert_eq!(row(2), "界 z", "a wide glyph still covers two cells");
+    }
+
+    #[test]
+    fn render_vt_screen_prevents_width_mismatch_from_shifting_rows_or_borders() {
+        // Test width-2 single-codepoint emojis (✨ followed by space vs
+        // followed immediately by text or at the right edge) and wide glyphs
+        // styled with a background.
+        let mut parser = vt100::Parser::new(4, 8, 0);
+        parser.process("✨ ok\r\n✨x\r\n1234567✨".as_bytes());
+        let backend = TestBackend::new(8, 4);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_vt_screen(frame, parser.screen(), frame.area(), false))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // Every cell on every row must stay in-bounds and never place a
+        // width-2 symbol in the final column (which would overwrite the border).
+        for y in 0..4 {
+            let last_sym = buffer[(7, y)].symbol();
+            assert!(
+                UnicodeWidthStr::width(last_sym) <= 1,
+                "row {y} put wide symbol {last_sym:?} in the last column"
+            );
+            for x in 0..8 {
+                assert!(
+                    UnicodeWidthStr::width(buffer[(x, y)].symbol()) >= 1,
+                    "row {y} col {x} emitted a width-0 symbol"
+                );
+            }
+        }
+        // Row 1 (`✨x`): `x` must remain visible at col 1 rather than being
+        // swallowed by a width-2 glyph inside a width-1 vt100 cell.
+        let row1: String = (0..8).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
+        assert!(row1.contains('x'), "x was swallowed on row 1: {row1:?}");
     }
 
     #[test]

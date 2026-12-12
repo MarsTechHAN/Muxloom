@@ -139,7 +139,7 @@ fn real_main() -> Result<()> {
             if let Some(log_path) = &options.debug_log {
                 debug::init(log_path)?;
             }
-            run(options.config_path)
+            run(options.config_path, options.phone)
         }
     }
 }
@@ -207,7 +207,7 @@ fn spawn_update_check(
     });
 }
 
-fn run(config_path: PathBuf) -> Result<()> {
+fn run(config_path: PathBuf, phone_flag: bool) -> Result<()> {
     let config = Config::load(&config_path)?;
     let state_path = default_state_path();
     migrate_legacy_file(&legacy_state_path(), &state_path)?;
@@ -247,6 +247,12 @@ fn run(config_path: PathBuf) -> Result<()> {
     spawn_terminal_hangup_watchdog(Arc::clone(&shutdown));
     let mut restore_guard = TerminalRestoreGuard::new();
     let mut terminal = enter_terminal()?;
+    if phone_flag {
+        app.set_phone_mode(true);
+    } else if app.needs_terminal_probe() {
+        let probe = probe_terminal_identity();
+        app.apply_terminal_probe(probe);
+    }
     debug::log("app", format!("terminal entered; {}", debug::tty_state()));
     let result = run_loop(&mut terminal, &mut app, &shutdown);
     let restore_result = leave_terminal(&mut terminal);
@@ -263,6 +269,9 @@ fn run_loop(terminal: &mut Tui, app: &mut App, shutdown: &AtomicBool) -> Result<
             return Ok(());
         }
         app.on_tick();
+        if app.take_full_redraw() {
+            let _ = terminal.clear();
+        }
         terminal.draw(|frame| ui::draw(frame, app))?;
         for notification in app.take_notifications() {
             emit_terminal_notification(terminal, &notification)?;
@@ -344,8 +353,10 @@ fn handle_event(terminal: &mut Tui, app: &mut App, event: Event) -> Result<Actio
             Action::Continue
         }
         Event::Key(key) if key.kind == KeyEventKind::Press => {
-            // Manual full-redraw (fallback for terminals without focus events)
+            // Manual full-redraw + PTY size resync (for terminals or TUIs
+            // whose screen drifted out of sync).
             if key.code == KeyCode::F(5) {
+                app.refresh_attached_terminal();
                 let _ = terminal.clear();
                 Action::Continue
             } else {
@@ -784,6 +795,8 @@ struct CliOptions {
     update_channel: Option<muxloom::update::Channel>,
     /// `--machine`: which machine a command that names one is aimed at.
     machine: Option<String>,
+    /// `--phone`: force single-window phone mode and on-screen control buttons.
+    phone: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<CliOptions> {
@@ -793,6 +806,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     let mut config_explicit = false;
     let mut update_channel = None;
     let mut machine = None;
+    let mut phone = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -814,6 +828,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
                 };
                 machine = Some(name.clone());
             }
+            "--phone" => phone = true,
             "--help" | "-h" => command = Command::Help,
             "--version" | "-V" => command = Command::Version,
             "--nightly" => update_channel = Some(muxloom::update::Channel::Nightly),
@@ -851,12 +866,128 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
         config_explicit,
         update_channel,
         machine,
+        phone,
     })
+}
+
+/// Query the outer terminal's identity using `XTVERSION` (`CSI > 0 q`) and
+/// `DA2` (`CSI > c`), terminated by a `DA1` (`CSI c`) sentinel so terminals
+/// that ignore `XTVERSION` return in milliseconds instead of waiting for the
+/// read timeout.
+#[cfg(unix)]
+fn probe_terminal_identity() -> muxloom::app::TerminalProbe {
+    let ssh = env::var_os("SSH_CONNECTION").is_some()
+        || env::var_os("SSH_CLIENT").is_some()
+        || env::var_os("SSH_TTY").is_some();
+    let has_pixels = crossterm::terminal::window_size()
+        .ok()
+        .is_some_and(|size| size.width > 0 && size.height > 0);
+    let mut probe = muxloom::app::TerminalProbe {
+        xtversion: None,
+        da2: None,
+        ssh,
+        has_pixels,
+    };
+    if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1
+        || unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1
+    {
+        return probe;
+    }
+    let mut stdout = io::stdout();
+    if stdout.write_all(b"\x1b[>0q\x1b[>c\x1b[c").is_err() || stdout.flush().is_err() {
+        return probe;
+    }
+    let mut raw = Vec::with_capacity(128);
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut chunk = [0u8; 128];
+    while raw.len() < 512 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().min(50) as libc::c_int;
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            if !raw.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let read = unsafe {
+            libc::read(
+                libc::STDIN_FILENO,
+                chunk.as_mut_ptr().cast(),
+                chunk.len().min(512 - raw.len()),
+            )
+        };
+        if read <= 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..read as usize]);
+        // Stop immediately once the trailing DA1 sentinel (`ESC [ ? ... c`) arrives.
+        if has_da1_sentinel(&raw) {
+            break;
+        }
+    }
+    let (xtversion, da2) = parse_terminal_probe_reply(&raw);
+    probe.xtversion = xtversion;
+    probe.da2 = da2;
+    probe
+}
+
+#[cfg(not(unix))]
+fn probe_terminal_identity() -> muxloom::app::TerminalProbe {
+    let ssh = env::var_os("SSH_CONNECTION").is_some()
+        || env::var_os("SSH_CLIENT").is_some()
+        || env::var_os("SSH_TTY").is_some();
+    let has_pixels = crossterm::terminal::window_size()
+        .ok()
+        .is_some_and(|size| size.width > 0 && size.height > 0);
+    muxloom::app::TerminalProbe {
+        xtversion: None,
+        da2: None,
+        ssh,
+        has_pixels,
+    }
+}
+
+fn has_da1_sentinel(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    if let Some(start) = text.find("\x1b[?") {
+        return text[start + 3..].contains('c');
+    }
+    false
+}
+
+fn parse_terminal_probe_reply(raw: &[u8]) -> (Option<String>, Option<String>) {
+    let text = String::from_utf8_lossy(raw);
+    let xtversion = text.find("\x1bP>|").and_then(|start| {
+        let body = &text[start + 4..];
+        let end = body
+            .find("\x1b\\")
+            .or_else(|| body.find('\x07'))
+            .unwrap_or(body.len());
+        let value = body[..end].trim();
+        (!value.is_empty()).then(|| value.to_string())
+    });
+    let da2 = text.find("\x1b[>").and_then(|start| {
+        let body = &text[start + 3..];
+        let end = body.find('c')?;
+        let value = body[..end].trim();
+        (!value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || c == ';'))
+            .then(|| value.to_string())
+    });
+    (xtversion, da2)
 }
 
 fn print_help() {
     println!(
-        "muxloom {}\n\nUSAGE:\n    muxloom [--config PATH] [--debug | --debug-log PATH]\n    muxloom init [--config PATH]\n    muxloom update [--nightly | --stable]\n    muxloom mcp [--config PATH]\n    muxloom board clear [--machine ID]\n\nOPTIONS:\n    -h, --help           Show this help\n    -V, --version        Show version\n        --config PATH    Use a custom TOML config\n        --nightly        Update from the rolling nightly build, and stay on it\n        --stable         Update from the tagged releases, and stay on them\n        --machine ID     Which machine `board clear` empties (default: this one)\n        --debug          Write detailed diagnostics to the state directory\n        --debug-log PATH Write diagnostics to a custom file\n\nCOMMANDS:\n    init                 Write an example config file\n    update               Download and install the newest build, if newer\n    mcp                  Serve muxloom's control surface over MCP stdio\n    board clear          Empty one machine's talk board, keeping replication marks\n",
+        "muxloom {}\n\nUSAGE:\n    muxloom [--config PATH] [--phone] [--debug | --debug-log PATH]\n    muxloom init [--config PATH]\n    muxloom update [--nightly | --stable]\n    muxloom mcp [--config PATH]\n    muxloom board clear [--machine ID]\n\nOPTIONS:\n    -h, --help           Show this help\n    -V, --version        Show version\n        --config PATH    Use a custom TOML config\n        --phone          Force single-window phone mode with on-screen buttons\n        --nightly        Update from the rolling nightly build, and stay on it\n        --stable         Update from the tagged releases, and stay on them\n        --machine ID     Which machine `board clear` empties (default: this one)\n        --debug          Write detailed diagnostics to the state directory\n        --debug-log PATH Write diagnostics to a custom file\n\nCOMMANDS:\n    init                 Write an example config file\n    update               Download and install the newest build, if newer\n    mcp                  Serve muxloom's control surface over MCP stdio\n    board clear          Empty one machine's talk board, keeping replication marks\n",
         env!("CARGO_PKG_VERSION")
     );
 }

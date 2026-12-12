@@ -594,15 +594,15 @@ preview scroll or select text: `"on"` enables phone mode and touch gestures from
 the start, `"off"` keeps multi-pane layout and text-selection drags, and
 `"auto"` — the default — works it out.
 
-On `"auto"`, the terminal is asked first. Mobile-only terminals (Termux, Blink,
-Prompt, iSH, Shelly) enable phone mode immediately; a desktop terminal emulator
-that names itself in `TERM_PROGRAM`, `LC_TERMINAL`, or `TERM` — iTerm2,
-Terminal.app, VS Code, WezTerm, Ghostty, Kitty, Alacritty, Windows Terminal and
-their kind — never auto-latches phone or touch mode. Where the terminal says
-nothing (such as Termius or Terminus over SSH), a phone-shaped viewport switches
-to single-window phone mode immediately and a pointer jump reveals a touch
-screen — and a pointer that later hovers with no button held retracts both for
-the rest of the run, because nothing hovers over a touch screen.
+On `"auto"`, Muxloom detects the terminal type rather than guessing from window
+dimensions. Mobile terminals named in `TERM_PROGRAM`, `LC_TERMINAL`, `TERM`, or
+`XTVERSION` (Termux, Termius, Terminus, Blink, Prompt, iSH, Shelly) enable phone
+mode immediately; desktop emulators (iTerm2, Terminal.app, VS Code, WezTerm,
+Ghostty, Kitty, Alacritty, Windows Terminal and their kind) never auto-latch
+phone or touch mode. Over SSH when the client omits desktop identification and
+window pixel size, Muxloom starts in phone mode and retracts it on the first
+mouse hover. You can also force or toggle it at any time with `muxloom --phone`,
+`MUXLOOM_PHONE=1`, `F3`, or `touch = "on"`.
 
 ## Configuration
 

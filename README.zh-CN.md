@@ -352,12 +352,13 @@ SGR 上报，因此可以直接操作。
 和 Preview 上的拖拽行为：`"on"` 始终开启手机模式与触摸手势，`"off"` 保持桌面多窗格布局与
 拖拽选字，`"auto"`（默认）自动判断。
 
-`"auto"` 先问终端本身：Termux、Blink、Prompt、iSH、Shelly 等纯移动终端会立刻启用手机模
-式；而在 `TERM_PROGRAM`、`LC_TERMINAL` 或 `TERM` 里报出名字的桌面终端——iTerm2、
-Terminal.app、VS Code、WezTerm、Ghostty、Kitty、Alacritty、Windows Terminal 之类——
-永远不会自动误判为手机或触摸屏。终端未说明身份时（如通过 SSH 连接的 Termius / Terminus），
-手机尺寸的视口会立刻进入单窗口模式并显示控制按钮，指针大幅跳变会进一步识别触摸滚动；一旦
-出现不按键的鼠标悬停上报，这些自动判断会在本次运行中立即撤销——触摸屏上没有悬停。
+`"auto"` 根据终端类型自动识别，而不是靠固定行列阈值卡死：通过环境变量
+（`TERM_PROGRAM`、`LC_TERMINAL`、`TERM`）以及启动时的 `XTVERSION` / `DA2` 终端探针
+识别 Termux、Termius、Terminus、Blink、Prompt、iSH、Shelly 等移动终端并立即开启手机单窗
+口模式；Ghostty、iTerm2、Terminal.app、VS Code、WezTerm、Kitty、Alacritty、Windows
+Terminal 等桌面终端不会误触发。SSH 会话中若客户端未上报桌面身份与像素尺寸（常见于手机
+Termius / Terminus），默认进入手机模式，一旦收到鼠标悬停上报即刻自动撤回。也可以随时用
+`muxloom --phone`、`MUXLOOM_PHONE=1`、快捷键 `F3` 或配置 `touch = "on"` 手动切换。
 
 <a id="zh-configuration"></a>
 

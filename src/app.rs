@@ -1606,9 +1606,21 @@ const DESKTOP_TERM_PROGRAMS: [&str; 13] = [
     "wezterm",
     "windowsterminal",
 ];
-/// Terminals that exist only on touch devices, naming themselves in
-/// `TERM_PROGRAM` or `LC_TERMINAL`.
-const MOBILE_TERM_PROGRAMS: [&str; 5] = ["blink", "ish", "laterminal", "prompt", "shelly"];
+/// Terminals that exist on touch/mobile devices, naming themselves in
+/// `TERM_PROGRAM`, `LC_TERMINAL`, `TERM`, or `XTVERSION`.
+const MOBILE_TERM_PROGRAMS: [&str; 11] = [
+    "blink",
+    "connectbot",
+    "ish",
+    "laterminal",
+    "prompt",
+    "serverauditor",
+    "shelly",
+    "swiftterm",
+    "termius",
+    "terminus",
+    "termux",
+];
 /// Terminals that identify themselves in `TERM` instead, which is the one
 /// variable that survives an SSH hop.
 const DESKTOP_TERMS: [&str; 7] = [
@@ -1620,21 +1632,61 @@ const DESKTOP_TERMS: [&str; 7] = [
     "xterm-ghostty",
     "xterm-kitty",
 ];
+/// Desktop terminal names reported via `XTVERSION` (`DCS > | text ST`).
+const DESKTOP_XTVERSION_PATTERNS: [&str; 16] = [
+    "alacritty",
+    "contour",
+    "foot",
+    "ghostty",
+    "iterm",
+    "kitty",
+    "konsole",
+    "mintty",
+    "rio",
+    "screen",
+    "tmux",
+    "vscode",
+    "warp",
+    "wezterm",
+    "windows terminal",
+    "xterm(",
+];
+/// Mobile terminal names reported via `XTVERSION` (`DCS > | text ST`).
+const MOBILE_XTVERSION_PATTERNS: [&str; 11] = [
+    "blink",
+    "hterm",
+    "ish",
+    "laterminal",
+    "prompt",
+    "shelly",
+    "swiftterm",
+    "termius",
+    "terminus",
+    "termux",
+    "mobile",
+];
 
 /// What the terminal muxloom is drawn in says about how it is pointed at,
 /// before a single report has arrived.
 ///
-/// `Some(true)` is a terminal that can only ever be touched — Termux, Blink,
-/// Prompt, iSH and their kind run on phones and tablets. `Some(false)` is a
-/// desktop terminal emulator, where every pointer report comes from a mouse or
-/// a trackpad however jumpy it looks, so the motion and geometry heuristics
-/// must not be allowed to guess otherwise. `None` is everything else — an
-/// unknown `TERM` over SSH, or a cross-platform SSH client such as Termius —
-/// which the viewport shape and the pointer's own behavior settle.
+/// `Some(true)` is a mobile terminal — Termux, Termius, Blink, Prompt, iSH,
+/// Shelly, or explicit `MUXLOOM_PHONE=1`. `Some(false)` is a desktop terminal
+/// emulator, where every pointer report comes from a mouse or a trackpad
+/// however jumpy it looks, so heuristics must not guess otherwise. `None` is
+/// everything else — an unknown `TERM` over SSH — which the startup
+/// `XTVERSION`/`DA2` terminal probe and pointer behavior settle.
 fn terminal_touch_hint() -> Option<bool> {
+    if let Ok(explicit) = std::env::var("MUXLOOM_PHONE") {
+        match explicit.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return Some(true),
+            "0" | "false" | "off" | "no" => return Some(false),
+            _ => {}
+        }
+    }
     let mobile_env = std::env::var_os("TERMUX_VERSION").is_some()
         || std::env::var_os("TERMUX_APP_PID").is_some()
-        || std::env::var_os("ISH_VERSION").is_some();
+        || std::env::var_os("ISH_VERSION").is_some()
+        || std::env::var_os("_TERMIUS_INTEGRATION_INSTALLED").is_some();
     let term = std::env::var("TERM").unwrap_or_default();
     let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_terminal = std::env::var("LC_TERMINAL").unwrap_or_default();
@@ -1660,6 +1712,7 @@ fn touch_hint_from_env(
     let term = term.trim().to_ascii_lowercase();
     if MOBILE_TERM_PROGRAMS.contains(&program.as_str())
         || MOBILE_TERM_PROGRAMS.contains(&lc.as_str())
+        || MOBILE_TERM_PROGRAMS.iter().any(|name| term.contains(name))
     {
         return Some(true);
     }
@@ -1672,16 +1725,64 @@ fn touch_hint_from_env(
     None
 }
 
-/// Whether a viewport has the dimensions of a phone terminal — either portrait
-/// on a handset (with or without its soft keyboard open) or a narrow mobile
-/// viewport where the soft keyboard leaves fewer rows than half the width.
-/// Portrait desktop monitors are taller than 64 rows; desktop landscape windows
-/// are wider than 54 columns.
-pub(crate) fn phone_geometry(area: Rect, portrait: bool) -> bool {
-    if area.width == 0 || area.height == 0 {
-        return false;
+/// Result of querying the outer terminal's identity at TUI startup via
+/// `XTVERSION` (`CSI > 0 q`) and `DA2` (`CSI > c`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalProbe {
+    pub xtversion: Option<String>,
+    pub da2: Option<String>,
+    pub ssh: bool,
+    pub has_pixels: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeVerdict {
+    /// Terminal explicitly identified itself as a mobile/touch client.
+    MobileConfirmed,
+    /// Unidentified SSH terminal with no desktop identity and no pixel
+    /// geometry (typical of Termius / Terminus / mobile SSH clients); starts in
+    /// phone mode and retracts on the first mouse hover.
+    MobileLikely,
+    /// Terminal explicitly identified itself as a desktop emulator.
+    DesktopConfirmed,
+    /// Insufficient evidence either way.
+    Unknown,
+}
+
+/// Classify the terminal from its runtime probe replies, without relying on
+/// viewport width or height thresholds.
+pub fn classify_terminal_probe(probe: &TerminalProbe) -> ProbeVerdict {
+    if let Some(version) = probe.xtversion.as_deref() {
+        let lower = version.trim().to_ascii_lowercase();
+        if MOBILE_XTVERSION_PATTERNS
+            .iter()
+            .any(|pat| lower.contains(pat))
+        {
+            return ProbeVerdict::MobileConfirmed;
+        }
+        if DESKTOP_XTVERSION_PATTERNS
+            .iter()
+            .any(|pat| lower.contains(pat))
+        {
+            return ProbeVerdict::DesktopConfirmed;
+        }
     }
-    (portrait && area.width <= 64 && area.height <= 64) || (area.width <= 54 && area.height <= 36)
+    if let Some(da2) = probe.da2.as_deref() {
+        let trimmed = da2.trim();
+        // macOS Terminal.app over SSH ignores XTVERSION and reports DA2 1;95;0.
+        if trimmed == "1;95;0" {
+            return ProbeVerdict::DesktopConfirmed;
+        }
+    }
+    // Over SSH, modern desktop emulators identify themselves via TERM,
+    // LC_TERMINAL, XTVERSION, Terminal.app's DA2, or TIOCGWINSZ pixel size.
+    // Mobile SSH apps (Termius, Terminus, Prompt, etc.) typically send generic
+    // xterm-256color with no XTVERSION and 0x0 pixels; treat them as mobile
+    // unless a mouse hover later proves otherwise.
+    if probe.ssh && !probe.has_pixels {
+        return ProbeVerdict::MobileLikely;
+    }
+    ProbeVerdict::Unknown
 }
 
 /// One clickable button drawn on the phone chrome — either a pane tab along the
@@ -1983,6 +2084,10 @@ pub struct App {
     labels_migrating: HashSet<String>,
     pub attention_banner: Option<Rect>,
     pub terminal_back: Option<Rect>,
+    /// Set when the active terminal session switches or a manual resync is
+    /// requested so the outer TUI clears its differential buffer and repaints
+    /// cleanly without accumulated cursor drift.
+    needs_full_redraw: bool,
     /// Interactive buttons drawn by the phone single-window chrome: pane tabs
     /// on the top bar and control keys (Esc, arrows, Enter, Tab, Ctrl-C, etc.)
     /// along the bottom bar.
@@ -2217,6 +2322,7 @@ impl App {
             labels_migrating: HashSet::new(),
             attention_banner: None,
             terminal_back: None,
+            needs_full_redraw: false,
             phone_buttons: Vec::new(),
             layout_debug_signature: None,
             attention_ids: Vec::new(),
@@ -3009,6 +3115,16 @@ impl App {
             };
             return Action::Continue;
         }
+        if key.code == KeyCode::F(3) && key.modifiers.is_empty() {
+            let next = !self.phone_mode();
+            self.set_phone_mode(next);
+            self.status_message = if next {
+                "Phone single-window mode enabled (F3 to toggle)".into()
+            } else {
+                "Desktop multi-pane mode enabled (F3 to toggle)".into()
+            };
+            return Action::Continue;
+        }
         if let Some(direction) = self.focus_direction_for_key(key) {
             self.move_focus(direction);
             return Action::Continue;
@@ -3738,9 +3854,8 @@ impl App {
 
     /// Whether single-window phone mode and on-screen control buttons are
     /// active. Configured `"on"` enables it everywhere, `"off"` disables it
-    /// everywhere, and `"auto"` activates it for mobile terminals, touch
-    /// evidence, or phone-shaped viewports that are not known desktop
-    /// emulators and have never hovered.
+    /// everywhere, and `"auto"` activates it for detected mobile terminals or
+    /// touch evidence.
     pub fn phone_mode(&self) -> bool {
         match self.config.touch.as_str() {
             "on" => true,
@@ -3749,28 +3864,50 @@ impl App {
         }
     }
 
-    /// Observe the terminal viewport on each frame. On `"auto"`, an
-    /// unidentified terminal (such as Termius/Terminus over SSH) with
-    /// phone-shaped dimensions latches phone mode right away so the user gets
-    /// single-window layout and control buttons before needing to swipe. A
-    /// desktop emulator never latches it, and a single mouse hover retracts it.
-    pub(crate) fn observe_viewport(&mut self, area: Rect, portrait: bool) {
-        if self.phone_detected
-            || self.config.touch != "auto"
-            || self.touch_hint == Some(false)
-            || self.pointer_hovered
-        {
-            return;
+    /// Explicitly force phone single-window mode on or off for this run (via
+    /// `--phone` or `F3`).
+    pub fn set_phone_mode(&mut self, enabled: bool) {
+        self.config.touch = if enabled { "on".into() } else { "off".into() };
+        self.phone_detected = enabled;
+        if enabled {
+            self.touch_detected = true;
         }
-        if phone_geometry(area, portrait) {
-            self.phone_detected = true;
-            debug::log(
-                "layout",
-                format!(
-                    "phone viewport detected cells={}x{} portrait={portrait}",
-                    area.width, area.height
-                ),
-            );
+    }
+
+    /// Whether startup should query the outer terminal with `XTVERSION`/`DA2`
+    /// to identify its type (only needed on `"auto"` when env vars did not
+    /// already identify the terminal).
+    pub fn needs_terminal_probe(&self) -> bool {
+        self.config.touch == "auto" && self.touch_hint.is_none()
+    }
+
+    /// Apply the outer terminal identity returned by the startup probe.
+    pub fn apply_terminal_probe(&mut self, probe: TerminalProbe) {
+        let verdict = classify_terminal_probe(&probe);
+        debug::log(
+            "terminal",
+            format!(
+                "probe xtversion={:?} da2={:?} ssh={} pixels={} verdict={verdict:?}",
+                probe.xtversion, probe.da2, probe.ssh, probe.has_pixels
+            ),
+        );
+        match verdict {
+            ProbeVerdict::MobileConfirmed => {
+                self.touch_hint = Some(true);
+                self.touch_detected = true;
+                self.phone_detected = true;
+            }
+            ProbeVerdict::MobileLikely => {
+                if !self.pointer_hovered {
+                    self.phone_detected = true;
+                }
+            }
+            ProbeVerdict::DesktopConfirmed => {
+                self.touch_hint = Some(false);
+                self.touch_detected = false;
+                self.phone_detected = false;
+            }
+            ProbeVerdict::Unknown => {}
         }
     }
 
@@ -5023,6 +5160,11 @@ impl App {
             self.clear_pending_terminal();
             self.interactive = take_input;
             self.history_offset = 0;
+            if let Some(terminal) = self.terminal.as_mut()
+                && let Err(error) = terminal.sync_daemon_size()
+            {
+                debug::log("pty", format!("sync daemon size failed: {error:#}"));
+            }
             if take_input {
                 self.focus = Focus::Recap;
                 self.status_message =
@@ -5251,6 +5393,7 @@ impl App {
             }
         }
         self.refresh_terminal_screen();
+        self.needs_full_redraw = true;
         self.history_offset = 0;
         self.terminal_scrollback_pin = 0;
         self.terminal_retry_at = None;
@@ -5483,6 +5626,7 @@ impl App {
             self.terminal = terminal;
             self.terminal_session_id = session_id;
             self.refresh_terminal_screen();
+            self.needs_full_redraw = true;
             self.interactive = take_input;
             self.terminal_retry_at = None;
             self.terminal_failures = 0;
@@ -13316,10 +13460,38 @@ impl App {
     }
 
     pub fn on_focus_change(&mut self, focused: bool) {
-        if let Some(terminal) = self.terminal.as_mut()
-            && let Err(error) = terminal.write_focus(focused)
-        {
-            debug::log("pty", format!("focus report failed: {error:#}"));
+        if let Some(terminal) = self.terminal.as_mut() {
+            if focused && let Err(error) = terminal.sync_daemon_size() {
+                debug::log("pty", format!("focus size sync failed: {error:#}"));
+            }
+            if let Err(error) = terminal.write_focus(focused) {
+                debug::log("pty", format!("focus report failed: {error:#}"));
+            }
+        }
+    }
+
+    /// Consume the pending full-redraw request so the outer terminal clears
+    /// its differential buffer once.
+    pub fn take_full_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.needs_full_redraw)
+    }
+
+    /// Re-sync the attached daemon PTY size and nudge the active agent to
+    /// repaint (bound to `F5` alongside a full outer terminal clear).
+    pub fn refresh_attached_terminal(&mut self) {
+        self.needs_full_redraw = true;
+        let is_plain_terminal = self
+            .selected_session()
+            .is_some_and(|session| session.kind == AgentKind::Terminal);
+        if let Some(terminal) = self.terminal.as_mut() {
+            let result = if is_plain_terminal {
+                terminal.sync_daemon_size()
+            } else {
+                terminal.refresh()
+            };
+            if let Err(error) = result {
+                debug::log("pty", format!("manual refresh failed: {error:#}"));
+            }
         }
     }
 
@@ -16956,9 +17128,13 @@ mod tests {
     }
 
     #[test]
-    fn phone_viewport_detection_handles_mobile_ssh_desktop_emulators_and_hover() {
+    fn phone_terminal_probe_identifies_mobile_ssh_desktop_emulators_and_hover() {
         assert_eq!(
             touch_hint_from_env("xterm-256color", "Blink", "", false),
+            Some(true)
+        );
+        assert_eq!(
+            touch_hint_from_env("xterm-256color", "Termius", "", false),
             Some(true)
         );
         assert_eq!(
@@ -16969,40 +17145,65 @@ mod tests {
             touch_hint_from_env("xterm-256color", "", "iTerm2", false),
             Some(false)
         );
-        // Termius / Terminus over SSH often leaves TERM_PROGRAM unset or names
-        // a cross-platform client; geometry and pointer behavior settle it.
-        assert_eq!(
-            touch_hint_from_env("xterm-256color", "Termius", "", false),
-            None
-        );
-        assert!(phone_geometry(Rect::new(0, 0, 44, 36), true));
-        // Soft keyboard open in portrait can leave height*2 <= width.
-        assert!(phone_geometry(Rect::new(0, 0, 44, 18), false));
-        assert!(!phone_geometry(Rect::new(0, 0, 80, 24), false));
-        assert!(!phone_geometry(Rect::new(0, 0, 80, 8), false));
-        assert!(!phone_geometry(Rect::new(0, 0, 60, 100), true));
+        assert_eq!(touch_hint_from_env("xterm-256color", "", "", false), None);
 
+        // XTVERSION clearly settles mobile vs desktop terminals over SSH.
+        assert_eq!(
+            classify_terminal_probe(&TerminalProbe {
+                xtversion: Some("Termius 5.0".into()),
+                da2: None,
+                ssh: true,
+                has_pixels: false,
+            }),
+            ProbeVerdict::MobileConfirmed
+        );
+        assert_eq!(
+            classify_terminal_probe(&TerminalProbe {
+                xtversion: Some("ghostty 1.1.3".into()),
+                da2: None,
+                ssh: true,
+                has_pixels: true,
+            }),
+            ProbeVerdict::DesktopConfirmed
+        );
+        // macOS Terminal.app ignores XTVERSION and identifies via DA2 1;95;0.
+        assert_eq!(
+            classify_terminal_probe(&TerminalProbe {
+                xtversion: None,
+                da2: Some("1;95;0".into()),
+                ssh: true,
+                has_pixels: false,
+            }),
+            ProbeVerdict::DesktopConfirmed
+        );
+        // Unidentified SSH client with no XTVERSION and 0x0 pixels (like Termius
+        // mobile over SSH) activates phone mode regardless of viewport size.
         let mut app = touch_test_app();
         app.touch_hint = None;
         app.phone_detected = false;
-        assert!(!app.phone_mode());
-
-        // First portrait phone frame latches phone mode, and rotating to
-        // landscape keeps it active.
-        app.observe_viewport(Rect::new(0, 0, 44, 36), true);
+        assert!(app.needs_terminal_probe());
+        app.apply_terminal_probe(TerminalProbe {
+            xtversion: None,
+            da2: Some("0;276;0".into()),
+            ssh: true,
+            has_pixels: false,
+        });
         assert!(app.phone_mode());
-        app.observe_viewport(Rect::new(0, 0, 88, 20), false);
-        assert!(app.phone_mode());
 
-        // A mouse hover proves a pointing device and retracts the guess.
+        // A mouse hover proves a pointing device and retracts MobileLikely.
         app.handle_mouse(pointer(MouseEventKind::Moved, 10, 5));
         assert!(!app.phone_mode());
 
-        // Desktop emulators never auto-latch phone mode even when narrow.
+        // Desktop XTVERSION never latches phone mode.
         let mut desktop = touch_test_app();
-        desktop.touch_hint = Some(false);
+        desktop.touch_hint = None;
         desktop.phone_detected = false;
-        desktop.observe_viewport(Rect::new(0, 0, 44, 36), true);
+        desktop.apply_terminal_probe(TerminalProbe {
+            xtversion: Some("iTerm2 3.5.0".into()),
+            da2: None,
+            ssh: true,
+            has_pixels: false,
+        });
         assert!(!desktop.phone_mode());
 
         // Explicit config overrides auto detection in both directions.
