@@ -66,6 +66,7 @@ const CDN: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
 /// numberings for four things is exactly the sort of detail that is silently
 /// wrong forever, so neither is ever written as a literal at a call site.
 const UPLOAD_IMAGE: i64 = 1;
+const UPLOAD_VIDEO: i64 = 2;
 const UPLOAD_FILE: i64 = 3;
 
 /// The one encryption the CDN offers, named in the message so the phone on the
@@ -405,6 +406,8 @@ fn text_item(text: &str, quoted_id: Option<&str>) -> Value {
 pub enum Medium {
     /// Shown inline on the phone.
     Image,
+    /// Inline-playable video (e.g. `.mp4`).
+    Video,
     /// Arrives as a document with a name on it, to be tapped and saved.
     File,
 }
@@ -414,6 +417,7 @@ impl Medium {
     fn upload_type(self) -> i64 {
         match self {
             Medium::Image => UPLOAD_IMAGE,
+            Medium::Video => UPLOAD_VIDEO,
             Medium::File => UPLOAD_FILE,
         }
     }
@@ -422,6 +426,7 @@ impl Medium {
     fn item_type(self) -> i64 {
         match self {
             Medium::Image => ITEM_IMAGE,
+            Medium::Video => ITEM_VIDEO,
             Medium::File => ITEM_FILE,
         }
     }
@@ -499,15 +504,46 @@ struct Uploaded {
     /// The CDN's handle for the stored object, which is what a download asks
     /// for.
     query_param: String,
-    /// The key the bytes were encrypted under, base64 of the raw sixteen. The
-    /// phone cannot read the file without it.
+    /// The key the bytes were encrypted under, encoded as base64 of the
+    /// 32-character lowercase hex string (`base64(hex(key))`) — which is what
+    /// WeChat's iLink clients decode on `media.aes_key`. Base64 of the raw 16
+    /// bytes causes WeChat to reject decryption and display "文件已过期".
     aes_key: String,
+    /// Lowercase MD5 hex of the unencrypted file bytes.
+    raw_md5: String,
     /// The file as the sender sees it.
     raw_size: usize,
     /// The file as the CDN stores it, which is longer: PKCS#7 always adds at
-    /// least one byte. The image item reports this one, and getting it wrong
-    /// truncates the picture.
+    /// least one byte. Image and video items report this one.
     stored_size: usize,
+}
+
+/// Encode the 16-byte AES key the way WeChat's iLink `media.aes_key` expects:
+/// base64 of its 32-character lowercase hex string.
+fn encode_media_aes_key(key: &[u8; BLOCK]) -> String {
+    base64(hex(key).as_bytes())
+}
+
+/// Pick the CDN upload URL from `getuploadurl`'s reply: use `upload_full_url`
+/// when the server hands one back, otherwise build the default CDN URL from
+/// `upload_param` + `file_key`.
+fn resolve_upload_url(permission: &Value, file_key: &str) -> Result<String> {
+    let full = text_at(permission, "upload_full_url");
+    if !full.is_empty() {
+        return Ok(full);
+    }
+    let upload_param = text_at(permission, "upload_param");
+    if upload_param.is_empty() {
+        bail!(
+            "WeChat would not say where to put the file: {}",
+            one_line(permission)
+        );
+    }
+    Ok(format!(
+        "{CDN}/upload?encrypted_query_param={}&filekey={}",
+        urlencode(&upload_param),
+        urlencode(file_key)
+    ))
 }
 
 /// Put the bytes on the CDN and come back with the handle for them.
@@ -518,7 +554,9 @@ fn upload(
     environment: &[(String, String)],
 ) -> Result<Uploaded> {
     let key = random_key()?;
+    let key_hex = hex(&key);
     let file_key = hex(&random_key()?);
+    let raw_md5 = md5_hex(bytes);
     let nonce = nonce();
     let bearer = format!("Bearer {}", account.token.trim());
     let stored_size = padded_len(bytes.len());
@@ -530,30 +568,20 @@ fn upload(
             "media_type": medium.upload_type(),
             "to_user_id": account.user_id,
             "rawsize": bytes.len(),
-            "rawfilemd5": md5_hex(bytes),
+            "rawfilemd5": raw_md5,
             "filesize": stored_size,
             "no_need_thumb": true,
-            "aeskey": hex(&key),
+            "aeskey": key_hex,
             "base_info": { "channel_version": env!("CARGO_PKG_VERSION") },
         }),
         environment,
     )?;
     capture_raw("upload-url", &permission);
-    let upload_param = text_at(&permission, "upload_param");
-    if upload_param.is_empty() {
-        bail!(
-            "WeChat would not say where to put the file: {}",
-            one_line(&permission)
-        );
-    }
+    let upload_url = resolve_upload_url(&permission, &file_key)?;
     // Everything past here is the CDN rather than the API, so a refusal comes
     // back as a status rather than as a code in a body.
     let answer = http::post_bytes(
-        &format!(
-            "{CDN}/upload?encrypted_query_param={}&filekey={}",
-            urlencode(&upload_param),
-            urlencode(&file_key)
-        ),
+        &upload_url,
         &[],
         "application/octet-stream",
         &encrypt(bytes, &key),
@@ -572,7 +600,8 @@ fn upload(
     }
     Ok(Uploaded {
         query_param,
-        aes_key: base64(&key),
+        aes_key: encode_media_aes_key(&key),
+        raw_md5,
         raw_size: bytes.len(),
         stored_size,
     })
@@ -593,20 +622,21 @@ fn media_body(
         "aes_key": uploaded.aes_key,
         "encrypt_type": ENCRYPT_AES,
     });
-    // The two items disagree about which size they want and what they call it.
-    // An image reports the stored (encrypted, padded) length; a file reports
-    // the real one, as a string, because that is the number shown under the
-    // document's name on the phone.
+    // Images and videos report the stored (encrypted, padded) length; a file
+    // reports the raw length as a string plus its MD5.
     let body = match medium {
         Medium::Image => json!({ "media": media, "mid_size": uploaded.stored_size }),
+        Medium::Video => json!({ "media": media, "video_size": uploaded.stored_size }),
         Medium::File => json!({
             "media": media,
             "file_name": file_name,
+            "md5": uploaded.raw_md5,
             "len": uploaded.raw_size.to_string(),
         }),
     };
     let field = match medium {
         Medium::Image => "image_item",
+        Medium::Video => "video_item",
         Medium::File => "file_item",
     };
     json!({
@@ -940,7 +970,7 @@ fn enclosures(message: &Value) -> Vec<Enclosure> {
                 // seen to disagree. WeChat's own client reads the first, so
                 // this does too, and falls back rather than failing.
                 Medium::Image => Some(text_at(body, "aeskey")).filter(|key| !key.is_empty()),
-                Medium::File => None,
+                Medium::File | Medium::Video => None,
             }
             .unwrap_or_else(|| text_at(media, "aes_key"));
             match query_param.is_empty() {
@@ -1494,6 +1524,8 @@ mod tests {
     fn a_picture_and_a_document_are_numbered_the_way_each_call_wants_them() {
         assert_eq!(Medium::Image.upload_type(), 1);
         assert_eq!(Medium::Image.item_type(), 2);
+        assert_eq!(Medium::Video.upload_type(), 2);
+        assert_eq!(Medium::Video.item_type(), 5);
         assert_eq!(Medium::File.upload_type(), 3);
         assert_eq!(Medium::File.item_type(), 4);
     }
@@ -1543,9 +1575,35 @@ mod tests {
     /// cannot read, which looks on the wire exactly like a successful send.
     #[test]
     fn the_media_body_carries_the_key_the_phone_needs_to_read_the_file() {
+        let key = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let encoded_key = encode_media_aes_key(&key);
+        // Must be base64 of the 32-char hex string (44 chars), not base64 of
+        // the 16 raw bytes (24 chars), and must round-trip through parse_key.
+        assert_eq!(encoded_key.len(), 44);
+        assert_eq!(encoded_key, base64(b"000102030405060708090a0b0c0d0e0f"));
+        assert_eq!(parse_key(&encoded_key).unwrap(), key);
+
+        // `resolve_upload_url` prefers `upload_full_url` when present.
+        assert_eq!(
+            resolve_upload_url(
+                &json!({ "upload_full_url": "https://cdn.example/put", "upload_param": "p" }),
+                "fk"
+            )
+            .unwrap(),
+            "https://cdn.example/put"
+        );
+        assert_eq!(
+            resolve_upload_url(&json!({ "upload_param": "p" }), "fk").unwrap(),
+            format!("{CDN}/upload?encrypted_query_param=p&filekey=fk")
+        );
+
         let uploaded = Uploaded {
             query_param: "param-1".into(),
-            aes_key: "a2V5".into(),
+            aes_key: encoded_key.clone(),
+            raw_md5: "d41d8cd98f00b204e9800998ecf8427e".into(),
             raw_size: 100,
             stored_size: 112,
         };
@@ -1559,7 +1617,7 @@ mod tests {
         );
         let item = &picture["msg"]["item_list"][0];
         assert_eq!(item["type"], ITEM_IMAGE);
-        assert_eq!(item["image_item"]["media"]["aes_key"], "a2V5");
+        assert_eq!(item["image_item"]["media"]["aes_key"], encoded_key);
         assert_eq!(
             item["image_item"]["media"]["encrypt_query_param"],
             "param-1"
@@ -1569,6 +1627,20 @@ mod tests {
         assert_eq!(item["image_item"]["mid_size"], 112);
         assert_eq!(picture["msg"]["context_token"], "ctx-1");
         assert_eq!(picture["msg"]["to_user_id"], "user-1");
+
+        let video = media_body(
+            "user-1",
+            "id-1",
+            "ctx-1",
+            Medium::Video,
+            "clip.mp4",
+            &uploaded,
+        );
+        let item = &video["msg"]["item_list"][0];
+        assert_eq!(item["type"], ITEM_VIDEO);
+        assert_eq!(item["video_item"]["media"]["aes_key"], encoded_key);
+        assert_eq!(item["video_item"]["media"]["encrypt_type"], ENCRYPT_AES);
+        assert_eq!(item["video_item"]["video_size"], 112);
 
         let document = media_body(
             "user-1",
@@ -1581,10 +1653,11 @@ mod tests {
         let item = &document["msg"]["item_list"][0];
         assert_eq!(item["type"], ITEM_FILE);
         assert_eq!(item["file_item"]["file_name"], "notes.pdf");
+        assert_eq!(item["file_item"]["md5"], "d41d8cd98f00b204e9800998ecf8427e");
         // A document is measured as the person sees it, and as a string —
         // this is the number printed under the name on the phone.
         assert_eq!(item["file_item"]["len"], "100");
-        assert_eq!(item["file_item"]["media"]["aes_key"], "a2V5");
+        assert_eq!(item["file_item"]["media"]["aes_key"], encoded_key);
     }
 
     /// A key drawn from the clock the way [`nonce`] is would be a silent

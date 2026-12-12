@@ -955,6 +955,17 @@ pub fn send_reply(
 /// One send per file and the caption already gone ahead of it, because the
 /// protocol carries one item per message: a picture bundled in beside the text
 /// is dropped silently rather than refused, which is the worst way to lose one.
+fn is_wechat_video(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "mp4" | "mov" | "m4v"
+    )
+}
+
 fn wechat_send_media(
     binding: &ChannelBinding,
     file: &Attached,
@@ -962,6 +973,7 @@ fn wechat_send_media(
 ) -> Result<()> {
     let medium = match file.kind {
         MediaKind::Image => ilink::Medium::Image,
+        MediaKind::File if is_wechat_video(&file.path) => ilink::Medium::Video,
         MediaKind::File => ilink::Medium::File,
     };
     ilink::send_media(
@@ -2607,7 +2619,7 @@ fn wechat_attachments(
         .map(|enclosure| {
             let kind = match enclosure.medium {
                 ilink::Medium::Image => MediaKind::Image,
-                ilink::Medium::File => MediaKind::File,
+                ilink::Medium::File | ilink::Medium::Video => MediaKind::File,
             };
             let landed = ilink::fetch(enclosure, environment).and_then(|bytes| {
                 let name = match (kind, enclosure.name.trim()) {
