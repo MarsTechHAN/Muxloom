@@ -616,6 +616,13 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
                 "resume_id": { "type": "string", "description": "A runtime's conversation id, \
                     or an archived muxloom session id to revive as itself." },
                 "initial_prompt": { "type": "string", "description": "First prompt for a fresh agent." },
+                "profile": {
+                    "type": "string",
+                    "description": "agy only: the profile (home directory, hence account) to run \
+                                    in; \"default\" is the user's own. Defaults to the revived \
+                                    record's, else yours when you are agy, else the machine's \
+                                    active one. A resumed conversation is copied over.",
+                },
                 "may_message": {
                     "type": "string",
                     "enum": ["parent", "task", "fleet"],
@@ -3575,6 +3582,7 @@ impl ControllerControl {
             initial_prompt: optional_str(arguments, "initial_prompt").map(Into::into),
             parent: relayed_caller(arguments),
             powers: Some(powers),
+            profile: optional_str(arguments, "profile").map(Into::into),
         };
         let command = self.config.command_for(&target.id, kind).clone();
         let environment = self.config.environment_for(&target.id)?;
@@ -3706,6 +3714,8 @@ impl ControllerControl {
                 // coming back without a thread is typed the caption above,
                 // which the recorder hears for itself.
                 None,
+                // Back in whichever profile the record last ran in.
+                None,
             );
             match launched {
                 Ok(_) => outcomes.push(outcome(
@@ -3756,6 +3766,7 @@ impl ControllerControl {
                 caption,
                 // A resume, so the same as its members: the caption is typed
                 // in and the record already holds the opening.
+                None,
                 None,
             )
             .map_err(|error| match fleet_already_back(&master.id, &outcomes) {
@@ -4795,6 +4806,9 @@ mod daemon_surface {
                     first_prompt: optional_str(arguments, "initial_prompt")
                         .filter(|_| optional_str(arguments, "resume_id").is_none())
                         .map(str::to_string),
+                    profile: optional_str(arguments, "profile")
+                        .filter(|_| kind == AgentKind::Agy)
+                        .map(str::to_string),
                 })?
                 .0;
             match response {
@@ -4937,6 +4951,7 @@ mod daemon_surface {
                     // and one coming back without a thread is typed the caption
                     // above, which the recorder hears for itself.
                     first_prompt: None,
+                    profile: None,
                 };
                 match self.transact(&request) {
                     Ok((DaemonResponse::Launched { .. }, _)) => outcomes.push(outcome(
@@ -4991,6 +5006,7 @@ mod daemon_surface {
                     // A resume, so the same as its members: the caption is
                     // typed in and the record already holds the opening.
                     first_prompt: None,
+                    profile: None,
                 })
                 .map_err(|error| match fleet_already_back(&master.id, &outcomes) {
                     Some(note) => error.context(note),
@@ -5292,6 +5308,7 @@ mod daemon_surface {
                     let session_id = required_str(arguments, "session_id")?;
                     self.expect_ack(&DaemonRequest::Archive {
                         session_id: session_id.into(),
+                        keep_fleet: false,
                     })?;
                     Ok(format!("archived {session_id}"))
                 }
@@ -5454,6 +5471,7 @@ mod tests {
             resumed_from: None,
             resumed_to: None,
             used_at: None,
+            profile: None,
         }
     }
 
@@ -7165,6 +7183,7 @@ mod tests {
             resumed_from: None,
             resumed_to: None,
             used_at: None,
+            profile: None,
         }
     }
 

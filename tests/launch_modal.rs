@@ -36,6 +36,8 @@ fn launch_form(field: LaunchField) -> LaunchForm {
         label: "build".into(),
         temporary: false,
         field,
+        profile: None,
+        profiles: Vec::new(),
     }
 }
 

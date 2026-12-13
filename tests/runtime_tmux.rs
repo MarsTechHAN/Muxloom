@@ -170,6 +170,7 @@ fn local_session_survives_agent_exit_and_is_discoverable() {
         initial_prompt: None,
         parent: None,
         powers: None,
+        profile: None,
     };
     // Nothing keeps this child alive for the launch to finish against: it is
     // gone by the time the daemon has connected to its keeper, as often as
@@ -327,6 +328,7 @@ fn missing_local_companion_falls_back_to_a_clearly_identified_tmux_session() {
         initial_prompt: None,
         parent: None,
         powers: None,
+        profile: None,
     };
     let command = CommandConfig {
         command: "sh".into(),
@@ -371,6 +373,7 @@ fn embedded_pty_attaches_renders_and_accepts_input() {
         initial_prompt: None,
         parent: None,
         powers: None,
+        profile: None,
     };
     let command = CommandConfig {
         command: "sh".into(),
@@ -426,6 +429,7 @@ fn ordinary_terminal_with_empty_command_stays_running() {
         initial_prompt: None,
         parent: None,
         powers: None,
+        profile: None,
     };
     let session_id = runtime
         .launch(&request, config.agents.get(AgentKind::Terminal), &[])
@@ -465,6 +469,7 @@ fn exited_terminal_is_removed_instead_of_archived() {
         initial_prompt: None,
         parent: None,
         powers: None,
+        profile: None,
     };
     let command = CommandConfig {
         command: "sh".into(),
@@ -510,6 +515,7 @@ fn live_agent_can_be_archived_before_permanent_removal() {
         initial_prompt: None,
         parent: None,
         powers: None,
+        profile: None,
     };
     let command = CommandConfig {
         command: "sh".into(),
@@ -671,6 +677,7 @@ fn history_reads_do_not_resize_attached_pane_and_full_search_finds_matches() {
         initial_prompt: None,
         parent: None,
         powers: None,
+        profile: None,
     };
     let command = CommandConfig {
         command: "sh".into(),

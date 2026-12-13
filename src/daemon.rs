@@ -745,6 +745,9 @@ mod platform {
             let pending = AtomicUsize::new(outbox.len());
             let channels = ChannelSet::read(&paths.channels);
             let keeper_executable = keeper_executable_for(&paths, keeper_mode);
+            // Agy's history is read from every profile's home, wherever in
+            // this process it is read.
+            crate::profiles::install(paths.root.join("profiles"));
             Self {
                 started: Instant::now(),
                 clients: AtomicUsize::new(0),
@@ -1981,6 +1984,7 @@ mod platform {
                 resumed_from: None,
                 resumed_to: None,
                 used_at: None,
+                profile: None,
             };
             if let Err(error) = persist_session_metadata(&metadata_path, &metadata) {
                 eprintln!("muxloomd could not record recovered session {id}: {error:#}");
@@ -3078,6 +3082,7 @@ mod platform {
                             "handover-drain-v1".into(),
                             "triggers-v1".into(),
                             TALK_CAPABILITY.into(),
+                            crate::profiles::CAPABILITY.into(),
                             DIRECT_CAPABILITY.into(),
                             RELAY_CAPABILITY.into(),
                             CHANNELS_CAPABILITY.into(),
@@ -3256,6 +3261,7 @@ mod platform {
                 powers,
                 initial_prompt,
                 first_prompt,
+                profile,
             } => {
                 let _drain_guard = state
                     .client_gate
@@ -3284,6 +3290,7 @@ mod platform {
                     parent.clone(),
                     powers,
                     first_prompt,
+                    profile,
                 )?;
                 if let Some(prompt) = initial_prompt.as_deref() {
                     let resolved_parent = session
@@ -3753,6 +3760,10 @@ mod platform {
                         title: thread.title,
                         first_message: thread.first_message,
                         last_message: thread.last_message,
+                        profile: (kind == AgentKind::Agy)
+                            .then(crate::profiles::ProfileStore::installed)
+                            .flatten()
+                            .and_then(|store| store.profile_of(&thread.path)),
                     })
                     .collect();
                 write_response(writer, request_id, &DaemonResponse::Threads { threads })
@@ -3778,14 +3789,76 @@ mod platform {
                     preview: native_preview_file(&path, limit.min(1024 * 1024))?,
                 },
             ),
-            DaemonRequest::Archive { session_id } => {
+            DaemonRequest::Archive {
+                session_id,
+                keep_fleet,
+            } => {
                 // The one that was asked for goes first, then everything it
                 // started: a master told that a child has just died is liable
                 // to start a replacement, and a replacement started here would
                 // not be in the list of what to close.
+                // A session put down to come straight back (a profile switch)
+                // must have let go of its conversation before the next one
+                // copies it: the keeper's kill lands asynchronously.
+                let running = keep_fleet
+                    .then(|| daemon_session(state, &session_id).ok())
+                    .flatten()
+                    .and_then(|session| session.snapshot().pid);
                 archive_one(state, &session_id)?;
-                close_fleet_below(state, &session_id, Closing::Archive);
+                if let Some(pid) = running {
+                    wait_for_exit(pid, Duration::from_secs(5));
+                }
+                if !keep_fleet {
+                    close_fleet_below(state, &session_id, Closing::Archive);
+                }
                 write_response(writer, request_id, &DaemonResponse::Ack)
+            }
+            DaemonRequest::ListProfiles => write_response(
+                writer,
+                request_id,
+                &DaemonResponse::Profiles {
+                    profiles: profile_store(state)?.list(),
+                },
+            ),
+            DaemonRequest::CreateProfile { name } => {
+                let store = profile_store(state)?;
+                store.create(name.trim())?;
+                write_response(
+                    writer,
+                    request_id,
+                    &DaemonResponse::Profiles {
+                        profiles: store.list(),
+                    },
+                )
+            }
+            DaemonRequest::DeleteProfile { name } => {
+                let store = profile_store(state)?;
+                let name = name.trim();
+                if let Some(holder) = live_profile_holder(state, name) {
+                    bail!(
+                        "profile {name:?} is in use by live session {holder}; \
+                         archive it or switch it to another profile first"
+                    );
+                }
+                store.delete(name)?;
+                write_response(
+                    writer,
+                    request_id,
+                    &DaemonResponse::Profiles {
+                        profiles: store.list(),
+                    },
+                )
+            }
+            DaemonRequest::SetActiveProfile { name } => {
+                let store = profile_store(state)?;
+                store.set_active(Some(name.trim()))?;
+                write_response(
+                    writer,
+                    request_id,
+                    &DaemonResponse::Profiles {
+                        profiles: store.list(),
+                    },
+                )
             }
             DaemonRequest::Delete { session_id } => {
                 delete_one(state, &session_id)?;
@@ -4422,6 +4495,7 @@ mod platform {
         parent: Option<String>,
         powers: Option<crate::model::Powers>,
         opening: Option<String>,
+        requested_profile: Option<String>,
     ) -> Result<Arc<ManagedSession>> {
         validate_session_id(&session_id)?;
         // Nobody is in front of a session at the moment it starts, so it starts
@@ -4591,6 +4665,45 @@ mod platform {
             label
         };
         let parent = carried.and_then(|record| record.parent.clone()).or(parent);
+        // Which home an Agy session runs in. Asked for by name, or else the
+        // one the conversation coming back last ran in, or else its parent's
+        // when an Agy session started it, or else the machine's active one.
+        let profile_home = if kind.parse::<AgentKind>() == Ok(AgentKind::Agy) {
+            let store = profile_store(state)?;
+            let profile = match requested_profile.as_deref() {
+                Some(name) => crate::profiles::normalize(Some(name)),
+                None => match carried {
+                    Some(record) => crate::profiles::normalize(record.profile.as_deref()),
+                    None => parent_agy_profile(state, parent.as_deref())
+                        .unwrap_or_else(|| store.active()),
+                },
+            };
+            let home = store.prepare(profile.as_deref())?;
+            // The conversation may have last been written in another
+            // profile: bring the newest copy here before Agy opens it.
+            if let Some(conversation) = seed.as_deref() {
+                store
+                    .bring_conversation(conversation, profile.as_deref())
+                    .with_context(|| {
+                        format!(
+                            "copy conversation {conversation} into profile {}",
+                            crate::profiles::display(profile.as_deref())
+                        )
+                    })?;
+            }
+            Some((profile, home))
+        } else {
+            None
+        };
+        if let Some((Some(_), home)) = &profile_home
+            && let Err(error) =
+                crate::mcp_register::trust_directory(home, AgentKind::Agy, Path::new(&path))
+        {
+            eprintln!(
+                "muxloomd could not record {path} as trusted in {}: {error:#}",
+                home.display()
+            );
+        }
         let created_at = resuming
             .as_ref()
             .map(|record| record.created_at)
@@ -4635,6 +4748,11 @@ mod platform {
         let mut keeper_environment = environment;
         if let Some(prepended_path) = prepended_path {
             keeper_environment.push(("PATH".into(), prepended_path.to_string_lossy().into_owned()));
+        }
+        // A profile is a home of its own; the user's own home needs nothing
+        // said, and a value the controller's config set is left to win.
+        if let Some((Some(_), home)) = &profile_home {
+            keeper_environment.push(("HOME".into(), home.to_string_lossy().into_owned()));
         }
         keeper_environment.push(("TERM".into(), "xterm-256color".into()));
         keeper_environment.push(("COLORTERM".into(), "truecolor".into()));
@@ -4792,6 +4910,7 @@ mod platform {
             // which would otherwise sort by when it was last used before it was
             // put down.
             used_at: Some(now_secs()),
+            profile: profile_home.and_then(|(profile, _)| profile),
         };
         // The record precedes the keeper so a crash between the two leaves a
         // session that can be retired, never a keeper nothing knows about.
@@ -5091,6 +5210,48 @@ mod platform {
     /// board threads still name, the same label, the same history file. A
     /// running session holding the id is a refusal, never a shadow: one
     /// conversation never gets two ids, and one id never gets two.
+    /// The machine's Agy profiles, kept beside the rest of this daemon's state.
+    fn profile_store(state: &DaemonState) -> Result<crate::profiles::ProfileStore> {
+        let home = crate::config::home_dir_option().context("HOME is not set")?;
+        Ok(crate::profiles::ProfileStore::new(
+            state.paths.root.join("profiles"),
+            home,
+        ))
+    }
+
+    /// The profile of the Agy session `parent`, when it is one; `Some(None)`
+    /// for one running in the user's own home.
+    fn parent_agy_profile(state: &DaemonState, parent: Option<&str>) -> Option<Option<String>> {
+        let parent = parent?;
+        let record = daemon_session(state, parent)
+            .map(|session| session.snapshot())
+            .or_else(|_| persisted_session(state, parent).map(|session| session.snapshot()))
+            .ok()?;
+        (record.kind.parse::<AgentKind>() == Ok(AgentKind::Agy)).then_some(record.profile)
+    }
+
+    /// A live session running in profile `name`, if any.
+    fn live_profile_holder(state: &DaemonState, name: &str) -> Option<String> {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|session| session.snapshot())
+            .find(|record| {
+                !record.dead && !record.archived && record.profile.as_deref() == Some(name)
+            })
+            .map(|record| record.id)
+    }
+
+    /// Wait, a bounded while, for a process to be gone.
+    fn wait_for_exit(pid: u32, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while process_alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn resume_in_place(state: &DaemonState, session_id: &str) -> Result<Option<DaemonSession>> {
         // Launches are serialized by the caller's client gate, so the two
         // indexes cannot shift under this between look and take.
@@ -6193,6 +6354,7 @@ mod platform {
             resumed_from: None,
             resumed_to: None,
             used_at: None,
+            profile: None,
         }
     }
 
@@ -10622,6 +10784,7 @@ mod platform {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .unwrap()
             };
@@ -10686,6 +10849,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             first.write_input(b"marker line\r").unwrap();
@@ -10717,6 +10881,7 @@ mod platform {
                 999,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -10784,6 +10949,7 @@ mod platform {
                     Some("muxloomd-claude-lead".into()),
                     powers,
                     None,
+                    None,
                 )
                 .unwrap()
             };
@@ -10845,6 +11011,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             first.archive().unwrap();
@@ -10898,6 +11065,7 @@ mod platform {
                     None,
                     None,
                     None,
+                    None,
                 );
                 assert!(
                     outcome.is_err(),
@@ -10932,6 +11100,7 @@ mod platform {
                 999,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -10974,6 +11143,7 @@ mod platform {
                     created_at,
                     80,
                     24,
+                    None,
                     None,
                     None,
                     None,
@@ -11063,6 +11233,7 @@ mod platform {
                     None,
                     None,
                     None,
+                    None,
                 );
                 assert!(outcome.is_err(), "the folder is gone; the launch cannot be");
             };
@@ -11083,6 +11254,7 @@ mod platform {
                 111,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11142,6 +11314,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -11191,6 +11364,7 @@ mod platform {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .unwrap();
                 let snapshot = revived.snapshot();
@@ -11230,6 +11404,7 @@ mod platform {
                 333,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11275,6 +11450,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("a session that only ended could not come back on its own number");
             let snapshot = revived.snapshot();
@@ -11299,6 +11475,7 @@ mod platform {
                 111,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11351,6 +11528,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             first.archive().unwrap();
@@ -11377,6 +11555,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -11396,6 +11575,7 @@ mod platform {
                 999,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11442,6 +11622,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             s1.archive().unwrap();
@@ -11466,6 +11647,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             s2.archive().unwrap();
@@ -11487,6 +11669,7 @@ mod platform {
                 300,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11531,6 +11714,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -11547,6 +11731,7 @@ mod platform {
                 200,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11579,6 +11764,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             stranger.archive().unwrap();
@@ -11604,6 +11790,7 @@ mod platform {
                     may_reach_person: false,
                 }),
                 None,
+                None,
             )
             .unwrap();
 
@@ -11626,6 +11813,7 @@ mod platform {
                     launches: vec![AgentKind::Claude],
                     may_reach_person: false,
                 }),
+                None,
                 None,
             ) {
                 Ok(_) => panic!("restricted subagent must not hijack stranger archived session"),
@@ -11656,6 +11844,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             first.archive().unwrap();
@@ -11679,6 +11868,7 @@ mod platform {
                 555,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11712,6 +11902,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("a record was held shut by a successor that had itself stopped");
             assert_eq!(revived.snapshot().id, previous);
@@ -11739,6 +11930,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let error = match launch_session(
@@ -11754,6 +11946,7 @@ mod platform {
                 999,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11786,6 +11979,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let child = launch_session(
@@ -11802,6 +11996,7 @@ mod platform {
                 80,
                 24,
                 Some(master.into()),
+                None,
                 None,
                 None,
             )
@@ -11829,6 +12024,7 @@ mod platform {
                 200,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11869,6 +12065,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let live_child = launch_session(
@@ -11887,6 +12084,7 @@ mod platform {
                 Some(master.into()),
                 None,
                 None,
+                None,
             )
             .unwrap();
             let archived_child = launch_session(
@@ -11903,6 +12101,7 @@ mod platform {
                 80,
                 24,
                 Some(master.into()),
+                None,
                 None,
                 None,
             )
@@ -11932,6 +12131,7 @@ mod platform {
                 200,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -11991,6 +12191,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let live_child = launch_session(
@@ -12007,6 +12208,7 @@ mod platform {
                 80,
                 24,
                 Some(master.into()),
+                None,
                 None,
                 None,
             )
@@ -12032,6 +12234,7 @@ mod platform {
                 200,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -12117,6 +12320,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let watched = session.session_id();
@@ -12194,6 +12398,7 @@ mod platform {
                 100,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -12388,6 +12593,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let session = state
@@ -12452,6 +12658,7 @@ mod platform {
                 222,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -12523,6 +12730,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let other = state
@@ -12586,6 +12794,7 @@ mod platform {
                 222,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -12799,6 +13008,7 @@ mod platform {
                     parent.map(Into::into),
                     None,
                     None,
+                    None,
                 )
                 .unwrap()
             };
@@ -12894,6 +13104,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -13033,6 +13244,7 @@ mod platform {
                     powers: None,
                     initial_prompt: None,
                     first_prompt: None,
+                    profile: None,
                 },
             )
             .unwrap()
@@ -13539,6 +13751,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -13574,6 +13787,126 @@ mod platform {
             discard_root(paths.root);
         }
 
+        /// An Agy session started in a profile runs with that profile's home,
+        /// finds there the conversation it was told to reopen even though it
+        /// was last written in the user's own home, keeps the profile on its
+        /// record, and a revival that names no profile comes back in it.
+        #[test]
+        fn an_agy_session_runs_in_its_profile_with_its_conversation() {
+            struct Home(Option<std::ffi::OsString>);
+            impl Drop for Home {
+                fn drop(&mut self) {
+                    // SAFETY: the suite runs one test at a time.
+                    unsafe {
+                        match &self.0 {
+                            Some(home) => std::env::set_var("HOME", home),
+                            None => std::env::remove_var("HOME"),
+                        }
+                    }
+                }
+            }
+            let state = test_state("agy-profile");
+            let paths = state.paths.clone();
+            let home = paths.root.join("home");
+            let data = home.join(".gemini/antigravity-cli");
+            fs::create_dir_all(data.join("conversations")).unwrap();
+            fs::create_dir_all(data.join("brain/conv-1/.system_generated/logs")).unwrap();
+            fs::write(data.join("conversations/conv-1.db"), "store").unwrap();
+            fs::write(
+                data.join("brain/conv-1/.system_generated/logs/transcript.jsonl"),
+                "{}\n",
+            )
+            .unwrap();
+            fs::write(
+                data.join("history.jsonl"),
+                "{\"display\":\"hi\",\"conversationId\":\"conv-1\",\"workspace\":\"/tmp\"}\n",
+            )
+            .unwrap();
+            let _home = Home(std::env::var_os("HOME"));
+            // SAFETY: the suite runs one test at a time, and the guard above
+            // puts the value back.
+            unsafe { std::env::set_var("HOME", &home) };
+            let store = profile_store(&state).unwrap();
+            let profile_home = store.create("work").unwrap();
+
+            let seen = paths.root.join("seen-home");
+            let id = "muxloomd-agy-profile";
+            let launch = |profile: Option<String>| {
+                launch_session(
+                    &state,
+                    id.into(),
+                    "agy".into(),
+                    "/tmp".into(),
+                    String::new(),
+                    false,
+                    "/bin/sh".into(),
+                    vec![
+                        "-c".into(),
+                        format!("printf %s \"$HOME\" > '{}'; sleep 30", seen.display()),
+                        "--resume".into(),
+                        "conv-1".into(),
+                    ],
+                    vec![],
+                    1,
+                    80,
+                    24,
+                    None,
+                    None,
+                    None,
+                    profile,
+                )
+                .expect("launch")
+            };
+            let wait_for_home = || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Ok(text) = fs::read_to_string(&seen)
+                        && !text.is_empty()
+                    {
+                        return text;
+                    }
+                    assert!(Instant::now() < deadline, "the session never said its HOME");
+                    thread::sleep(Duration::from_millis(20));
+                }
+            };
+
+            let session = launch(Some("work".into()));
+            assert_eq!(wait_for_home(), profile_home.to_string_lossy());
+            assert_eq!(session.snapshot().profile.as_deref(), Some("work"));
+            let copied = profile_home.join(".gemini/antigravity-cli");
+            assert_eq!(
+                fs::read_to_string(copied.join("conversations/conv-1.db")).unwrap(),
+                "store"
+            );
+            assert!(copied.join("history.jsonl").is_file());
+            // A profile in use cannot be deleted out from under its session.
+            assert_eq!(live_profile_holder(&state, "work").as_deref(), Some(id));
+
+            // Put down alone and brought back with no profile named: the record
+            // remembers where it ran.
+            let pid = session.snapshot().pid;
+            archive_one(&state, id).unwrap();
+            if let Some(pid) = pid {
+                wait_for_exit(pid, Duration::from_secs(5));
+            }
+            let _ = fs::remove_file(&seen);
+            let revived = launch(None);
+            assert_eq!(wait_for_home(), profile_home.to_string_lossy());
+            assert_eq!(revived.snapshot().profile.as_deref(), Some("work"));
+
+            // And named back to the user's own home, it runs there.
+            let pid = revived.snapshot().pid;
+            archive_one(&state, id).unwrap();
+            if let Some(pid) = pid {
+                wait_for_exit(pid, Duration::from_secs(5));
+            }
+            let _ = fs::remove_file(&seen);
+            let home_again = launch(Some("default".into()));
+            assert_eq!(home_again.snapshot().profile, None);
+            home_again.stop().unwrap();
+            discard_root(paths.root);
+        }
+
         #[test]
         fn screen_snapshot_preserves_primary_screen_across_alt_attach() {
             let state = test_state("snapshot-primary-alt");
@@ -13591,6 +13924,7 @@ mod platform {
                 1,
                 40,
                 10,
+                None,
                 None,
                 None,
                 None,
@@ -13704,6 +14038,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("launch temporary");
             let metadata_path = paths.sessions.join("muxloomd-codex-temporal-handover.json");
@@ -13783,6 +14118,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let mut drawn = Vec::new();
@@ -13851,6 +14187,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -13966,6 +14303,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             // A spinner in the title is a turn running, however quiet the PTY:
@@ -14057,6 +14395,7 @@ mod platform {
                 80,
                 24,
                 parent.map(str::to_string),
+                None,
                 None,
                 None,
             )
@@ -14476,6 +14815,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             elder.archive().unwrap();
@@ -14597,6 +14937,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             elder.archive().unwrap();
@@ -14648,6 +14989,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -14917,6 +15259,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -14999,6 +15342,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -15050,6 +15394,7 @@ mod platform {
                 None,
                 None,
                 Some("survey the open arm datasets and write it up".into()),
+                None,
             )
             .unwrap();
 
@@ -15112,6 +15457,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -15169,6 +15515,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             burst.write_input(b"hi\r").unwrap();
@@ -15210,6 +15557,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -15258,6 +15606,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -15347,6 +15696,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -15480,6 +15830,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -15522,6 +15873,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -15561,6 +15913,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -15620,6 +15973,7 @@ mod platform {
                     1,
                     80,
                     24,
+                    None,
                     None,
                     None,
                     None,
@@ -15687,6 +16041,7 @@ mod platform {
                 1,
                 40,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -15780,6 +16135,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -15851,6 +16207,7 @@ mod platform {
                     1,
                     80,
                     24,
+                    None,
                     None,
                     None,
                     None,
@@ -15947,6 +16304,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -16049,6 +16407,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             );
             let Err(error) = result else {
                 panic!("'{missing}' is not on PATH, so the launch cannot have succeeded");
@@ -16098,6 +16457,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -16271,6 +16631,7 @@ mod platform {
                     resumed_from: None,
                     resumed_to: None,
                     used_at: None,
+                    profile: None,
                 },
             )
             .unwrap();
@@ -16331,6 +16692,7 @@ mod platform {
                 parent: None,
                 powers: None,
                 used_at: None,
+                profile: None,
             }
         }
 
@@ -16503,6 +16865,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -16550,6 +16913,7 @@ mod platform {
                 5,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -16632,6 +16996,7 @@ mod platform {
                 5,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -16748,6 +17113,7 @@ mod platform {
                 5,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -16897,6 +17263,7 @@ mod platform {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -16982,6 +17349,7 @@ mod platform {
                     powers: None,
                     initial_prompt: None,
                     first_prompt: None,
+                    profile: None,
                 },
             )
             .unwrap()
@@ -17033,6 +17401,7 @@ mod platform {
                 22,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -17114,6 +17483,7 @@ mod platform {
                     powers: None,
                     initial_prompt: None,
                     first_prompt: None,
+                    profile: None,
                 },
             )?
             .write_to(client)?;
@@ -17205,6 +17575,7 @@ mod platform {
                 3,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -17255,6 +17626,7 @@ mod platform {
                 3,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -17307,6 +17679,7 @@ mod platform {
                 3,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -17557,6 +17930,7 @@ mod platform {
                     powers: None,
                     initial_prompt: None,
                     first_prompt: None,
+                    profile: None,
                 },
             )?
             .write_to(client)?;
@@ -17610,6 +17984,7 @@ mod platform {
                 3,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -17660,6 +18035,7 @@ mod platform {
                     powers: None,
                     initial_prompt: None,
                     first_prompt: None,
+                    profile: None,
                 },
             )
             .unwrap()
@@ -17735,6 +18111,7 @@ mod platform {
                 3,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -17788,6 +18165,7 @@ mod platform {
                     powers: None,
                     initial_prompt: None,
                     first_prompt: None,
+                    profile: None,
                 },
             )
             .unwrap()
@@ -17884,6 +18262,7 @@ mod platform {
                 4,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -17937,6 +18316,7 @@ mod platform {
                     powers: None,
                     initial_prompt: None,
                     first_prompt: None,
+                    profile: None,
                 },
             )?
             .write_to(client)?;
@@ -17987,6 +18367,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -18106,6 +18487,7 @@ mod platform {
                 2,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -18158,6 +18540,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -18228,6 +18611,7 @@ mod platform {
                 2,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -18287,6 +18671,7 @@ mod platform {
                 1,
                 80,
                 24,
+                None,
                 None,
                 None,
                 None,
@@ -18388,6 +18773,7 @@ mod platform {
                 2,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -18459,6 +18845,7 @@ mod platform {
                 3,
                 &DaemonRequest::Archive {
                     session_id: session_id.into(),
+                    keep_fleet: false,
                 },
             )
             .unwrap()
@@ -18921,6 +19308,7 @@ mod platform {
                     powers: None,
                     initial_prompt: None,
                     first_prompt: None,
+                    profile: None,
                 },
             )
             .unwrap();
@@ -19002,6 +19390,7 @@ mod platform {
                     parent: None,
                     powers: None,
                     used_at: None,
+                    profile: None,
                 },
             )
             .unwrap();

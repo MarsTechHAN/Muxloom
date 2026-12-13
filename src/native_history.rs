@@ -121,7 +121,7 @@ pub fn threads_for(kind: AgentKind, cwd: &str, since: u64) -> Vec<NativeThread> 
         AgentKind::Codex => codex_threads(&home.join(".codex"), cwd, since),
         AgentKind::Pi => pi_threads(&home.join(".pi").join("agent").join("sessions"), cwd, since),
         AgentKind::OpenCode => opencode_threads(cwd, since),
-        AgentKind::Agy => agy_threads(&home.join(".gemini").join("antigravity-cli"), cwd, since),
+        AgentKind::Agy => agy_threads_everywhere(&home, cwd, since),
         // A terminal keeps no transcript of its own; muxloom's history is all
         // there is to read.
         AgentKind::Terminal => Vec::new(),
@@ -152,7 +152,7 @@ pub fn resumable(kind: AgentKind, cwd: &str, limit: usize) -> Vec<NativeThread> 
         AgentKind::Claude => claude_threads(&home.join(".claude").join("projects"), cwd, 0),
         AgentKind::Pi => pi_threads(&home.join(".pi").join("agent").join("sessions"), cwd, 0),
         AgentKind::Codex => codex_resumable(&home.join(".codex"), cwd, limit),
-        AgentKind::Agy => agy_threads(&home.join(".gemini").join("antigravity-cli"), cwd, 0),
+        AgentKind::Agy => agy_threads_everywhere(&home, cwd, 0),
         AgentKind::OpenCode => opencode_threads(cwd, 0),
         AgentKind::Terminal => Vec::new(),
     };
@@ -205,9 +205,12 @@ fn codex_resumable(codex_home: &Path, cwd: &str, limit: usize) -> Vec<NativeThre
 /// one is its own never rescans the folder for it.
 pub fn reread(kind: AgentKind, path: &Path, id: &str) -> Option<NativeThread> {
     if kind == AgentKind::Agy {
-        let root = crate::config::home_dir_option()?
-            .join(".gemini")
-            .join("antigravity-cli");
+        let root = match agy_root_of(path, id) {
+            Some(root) => root,
+            None => crate::config::home_dir_option()?
+                .join(".gemini")
+                .join("antigravity-cli"),
+        };
         let index = agy_history_index(&root.join("history.jsonl"));
         let entry = index.get(id);
         let file_updated = last_written(path).unwrap_or(0);
@@ -1017,6 +1020,54 @@ fn codex_agent_text(value: &Value) -> Option<String> {
         return None;
     }
     clean_message(payload.get("message").and_then(Value::as_str)?)
+}
+
+/// Agy's conversations in `cwd` across every profile on the machine (see
+/// [`crate::profiles`]), one per conversation: a conversation copied between
+/// profiles is the copy written last.
+fn agy_threads_everywhere(home: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
+    let roots: Vec<PathBuf> = match crate::profiles::ProfileStore::installed() {
+        Some(store) => store
+            .homes()
+            .into_iter()
+            .map(|(_, home)| home.join(".gemini").join("antigravity-cli"))
+            .collect(),
+        None => vec![home.join(".gemini").join("antigravity-cli")],
+    };
+    if roots.len() == 1 {
+        return agy_threads(&roots[0], cwd, since);
+    }
+    let mut newest: HashMap<String, NativeThread> = HashMap::new();
+    for root in roots {
+        for thread in agy_threads(&root, cwd, since) {
+            match newest.get(&thread.id) {
+                Some(held) if held.updated_at >= thread.updated_at => {}
+                _ => {
+                    newest.insert(thread.id.clone(), thread);
+                }
+            }
+        }
+    }
+    let mut threads: Vec<NativeThread> = newest.into_values().collect();
+    threads.sort_by_key(|thread| Reverse(thread.updated_at));
+    threads.truncate(MAX_SCANNED);
+    threads
+}
+
+/// The Agy data folder a transcript at
+/// `<root>/brain/<id>/.system_generated/logs/transcript.jsonl` lives in, so a
+/// conversation in another profile is read against that profile's history.
+fn agy_root_of(path: &Path, id: &str) -> Option<PathBuf> {
+    let logs = path.parent()?;
+    let generated = logs.parent()?;
+    let conversation = generated.parent()?;
+    let brain = conversation.parent()?;
+    (logs.file_name()? == "logs"
+        && generated.file_name()? == ".system_generated"
+        && conversation.file_name()? == id
+        && brain.file_name()? == "brain")
+        .then(|| brain.parent().map(Path::to_path_buf))
+        .flatten()
 }
 
 fn agy_threads(root: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
@@ -1832,6 +1883,68 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A transcript read again is read against the history of the profile it
+    /// lives in, not the user's own.
+    #[test]
+    fn an_agy_transcript_names_the_data_folder_it_lives_in() {
+        let root = Path::new("/state/profiles/work/.gemini/antigravity-cli");
+        let transcript = root.join("brain/conv-1/.system_generated/logs/transcript.jsonl");
+        assert_eq!(agy_root_of(&transcript, "conv-1").as_deref(), Some(root));
+        assert_eq!(agy_root_of(&transcript, "conv-2"), None);
+        assert_eq!(
+            agy_root_of(Path::new("/tmp/transcript.jsonl"), "conv-1"),
+            None
+        );
+    }
+
+    /// The same conversation copied into two profiles is listed once, as the
+    /// copy written last.
+    #[test]
+    fn a_conversation_in_two_profiles_is_listed_once_as_its_newest_copy() {
+        let base = std::env::temp_dir().join(format!(
+            "muxloom-agy-profiles-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let write = |home: &Path, message: &str| {
+            let data = home.join(".gemini/antigravity-cli");
+            let logs = data.join("brain/conv-1/.system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(logs.join("transcript.jsonl"), "").unwrap();
+            fs::write(
+                data.join("history.jsonl"),
+                format!(
+                    "{{\"display\":\"{message}\",\"conversationId\":\"conv-1\",\"workspace\":\"/work\",\"timestamp\":1}}\n"
+                ),
+            )
+            .unwrap();
+        };
+        let home = base.join("home");
+        write(&home, "old");
+        std::thread::sleep(Duration::from_millis(20));
+        let store = crate::profiles::ProfileStore::new(base.join("profiles"), home.clone());
+        fs::create_dir_all(base.join("profiles/work")).unwrap();
+        write(&base.join("profiles/work"), "new");
+        let mut threads = Vec::new();
+        for (_, profile_home) in store.homes() {
+            threads.extend(agy_threads(
+                &profile_home.join(".gemini/antigravity-cli"),
+                "/work",
+                0,
+            ));
+        }
+        assert_eq!(threads.len(), 2, "each profile holds a copy");
+        let newest = threads
+            .iter()
+            .max_by_key(|thread| thread.updated_at)
+            .unwrap();
+        assert_eq!(store.profile_of(&newest.path).as_deref(), Some("work"));
+        fs::remove_dir_all(base).unwrap();
+    }
 
     fn json(line: &str) -> Value {
         serde_json::from_str(line).expect("valid json")

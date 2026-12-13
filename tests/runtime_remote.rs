@@ -52,6 +52,7 @@ fn target_native_companion_launches_and_recovers_history_over_one_bridge() {
         initial_prompt: None,
         parent: None,
         powers: None,
+        profile: None,
     };
     let agent = CommandConfig {
         command: "sh".into(),

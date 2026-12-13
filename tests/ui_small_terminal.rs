@@ -53,6 +53,7 @@ fn make_app() -> App {
         thread: None,
         parent: None,
         used_at: None,
+        profile: None,
     });
     app.selected_session_id = Some("ad-codex-1-1-1".into());
     app
@@ -419,6 +420,8 @@ fn launch_and_picker_modals_never_panic() {
             label: "a fairly long label for the agent".into(),
             field: muxloom::app::LaunchField::Path,
             temporary: false,
+            profile: None,
+            profiles: Vec::new(),
         };
         draw_with(Some(Modal::Launch(launch.clone())), *w, *h);
 
@@ -463,6 +466,8 @@ fn launch_modal_keeps_its_fields_on_a_short_terminal() {
             label: "build".into(),
             field: muxloom::app::LaunchField::Path,
             temporary: false,
+            profile: None,
+            profiles: Vec::new(),
         };
         let text = render_text(Some(Modal::Launch(launch)), w, h);
         assert!(

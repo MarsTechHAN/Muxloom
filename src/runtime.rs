@@ -92,6 +92,15 @@ struct UnattendedMode {
     conflicts: &'static [&'static str],
 }
 
+/// What a dashboard asks of a machine's Agy profiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileOperation {
+    List,
+    Create(String),
+    Delete(String),
+    Activate(String),
+}
+
 fn unattended_mode(kind: AgentKind) -> Option<UnattendedMode> {
     match kind {
         AgentKind::Claude => Some(UnattendedMode {
@@ -733,6 +742,10 @@ impl Runtime {
                 .initial_prompt
                 .clone()
                 .filter(|_| request.resume_id.is_none()),
+            request
+                .profile
+                .clone()
+                .filter(|_| request.kind == AgentKind::Agy),
         );
         if let Err(daemon_error) = daemon_launch {
             if daemon_error
@@ -2983,6 +2996,61 @@ END {
         }
         self.bridges
             .set_label(target, session_id.into(), label.trim().to_string())
+    }
+
+    /// The Agy profiles on a machine, after applying `operation` to them.
+    pub fn profiles(
+        &self,
+        target: &Target,
+        operation: &ProfileOperation,
+    ) -> Result<Vec<crate::profiles::ProfileInfo>> {
+        use crate::daemon_protocol::DaemonRequest;
+        let request = match operation {
+            ProfileOperation::List => DaemonRequest::ListProfiles,
+            ProfileOperation::Create(name) => DaemonRequest::CreateProfile { name: name.clone() },
+            ProfileOperation::Delete(name) => DaemonRequest::DeleteProfile { name: name.clone() },
+            ProfileOperation::Activate(name) => {
+                DaemonRequest::SetActiveProfile { name: name.clone() }
+            }
+        };
+        self.bridges.profiles(target, request)
+    }
+
+    /// Move a running Agy session into another profile without changing what
+    /// it is: put it down alone (its children keep running), then bring it
+    /// back on its own number, its conversation copied into the new home by
+    /// the daemon on the way. `request` is that revival.
+    pub fn switch_profile(
+        &self,
+        request: &LaunchRequest,
+        command: &CommandConfig,
+        environment: &[(String, String)],
+    ) -> Result<String> {
+        let session_id = request
+            .revive
+            .as_deref()
+            .filter(|id| id.starts_with(DAEMON_SESSION_PREFIX))
+            .context("only a muxloomd session can change profile")?;
+        if request.kind != AgentKind::Agy {
+            bail!("only Agy sessions have profiles");
+        }
+        if request.resume_id.is_none() {
+            bail!(
+                "{session_id} has not recorded which conversation it is having yet; \
+                 send it a message first so there is a conversation to carry over"
+            );
+        }
+        debug::log(
+            "runtime",
+            format!(
+                "switch profile target={} session={session_id} profile={}",
+                request.target.id,
+                crate::profiles::display(request.profile.as_deref())
+            ),
+        );
+        self.bridges
+            .archive_alone(&request.target, session_id.to_string())?;
+        self.launch(request, command, environment)
     }
 
     pub fn archive(&self, target: &Target, session_id: &str) -> Result<()> {
@@ -5547,6 +5615,7 @@ fn daemon_agent_session(target_id: &str, session: DaemonSession) -> Option<Agent
         thread: session.thread.or(session.seed),
         parent: session.parent,
         used_at: session.used_at,
+        profile: session.profile,
     })
 }
 
@@ -5640,6 +5709,7 @@ fn parse_discovery(target_id: &str, output: &str) -> Result<(Probe, Vec<AgentSes
                     thread: None,
                     parent: None,
                     used_at: None,
+                    profile: None,
                 });
             }
             _ => {}

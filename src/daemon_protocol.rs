@@ -331,6 +331,13 @@ pub enum DaemonRequest {
         /// note rather than the words the thread begins with.
         #[serde(default)]
         first_prompt: Option<String>,
+        /// Which Agy profile — which home directory — the session runs in.
+        /// `default` names the user's own home; absent means the profile the
+        /// record being revived ran in, else the parent's, else the machine's
+        /// active one. Ignored for every runtime but Agy, and absent from a
+        /// client too old to send one.
+        #[serde(default)]
+        profile: Option<String>,
     },
     Resize {
         session_id: String,
@@ -417,6 +424,28 @@ pub enum DaemonRequest {
     },
     Archive {
         session_id: String,
+        /// Put down this session alone and leave what it started running: the
+        /// session is about to come back on its own number (a profile switch),
+        /// so its children still have somebody to report to. Absent from a
+        /// client too old to send one, which closes the fleet below too.
+        #[serde(default)]
+        keep_fleet: bool,
+    },
+    /// The machine's Agy profiles, and which one new sessions start in.
+    ListProfiles,
+    /// Make a profile: a home directory of its own for another account.
+    CreateProfile {
+        name: String,
+    },
+    /// Remove a profile no live session runs in, with its account and its
+    /// conversations.
+    DeleteProfile {
+        name: String,
+    },
+    /// Choose the profile new Agy sessions start in; `default` for the user's
+    /// own home.
+    SetActiveProfile {
+        name: String,
     },
     Delete {
         session_id: String,
@@ -712,6 +741,11 @@ pub enum DaemonResponse {
     Threads {
         threads: Vec<DaemonThread>,
     },
+    /// Answers every profile request with the machine's profiles as they
+    /// stand afterwards, `default` first.
+    Profiles {
+        profiles: Vec<crate::profiles::ProfileInfo>,
+    },
     Directory {
         listing: DirectoryListing,
     },
@@ -915,6 +949,11 @@ pub struct DaemonSession {
     /// daemons too old to record it.
     #[serde(default)]
     pub used_at: Option<u64>,
+    /// The Agy profile this session runs in; absent for the user's own home,
+    /// for every other runtime, and from records a daemon too old to have
+    /// profiles wrote.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 /// One attention edge the daemon saw but has not told anyone about yet: a
@@ -1001,6 +1040,10 @@ pub struct DaemonThread {
     pub first_message: Option<String>,
     #[serde(default)]
     pub last_message: Option<String>,
+    /// The Agy profile holding the newest copy of it; absent for `default`,
+    /// for other runtimes, and from a daemon too old to have profiles.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

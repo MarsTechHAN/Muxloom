@@ -126,6 +126,18 @@ pub enum Request {
         target: Target,
         session_id: String,
     },
+    /// Ask for, or change, a machine's Agy profiles.
+    Profiles {
+        target: Target,
+        operation: crate::runtime::ProfileOperation,
+    },
+    /// Move a running Agy session into another profile: `request` revives it
+    /// on its own number in the new one. Answered with `Launched`.
+    SwitchProfile {
+        request: Box<LaunchRequest>,
+        command: CommandConfig,
+        environment: Vec<(String, String)>,
+    },
     /// Name a session on its daemon's record, where an agent's own
     /// `set_head_name` writes it too.
     SetLabel {
@@ -398,6 +410,12 @@ pub enum Event {
         target_id: String,
         session_id: String,
         result: Result<(), String>,
+    },
+    /// A machine's Agy profiles, as they stand after the operation asked for.
+    Profiles {
+        target_id: String,
+        operation: crate::runtime::ProfileOperation,
+        result: Result<Vec<crate::profiles::ProfileInfo>, String>,
     },
     /// A name was written to a session's record, or could not be.
     LabelSet {
@@ -977,6 +995,39 @@ impl Worker {
                             target_id,
                             session_id,
                             result,
+                        });
+                    }
+                    Request::Profiles { target, operation } => {
+                        let result = runtime
+                            .profiles(&target, &operation)
+                            .map_err(|error| format!("{error:#}"));
+                        let _ = events.send(Event::Profiles {
+                            target_id: target.id.clone(),
+                            operation,
+                            result,
+                        });
+                    }
+                    Request::SwitchProfile {
+                        request,
+                        command,
+                        environment,
+                    } => {
+                        let target_id = request.target.id.clone();
+                        let result = runtime
+                            .switch_profile(&request, &command, &environment)
+                            .map_err(|error| format!("{error:#}"));
+                        let notice = runtime.take_bridge_notice(&target_id);
+                        if let Err(error) = &result {
+                            debug::log(
+                                "worker",
+                                format!("profile switch failed target={target_id}: {error}"),
+                            );
+                        }
+                        let _ = events.send(Event::Launched {
+                            target_id,
+                            notice,
+                            result,
+                            remove_archive_session_id: None,
                         });
                     }
                     Request::RemoveResumedArchive { target, session_id } => {

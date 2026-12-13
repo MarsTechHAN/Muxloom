@@ -676,6 +676,9 @@ pub struct AgentSession {
     /// list orders by. `None` when nothing has been, or the daemon is too old
     /// to say.
     pub used_at: Option<u64>,
+    /// The Agy profile this session runs in; `None` for the user's own home,
+    /// for every other runtime, and from daemons too old to have profiles.
+    pub profile: Option<String>,
 }
 
 impl AgentSession {
@@ -735,6 +738,10 @@ pub struct LaunchRequest {
     /// holds. `None` for every launch a person makes, which is what full
     /// powers look like.
     pub powers: Option<Powers>,
+    /// The Agy profile to run in, `default` for the user's own home. `None`
+    /// leaves it to the daemon: the revived record's, the parent's, or the
+    /// machine's active profile. Ignored for every other runtime.
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

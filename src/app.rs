@@ -27,8 +27,8 @@ use crate::{
     },
     port_forward::{PortForwardManager, PortForwardState, PortForwardSummary},
     runtime::{
-        Runtime, WAITING_FOR_INPUT, dialog_question, dialog_shown, is_daemon_session_id,
-        is_temporary_session_id,
+        ProfileOperation, Runtime, WAITING_FOR_INPUT, dialog_question, dialog_shown,
+        is_daemon_session_id, is_temporary_session_id,
     },
     ssh_config,
     talk::{TalkAuthor, TalkDraft, TalkKind, TalkMessage, TalkPage, TalkScope, TalkVoice},
@@ -52,6 +52,8 @@ pub enum FileManagerOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchField {
     Kind,
+    /// Which Agy profile; only offered while the runtime is Agy.
+    Profile,
     Path,
     Label,
 }
@@ -77,6 +79,39 @@ pub struct LaunchForm {
     pub label: String,
     pub temporary: bool,
     pub field: LaunchField,
+    /// The Agy profile to start in. `None` leaves it to the machine: the
+    /// active profile for a new session, the record's own for a resume.
+    pub profile: Option<String>,
+    /// The machine's profiles as last heard, to choose among. Empty until the
+    /// machine has answered, and from a daemon too old to have profiles.
+    pub profiles: Vec<crate::profiles::ProfileInfo>,
+}
+
+/// The profiles panel for one machine.
+#[derive(Debug, Clone)]
+pub struct ProfilesForm {
+    pub target: Target,
+    pub profiles: Vec<crate::profiles::ProfileInfo>,
+    pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The live Agy session Enter moves into the highlighted profile. `None`
+    /// makes Enter choose the profile new sessions start in instead.
+    pub session: Option<ProfileSwitch>,
+    /// A name being typed for a new profile.
+    pub creating: Option<String>,
+    /// Armed by a first `d`; the second one deletes.
+    pub confirm_delete: bool,
+}
+
+/// The session a profiles panel was opened over.
+#[derive(Debug, Clone)]
+pub struct ProfileSwitch {
+    pub session_id: String,
+    pub label: String,
+    pub path: String,
+    pub thread: Option<String>,
+    pub profile: Option<String>,
 }
 
 /// One line of a moderator's scope: a machine it may drive, or an agent it may
@@ -784,6 +819,9 @@ pub fn is_file_watch_id(id: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum Modal {
     Launch(LaunchForm),
+    /// A machine's Agy profiles: choose the active one, make or remove one,
+    /// or move the highlighted session into one.
+    Profiles(ProfilesForm),
     Moderator(ModeratorForm),
     Temporal(TemporalForm),
     PortForward(PortForwardForm),
@@ -882,7 +920,7 @@ pub struct HelpForm {
     pub offset: usize,
 }
 
-pub const HELP_CONTENT_ROWS: usize = 98;
+pub const HELP_CONTENT_ROWS: usize = 99;
 
 /// Wall-clock milliseconds each agent-spinner frame is shown. Deriving the
 /// frame index from elapsed time divided by this keeps the animation speed
@@ -2182,6 +2220,8 @@ pub struct App {
     /// Most recent backup-restored session awaiting its launch confirmation,
     /// so a failed launch restores its recoverability instead of hiding it.
     pending_restored_launch: Option<(String, String)>,
+    /// Each machine's Agy profiles, as last heard.
+    profiles: HashMap<String, Vec<crate::profiles::ProfileInfo>>,
     top_up_count: u8,
     last_top_up: Option<Instant>,
     notifications: Vec<String>,
@@ -2371,6 +2411,7 @@ impl App {
             restoring: HashSet::new(),
             restored: HashSet::new(),
             pending_restored_launch: None,
+            profiles: HashMap::new(),
             top_up_count: 0,
             last_top_up: None,
             notifications: Vec::new(),
@@ -2821,6 +2862,8 @@ impl App {
                 // A person at the dashboard is nobody's subagent.
                 parent: None,
                 powers: None,
+                // Back in whichever profile the record last ran in.
+                profile: None,
             };
             let remove_archive_session_id =
                 (!in_place && self.state.remove_archive_after_resume).then_some(pending.session_id);
@@ -3202,6 +3245,11 @@ impl App {
             }
             KeyCode::Char('p') if self.focus == Focus::Agents => {
                 self.open_port_forward();
+                Action::Continue
+            }
+            // `u` for the account a session runs as; `p` is port forwarding.
+            KeyCode::Char('u') => {
+                self.open_profiles();
                 Action::Continue
             }
             KeyCode::Char('n') => {
@@ -5082,6 +5130,258 @@ impl App {
         }
     }
 
+    /// Ask a machine for its Agy profiles, or to change them.
+    fn request_profiles(&mut self, target: &Target, operation: ProfileOperation) {
+        let _ = self.worker.requests.send(Request::Profiles {
+            target: target.clone(),
+            operation,
+        });
+    }
+
+    /// Open the profiles panel for the highlighted session's machine. Over a
+    /// running Agy session, Enter moves that session; otherwise it chooses the
+    /// profile new sessions start in.
+    fn open_profiles(&mut self) {
+        let selected = self.selected_session().cloned();
+        let target = match selected.as_ref() {
+            Some(session) => self.target(&session.target_id).cloned(),
+            None => self.launch_target(),
+        };
+        let Some(target) = target else {
+            self.status_message = "Enable a machine to manage its profiles".into();
+            return;
+        };
+        let session = selected
+            .filter(|session| {
+                session.kind == AgentKind::Agy
+                    && !session.dead
+                    && is_daemon_session_id(&session.id)
+                    && session.target_id == target.id
+            })
+            .map(|session| ProfileSwitch {
+                label: session.display_label().to_string(),
+                session_id: session.id,
+                path: session.path,
+                thread: session.thread,
+                profile: session.profile,
+            });
+        let profiles = self.profiles.get(&target.id).cloned().unwrap_or_default();
+        let selected = session
+            .as_ref()
+            .map(|switch| crate::profiles::display(switch.profile.as_deref()).to_string())
+            .and_then(|name| profiles.iter().position(|profile| profile.name == name))
+            .or_else(|| profiles.iter().position(|profile| profile.active))
+            .unwrap_or(0);
+        self.request_profiles(&target, ProfileOperation::List);
+        self.modal = Some(Modal::Profiles(ProfilesForm {
+            loading: profiles.is_empty(),
+            target,
+            profiles,
+            selected,
+            error: None,
+            session,
+            creating: None,
+            confirm_delete: false,
+        }));
+    }
+
+    /// A machine answered about its profiles.
+    fn profiles_answered(
+        &mut self,
+        target_id: String,
+        operation: ProfileOperation,
+        result: Result<Vec<crate::profiles::ProfileInfo>, String>,
+    ) {
+        let profiles = match result {
+            Ok(profiles) => profiles,
+            Err(error) => {
+                if let Some(Modal::Profiles(form)) = self.modal.as_mut()
+                    && form.target.id == target_id
+                {
+                    form.loading = false;
+                    form.error = Some(short_error(&error));
+                } else if operation != ProfileOperation::List {
+                    self.set_error(format!("{target_id}: {}", short_error(&error)));
+                }
+                return;
+            }
+        };
+        match &operation {
+            ProfileOperation::List => {}
+            ProfileOperation::Create(name) => {
+                self.status_message = format!(
+                    "{target_id}: profile {name} created — start an Agy session in it to sign in"
+                );
+            }
+            ProfileOperation::Delete(name) => {
+                self.status_message = format!("{target_id}: profile {name} removed");
+            }
+            ProfileOperation::Activate(name) => {
+                self.status_message =
+                    format!("{target_id}: new Agy sessions start in profile {name}");
+            }
+        }
+        self.profiles.insert(target_id.clone(), profiles.clone());
+        match self.modal.as_mut() {
+            Some(Modal::Profiles(form)) if form.target.id == target_id => {
+                form.loading = false;
+                form.error = None;
+                if let ProfileOperation::Create(name) = &operation
+                    && let Some(index) = profiles.iter().position(|profile| profile.name == *name)
+                {
+                    form.selected = index;
+                }
+                form.selected = form.selected.min(profiles.len().saturating_sub(1));
+                form.profiles = profiles;
+            }
+            Some(Modal::Launch(form)) if form.target.id == target_id => form.profiles = profiles,
+            Some(Modal::ConfirmArchivedResume { launch, .. }) if launch.target.id == target_id => {
+                launch.profiles = profiles
+            }
+            Some(Modal::Resume(form)) if form.launch.target.id == target_id => {
+                form.launch.profiles = profiles
+            }
+            _ => {}
+        }
+    }
+
+    /// Move a running Agy session into another profile: it is put down alone
+    /// and comes straight back on its own number, its conversation copied into
+    /// the new home by the daemon.
+    fn switch_session_profile(&mut self, target: Target, switch: ProfileSwitch, profile: String) {
+        if crate::profiles::normalize(Some(&profile))
+            == crate::profiles::normalize(switch.profile.as_deref())
+        {
+            self.status_message = format!("{} is already in profile {profile}", switch.label);
+            return;
+        }
+        let Some(thread) = switch.thread.clone() else {
+            self.set_error(format!(
+                "{} has not recorded its conversation yet; send it a message first",
+                switch.label
+            ));
+            return;
+        };
+        let command = self.config.command_for(&target.id, AgentKind::Agy).clone();
+        let environment = self.config.environment_for(&target.id).unwrap_or_default();
+        let request = LaunchRequest {
+            target,
+            kind: AgentKind::Agy,
+            path: switch.path,
+            // Empty keeps the name on the record.
+            label: String::new(),
+            temporary: false,
+            resume_id: Some(thread),
+            revive: Some(switch.session_id),
+            initial_prompt: None,
+            parent: None,
+            powers: None,
+            profile: Some(profile.clone()),
+        };
+        if self
+            .worker
+            .requests
+            .send(Request::SwitchProfile {
+                request: Box::new(request),
+                command,
+                environment,
+            })
+            .is_ok()
+        {
+            self.busy_operations += 1;
+            self.status_message = format!("Moving {} to profile {profile}...", switch.label);
+        }
+    }
+
+    fn handle_profiles_key(&mut self, key: KeyEvent, mut form: ProfilesForm) {
+        if let Some(mut name) = form.creating.take() {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let name = name.trim().to_string();
+                    match crate::profiles::validate_name(&name) {
+                        Ok(()) => {
+                            form.loading = true;
+                            self.request_profiles(&form.target, ProfileOperation::Create(name));
+                        }
+                        Err(error) => {
+                            form.error = Some(format!("{error:#}"));
+                            form.creating = Some(name);
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    name.pop();
+                    form.creating = Some(name);
+                }
+                KeyCode::Char(character)
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+                {
+                    name.push(character);
+                    form.creating = Some(name);
+                }
+                _ => form.creating = Some(name),
+            }
+            self.modal = Some(Modal::Profiles(form));
+            return;
+        }
+        let armed = std::mem::take(&mut form.confirm_delete);
+        let highlighted = form
+            .profiles
+            .get(form.selected)
+            .map(|profile| profile.name.clone());
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return,
+            KeyCode::Up | KeyCode::Char('k') => {
+                form.selected = form.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                form.selected = (form.selected + 1).min(form.profiles.len().saturating_sub(1));
+            }
+            KeyCode::Char('n') => {
+                form.error = None;
+                form.creating = Some(String::new());
+            }
+            KeyCode::Char('a') => {
+                if let Some(name) = highlighted {
+                    form.loading = true;
+                    self.request_profiles(&form.target, ProfileOperation::Activate(name));
+                }
+            }
+            KeyCode::Char('d') => match highlighted {
+                Some(name) if name == crate::profiles::DEFAULT_PROFILE => {
+                    form.error = Some("the default profile is your own home and stays".into());
+                }
+                Some(name) if armed => {
+                    form.loading = true;
+                    self.request_profiles(&form.target, ProfileOperation::Delete(name));
+                }
+                Some(_) => form.confirm_delete = true,
+                None => {}
+            },
+            KeyCode::Enter => {
+                let Some(name) = highlighted else {
+                    self.modal = Some(Modal::Profiles(form));
+                    return;
+                };
+                match form.session.take() {
+                    Some(switch) => {
+                        self.switch_session_profile(form.target, switch, name);
+                        return;
+                    }
+                    None => {
+                        form.loading = true;
+                        self.request_profiles(&form.target, ProfileOperation::Activate(name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.modal = Some(Modal::Profiles(form));
+    }
+
     fn resume_archived_session(&mut self, session: AgentSession) {
         if session.kind == AgentKind::Terminal {
             self.status_message = "Exited terminals are removed automatically".into();
@@ -5101,6 +5401,11 @@ impl App {
         };
         self.close_terminal();
         let display_label = session.display_label().to_string();
+        // An Agy conversation comes back in the profile it last ran in unless
+        // the person picks another on the confirmation.
+        if session.kind == AgentKind::Agy {
+            self.request_profiles(&target, ProfileOperation::List);
+        }
         let launch = LaunchForm {
             target: target.clone(),
             kind: session.kind,
@@ -5108,6 +5413,9 @@ impl App {
             label: session.label.clone(),
             temporary: false,
             field: LaunchField::Kind,
+            profile: (session.kind == AgentKind::Agy)
+                .then(|| crate::profiles::display(session.profile.as_deref()).to_string()),
+            profiles: self.profiles.get(&target.id).cloned().unwrap_or_default(),
         };
         let request = Request::ScanResumes {
             target,
@@ -5764,6 +6072,11 @@ impl App {
 
     fn handle_worker_event(&mut self, event: Event) {
         match event {
+            Event::Profiles {
+                target_id,
+                operation,
+                result,
+            } => self.profiles_answered(target_id, operation, result),
             Event::TaskProgress {
                 target_id,
                 operation,
@@ -7013,6 +7326,8 @@ impl App {
                                 label: session.label.clone(),
                                 temporary: false,
                                 field: LaunchField::Kind,
+                                profile: None,
+                                profiles: Vec::new(),
                             })
                         });
                         match launch {
@@ -7176,6 +7491,7 @@ impl App {
                 // list, so it cannot say who started this one.
                 parent: None,
                 used_at: None,
+                profile: None,
             });
         }
     }
@@ -9456,13 +9772,16 @@ impl App {
                 }
             });
         let kind = self.default_kind(&target.id, false);
+        self.request_profiles(&target, ProfileOperation::List);
         self.modal = Some(Modal::Launch(LaunchForm {
+            profiles: self.profiles.get(&target.id).cloned().unwrap_or_default(),
             target,
             kind,
             path,
             label: String::new(),
             temporary: false,
             field: LaunchField::Kind,
+            profile: None,
         }));
     }
 
@@ -9719,6 +10038,8 @@ impl App {
                 label: name,
                 temporary: false,
                 field: LaunchField::Kind,
+                profile: None,
+                profiles: Vec::new(),
             },
             None,
             None,
@@ -9735,6 +10056,8 @@ impl App {
                 label: label.clone(),
                 temporary: true,
                 field: LaunchField::Kind,
+                profile: None,
+                profiles: Vec::new(),
             },
             None,
             None,
@@ -12375,11 +12698,33 @@ impl App {
             },
             Modal::ConfirmArchivedResume {
                 source_session_id,
-                launch,
+                mut launch,
                 resume_id,
                 summary,
                 mut remove_archive,
             } => match key.code {
+                // Another profile to bring the conversation back in, picked
+                // the way the launch form picks one; the daemon copies it
+                // there on the way. A record that comes back as itself has no
+                // old archive to toggle, so the arrows are free for this.
+                KeyCode::Left | KeyCode::Right
+                    if launch.kind == AgentKind::Agy
+                        && is_daemon_session_id(&source_session_id) =>
+                {
+                    let forward = key.code == KeyCode::Right;
+                    // Always a named profile here: the record's own is the
+                    // starting point, and `auto` would only mean it again.
+                    launch.profile =
+                        step_profile(&launch.profiles, launch.profile.as_deref(), forward)
+                            .or_else(|| step_profile(&launch.profiles, None, forward));
+                    self.modal = Some(Modal::ConfirmArchivedResume {
+                        source_session_id,
+                        launch,
+                        resume_id,
+                        summary,
+                        remove_archive,
+                    });
+                }
                 // A daemon record has no superseded archive to remove - it
                 // comes back as itself - so there is nothing here to toggle.
                 KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
@@ -12469,14 +12814,23 @@ impl App {
                     })
                 }
             },
+            Modal::Profiles(form) => self.handle_profiles_key(key, form),
             Modal::Launch(mut form) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Tab | KeyCode::Down => {
-                    form.field = next_field(form.field);
+                    form.field = next_field(&form);
                     self.modal = Some(Modal::Launch(form));
                 }
                 KeyCode::BackTab | KeyCode::Up => {
-                    form.field = previous_field(form.field);
+                    form.field = previous_field(&form);
+                    self.modal = Some(Modal::Launch(form));
+                }
+                KeyCode::Left if form.field == LaunchField::Profile => {
+                    form.profile = step_profile(&form.profiles, form.profile.as_deref(), false);
+                    self.modal = Some(Modal::Launch(form));
+                }
+                KeyCode::Right | KeyCode::Char(' ') if form.field == LaunchField::Profile => {
+                    form.profile = step_profile(&form.profiles, form.profile.as_deref(), true);
                     self.modal = Some(Modal::Launch(form));
                 }
                 KeyCode::Left if form.field == LaunchField::Kind => {
@@ -12489,6 +12843,10 @@ impl App {
                 }
                 KeyCode::Enter => match form.field {
                     LaunchField::Kind => {
+                        form.field = next_field(&form);
+                        self.modal = Some(Modal::Launch(form));
+                    }
+                    LaunchField::Profile => {
                         form.field = LaunchField::Path;
                         self.modal = Some(Modal::Launch(form));
                     }
@@ -12919,6 +13277,11 @@ impl App {
             initial_prompt,
             parent: None,
             powers: None,
+            profile: if form.kind == AgentKind::Agy {
+                form.profile
+            } else {
+                None
+            },
         };
         if self
             .worker
@@ -14029,20 +14392,44 @@ fn step_within(kinds: &[AgentKind], current: AgentKind, forward: bool) -> AgentK
     kinds[(index + step) % kinds.len()]
 }
 
-fn next_field(field: LaunchField) -> LaunchField {
-    match field {
-        LaunchField::Kind => LaunchField::Path,
+/// The next field of the launch form. The profile row is only there for
+/// Agy, the one runtime that has profiles.
+fn next_field(form: &LaunchForm) -> LaunchField {
+    let agy = form.kind == AgentKind::Agy;
+    match form.field {
+        LaunchField::Kind if agy => LaunchField::Profile,
+        LaunchField::Kind | LaunchField::Profile => LaunchField::Path,
         LaunchField::Path => LaunchField::Label,
         LaunchField::Label => LaunchField::Kind,
     }
 }
 
-fn previous_field(field: LaunchField) -> LaunchField {
-    match field {
+fn previous_field(form: &LaunchForm) -> LaunchField {
+    let agy = form.kind == AgentKind::Agy;
+    match form.field {
         LaunchField::Kind => LaunchField::Label,
+        LaunchField::Profile => LaunchField::Kind,
+        LaunchField::Path if agy => LaunchField::Profile,
         LaunchField::Path => LaunchField::Kind,
         LaunchField::Label => LaunchField::Path,
     }
+}
+
+/// The profile after (or before) `current` among the machine's: `None`
+/// (leave it to the machine) first, then each by name.
+pub(crate) fn step_profile(
+    profiles: &[crate::profiles::ProfileInfo],
+    current: Option<&str>,
+    forward: bool,
+) -> Option<String> {
+    let mut choices: Vec<Option<String>> = vec![None];
+    choices.extend(profiles.iter().map(|profile| Some(profile.name.clone())));
+    let index = choices
+        .iter()
+        .position(|choice| choice.as_deref() == current)
+        .unwrap_or(0);
+    let step = if forward { 1 } else { choices.len() - 1 };
+    choices[(index + step) % choices.len()].clone()
 }
 
 /// Check a whole scope group, or clear it if it was already fully checked.
@@ -14062,7 +14449,7 @@ fn active_text(form: &mut LaunchForm) -> Option<&mut String> {
     match form.field {
         LaunchField::Path => Some(&mut form.path),
         LaunchField::Label => Some(&mut form.label),
-        LaunchField::Kind => None,
+        LaunchField::Kind | LaunchField::Profile => None,
     }
 }
 
@@ -14417,6 +14804,7 @@ fn forwarded_sessions(machine: &str, body: &str) -> Result<Vec<AgentSession>, St
             thread: None,
             parent: text("parent"),
             used_at: None,
+            profile: None,
         });
     }
     match refused {
@@ -14921,6 +15309,131 @@ mod tests {
     }
 
     #[test]
+    fn step_profile_cycles_through_auto_and_each_profile() {
+        let profiles = vec![
+            crate::profiles::ProfileInfo {
+                name: "default".into(),
+                active: false,
+                signed_in: true,
+            },
+            crate::profiles::ProfileInfo {
+                name: "work".into(),
+                active: true,
+                signed_in: false,
+            },
+        ];
+        assert_eq!(
+            step_profile(&profiles, None, true).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            step_profile(&profiles, Some("default"), true).as_deref(),
+            Some("work")
+        );
+        assert_eq!(step_profile(&profiles, Some("work"), true), None);
+        assert_eq!(
+            step_profile(&profiles, None, false).as_deref(),
+            Some("work")
+        );
+        assert_eq!(step_profile(&[], None, true), None);
+    }
+
+    /// `u` over a running Agy session opens its machine's profiles, and Enter
+    /// on another profile moves that session there: a revival of the same
+    /// record on its own conversation, in the profile picked.
+    #[test]
+    fn enter_in_the_profiles_panel_moves_the_highlighted_session() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<Request>();
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+        let worker = Worker {
+            requests: request_tx,
+            events: event_rx,
+            bridges: crate::bridge::BridgePool::default(),
+        };
+        let scratch = std::env::temp_dir().join(format!(
+            "muxloom-profile-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = App::new(
+            Config::default(),
+            PathBuf::from("unused-config.toml"),
+            State::default(),
+            scratch.join("state.json"),
+            vec![Target::local()],
+            worker,
+        );
+        let id = "muxloomd-agy-1785000000-1-0";
+        app.sessions.push(AgentSession {
+            id: id.into(),
+            target_id: "local".into(),
+            kind: AgentKind::Agy,
+            path: "/work".into(),
+            label: "builder".into(),
+            created_at: 1,
+            archived_at: None,
+            dead: false,
+            pid: Some(10),
+            working: false,
+            needs_attention: false,
+            attention_reason: None,
+            recap: None,
+            title: None,
+            thread: Some("conv-1".into()),
+            parent: None,
+            used_at: None,
+            profile: None,
+        });
+        app.selected_session_id = Some(id.into());
+        app.focus = Focus::Agents;
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert!(matches!(
+            receive_request(&request_rx),
+            Request::Profiles {
+                operation: ProfileOperation::List,
+                ..
+            }
+        ));
+        app.handle_worker_event(Event::Profiles {
+            target_id: "local".into(),
+            operation: ProfileOperation::List,
+            result: Ok(vec![
+                crate::profiles::ProfileInfo {
+                    name: "default".into(),
+                    active: true,
+                    signed_in: true,
+                },
+                crate::profiles::ProfileInfo {
+                    name: "work".into(),
+                    active: false,
+                    signed_in: true,
+                },
+            ]),
+        });
+        let Some(Modal::Profiles(form)) = &app.modal else {
+            panic!("the profiles panel is open");
+        };
+        assert_eq!(form.selected, 0, "the session's own profile is highlighted");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match receive_request(&request_rx) {
+            Request::SwitchProfile { request, .. } => {
+                assert_eq!(request.revive.as_deref(), Some(id));
+                assert_eq!(request.resume_id.as_deref(), Some("conv-1"));
+                assert_eq!(request.profile.as_deref(), Some("work"));
+                assert_eq!(request.kind, AgentKind::Agy);
+                assert!(request.label.is_empty(), "the record keeps its name");
+            }
+            other => panic!("expected a profile switch, got {other:?}"),
+        }
+        assert!(app.modal.is_none());
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
     fn preview_selection_copies_the_covered_rows() {
         let lines = vec!["hello world".to_string(), "second line".to_string()];
         // Multi-row selection: mid first row through mid second row (inclusive end).
@@ -14959,6 +15472,8 @@ mod tests {
                 label: String::new(),
                 temporary: false,
                 field: LaunchField::Path,
+                profile: None,
+                profiles: Vec::new(),
             },
             path: "/work".into(),
             directories: vec!["terminal".into(), "my-terminal".into(), "teamroom".into()],
@@ -15065,6 +15580,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
 
         let read = |spinner: bool, cursor_hidden: bool| Activity {
@@ -15179,6 +15695,7 @@ mod tests {
                 thread: None,
                 parent: None,
                 used_at: None,
+                profile: None,
             },
             AgentSession {
                 id: "muxloomd-terminal-old-2".into(),
@@ -15198,6 +15715,7 @@ mod tests {
                 thread: None,
                 parent: None,
                 used_at: None,
+                profile: None,
             },
         ];
 
@@ -15511,6 +16029,7 @@ mod tests {
                 thread: None,
                 parent: None,
                 used_at: None,
+                profile: None,
             },
             AgentSession {
                 id: "muxloomd-claude-background".into(),
@@ -15530,6 +16049,7 @@ mod tests {
                 thread: None,
                 parent: None,
                 used_at: None,
+                profile: None,
             },
         ];
         app.pending_activity_refreshes.insert("local".into());
@@ -15585,6 +16105,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         }
     }
 
@@ -15637,6 +16158,7 @@ mod tests {
             thread: None,
             parent: parent.map(Into::into),
             used_at: None,
+            profile: None,
         }
     }
 
@@ -15946,6 +16468,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
 
         app.refresh_daemon_activity();
@@ -15983,6 +16506,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at,
+            profile: None,
         };
         // /alpha sorts first by name and holds the newest session, but nobody
         // has typed into it since; /zeta was used a minute ago.
@@ -16052,6 +16576,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("ad-codex-old".into());
         app.selected_target = 1;
@@ -16436,6 +16961,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloomd-terminal-short".into());
         app.terminal_session_id = Some("muxloomd-terminal-short".into());
@@ -16651,6 +17177,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.select_session("muxloomd-claude-next".into());
         assert!(
@@ -18010,6 +18537,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloomd-claude-long-history".into());
         app.terminal_session_id = Some("muxloomd-claude-long-history".into());
@@ -18156,6 +18684,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.sessions.push(AgentSession {
             id: "muxloom-terminal-dead".into(),
@@ -18175,6 +18704,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         assert!(app.visible_sessions().is_empty());
         assert_eq!(app.archived_count(), 1);
@@ -18239,6 +18769,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloom-codex-dead".into());
         app.focus = Focus::Agents;
@@ -18365,6 +18896,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloomd-claude-dead".into());
         app.focus = Focus::Agents;
@@ -18431,6 +18963,8 @@ mod tests {
                 label: "resume me".into(),
                 temporary: false,
                 field: LaunchField::Kind,
+                profile: None,
+                profiles: Vec::new(),
             },
             resume_id: "thread-id".into(),
             summary: "the conversation".into(),
@@ -18530,6 +19064,7 @@ mod tests {
             thread: Some("a-month-ago".into()),
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some(record.into());
         app.focus = Focus::Agents;
@@ -18736,6 +19271,7 @@ mod tests {
             thread: Some("4797f4e5".into()),
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some(record.into());
         app.focus = Focus::Agents;
@@ -18887,6 +19423,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
 
         app.handle_worker_event(Event::Launched {
@@ -18937,6 +19474,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.handle_worker_event(Event::Launched {
             target_id: "local".into(),
@@ -18989,6 +19527,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloom-codex-live".into());
         app.focus = Focus::Agents;
@@ -19085,6 +19624,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloom-codex-files".into());
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
@@ -20031,6 +20571,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloom-codex-modal".into());
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
@@ -20104,6 +20645,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloom-codex-nav".into());
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
@@ -21274,6 +21816,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         for failure in 1..=2 {
             app.handle_worker_event(Event::Scanned {
@@ -21398,6 +21941,8 @@ mod tests {
                     label: String::new(),
                     temporary: false,
                     field: LaunchField::Path,
+                    profile: None,
+                    profiles: Vec::new(),
                 },
                 path: "/tmp/project".into(),
                 directories: vec!["src".into()],
@@ -21457,6 +22002,8 @@ mod tests {
                 label: String::new(),
                 temporary: false,
                 field: LaunchField::Path,
+                profile: None,
+                profiles: Vec::new(),
             },
             candidates: Vec::new(),
             selected: 0,
@@ -21504,6 +22051,8 @@ mod tests {
             label: String::new(),
             temporary: false,
             field: LaunchField::Path,
+            profile: None,
+            profiles: Vec::new(),
         }));
 
         app.handle_paste("/tmp/project with spaces\r\n".into());
@@ -21537,6 +22086,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         }
     }
 
@@ -21727,6 +22277,7 @@ mod tests {
                     thread: None,
                     parent: None,
                     used_at: None,
+                    profile: None,
                 }],
             )),
         });
@@ -21795,6 +22346,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloomd-codex-current".into());
         app.focus = Focus::Agents;
@@ -21876,6 +22428,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloomd-temporal-codex-test".into());
         app.request_history();
@@ -21946,6 +22499,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloomd-claude-forward".into());
         app.focus = Focus::Agents;
@@ -22082,6 +22636,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         };
         app.sessions = vec![
             session("worker", "/work/Terminal"),
@@ -22156,6 +22711,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         };
         app.sessions = vec![session("far", "gpu"), session("near", "local")];
         app.select_machine_row(MachineRow::Moderators);
@@ -22646,6 +23202,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         };
         app.sessions.push(session(""));
 
@@ -22799,6 +23356,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         };
         app.sessions = vec![
             session("local-a", "local", 1),
@@ -22841,6 +23399,8 @@ mod tests {
             label: "handoff".into(),
             temporary: false,
             field: LaunchField::Path,
+            profile: None,
+            profiles: Vec::new(),
         };
         let claude = ResumeCandidate {
             id: "claude-thread".into(),
@@ -23280,6 +23840,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         }
     }
 
@@ -23776,6 +24337,7 @@ mod tests {
                     thread: None,
                     parent: None,
                     used_at: None,
+                    profile: None,
                 }],
             )),
         });
@@ -24749,6 +25311,8 @@ mod tests {
             label: "work".into(),
             temporary: false,
             field: LaunchField::Kind,
+            profile: None,
+            profiles: Vec::new(),
         };
         app.modal = Some(Modal::Resume(ResumeForm {
             launch,

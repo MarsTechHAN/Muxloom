@@ -295,6 +295,7 @@ Idle。tmux 托管的会话用同样的办法读
 | `n` / `Ctrl-n` | 在当前机器进入 New/Resume 流程 |
 | `t`（Agents） | 选择一个 Runtime，在专属临时目录启动无历史的 Temporal Chat，可选填别名 |
 | `p`（Agents） | 为所选机器设置本地端口转发 |
+| `u` | 所选机器的 Agy Profile：新建、删除、设为默认，或把选中的运行中 Agy 会话迁移过去 |
 | `Enter` | 打开 Terminal 或确认表单 |
 | `x` | Live Agent 归档；Temporal Chat 直接销毁；Archived Agent 永久删除。它起的子 Agent 一并关闭，光标上移一格而不是跳回顶部 |
 | Agents 中按 `e` | 重命名选中的 Agent。名字写进会话记录——也就是 Agent 自己调用 `set_head_name` 写的那一处——所以每个 Dashboard、聊天卡片和公告板署名读到的都是它 |
@@ -752,6 +753,20 @@ Agent 退出或第一次按 `x` 后进入 Archived，仍可查看和搜索。打
 会话，留空则统一叫 Temporal Chat。该会话不写 Muxloom ANSI History，也不进入搜索或备份；
 Codex 还会用单次配置关闭 Transcript 持久化。按 `x` 会直接停止并删除，不进入 Archived。
 临时会话永远排在会话列表最顶端、所有文件夹之上——几秒前刚开的草稿窗口就是你要找的那个。
+
+**Agy Profile** 让同一台机器用多个账号运行 Agy。一个 Profile 就是 Agy 会话启动时使用的一个独立
+Home 目录：`default` 是你自己的 Home，其余 Profile 位于 `<muxloomd 状态目录>/profiles/<名称>`。
+Profile Home 镜像真实 Home——每个条目都是指回原处的符号链接，git、ssh、工具链和 `~/.local/bin`
+照常可用——唯独 `~/.gemini/antigravity-cli` 属于该 Profile 自己，里面是它的登录、设置和会话；
+`~/.gemini/config`（MCP 注册与 Skills）保持共享。新 Profile 会复制一份 Agy 设置，但绝不复制凭据；
+在其中启动一个 Agy 会话即可登录。按 `u` 打开所选机器的 Profile 面板：`n` 新建，`a`（或 `Enter`）
+把高亮的 Profile 设为新 Agy 会话的默认，连按两次 `d` 删除一个没有运行中会话使用的 Profile。
+如果在运行中的 Agy 会话上打开，`Enter` 会把该会话迁移到高亮的 Profile：只停下它本身（子 Agent
+继续运行），随即在原条目上回来，在新 Home 中恢复同一段对话。启动表单在 Agy 下多一行 Profile
+（`auto` 表示机器的默认 Profile），恢复归档的确认框用 `Left`/`Right` 选择在另一个 Profile 中恢复。会话从最近写过
+它的那个 Profile 复制过去——会话库、brain 目录、annotation 以及 `history.jsonl` 中对应的行——所以来回
+切换不会打开过期副本，恢复列表也会列出该目录在所有 Profile 中的会话。Agent 启动 Agy 子 Agent 时
+默认沿用自己的 Profile，`launch_session` 可用 `profile` 指定其他 Profile。
 
 在 Agents by folder 按 `p` 可把所选机器上的服务转发到 Controller 的 Loopback。填写远端
 Host/Port 与本地 Port（`0` 表示自动分配），之后访问 `127.0.0.1:LOCAL_PORT`。Linux companion

@@ -143,6 +143,31 @@ persistence disabled. `x` destroys it instead of archiving it. They
 sit at the very top of the session list, above every folder, because a scratch
 chat you opened seconds ago is the one you are looking for.
 
+**Agy profiles** let one machine run Agy under more than one account. A
+profile is a home directory of its own that an Agy session is started in:
+`default` is your real home, and every other profile lives under
+`<muxloomd state>/profiles/<name>`. A profile home mirrors the real one — every
+entry is a symbolic link back to it, so git, ssh, toolchains and `~/.local/bin`
+behave as usual — except `~/.gemini/antigravity-cli`, which holds that
+profile's sign-in, settings and conversations. `~/.gemini/config` (the MCP
+registration and skills) stays shared. A new profile starts with a copy of your
+Agy settings but never your credentials; launch an Agy session in it to sign
+in. Press `u` to open the selected machine's profiles: `n` creates one, `a`
+(or `Enter`) makes the highlighted one active for new Agy sessions, and `d`
+twice deletes one no live session is using. Opened over a running Agy session,
+`Enter` moves that session into the highlighted profile instead: it is put down
+alone, its subagents left running, and comes straight back on its own entry,
+resuming its conversation in the new home. The launch form shows a Profile row
+for Agy (`auto` means the machine's active profile), and the archived-resume
+confirmation takes `Left`/`Right` to bring a conversation back in another
+profile.
+Whichever profile wrote to a conversation last is the one its copy comes from —
+the conversation store, its brain folder, its annotation, and its
+`history.jsonl` lines — so switching back and forth never reopens a stale copy,
+and the resume picker lists a folder's conversations from every profile. An
+agent that starts an Agy subagent hands it its own profile unless
+`launch_session` names another with `profile`.
+
 Press `p` in Agents by folder to forward a service on the selected machine to
 controller loopback. Set the remote host/port and local port (`0` allocates one),
 then use `127.0.0.1:LOCAL_PORT`. Linux companions detect non-privileged listening
@@ -509,6 +534,7 @@ the full categorized help inside the TUI.
 | `n`, `Ctrl-n` | Start the New/Resume flow on the selected target |
 | `t` in Agents | Choose a runtime for a no-history Temporal Chat, and optionally name it |
 | `p` in Agents | Configure local port forwarding for the selected machine |
+| `u` | Agy profiles of the selected machine: create, delete, make active, or move the selected running Agy session into one |
 | `Enter` | Open the selected terminal or confirm the current form |
 | `x` | Archive a live agent; directly destroy a Temporal Chat; delete an archived agent. The subagents it started go with it, and the cursor steps up one row rather than back to the top |
 | `e` in Agents | Rename the selected agent. The name is written to its session's record — the same one an agent's own `set_head_name` writes — so every dashboard, chat card and board signature reads it |

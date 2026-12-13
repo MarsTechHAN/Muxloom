@@ -4071,6 +4071,7 @@ impl<'a> Desk<'a> {
             initial_prompt,
             parent: None,
             powers: None,
+            profile: None,
         };
         let command = self.config.command_for(&target.id, kind);
         let environment = self.config.environment_for(&target.id).unwrap_or_default();

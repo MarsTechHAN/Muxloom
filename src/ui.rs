@@ -2465,6 +2465,7 @@ fn draw_approval_modal(frame: &mut Frame<'_>, prompt: &ApprovalPrompt, outer: Re
 fn draw_modal(frame: &mut Frame<'_>, modal: &mut Modal, outer: Rect, kinds: &[AgentKind]) {
     match modal {
         Modal::Launch(form) => draw_launch_modal(frame, form, outer, kinds),
+        Modal::Profiles(form) => draw_profiles_modal(frame, form, outer),
         Modal::Temporal(form) => draw_temporal_modal(frame, form, outer, kinds),
         Modal::Moderator(form) => draw_moderator_modal(frame, form, outer, kinds),
         Modal::PortForward(form) => draw_port_forward_modal(frame, form, outer),
@@ -2528,8 +2529,18 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &mut Modal, outer: Rect, kinds: &[Ag
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
                 Line::styled(format!("in {}", launch.path), Style::default().fg(MUTED)),
-                Line::raw(""),
             ];
+            if launch.kind == AgentKind::Agy {
+                text.push(Line::from(vec![
+                    Span::styled("profile ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        profile_choice(launch),
+                        Style::default().fg(AGY).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("   Left/Right", Style::default().fg(MUTED)),
+                ]));
+            }
+            text.push(Line::raw(""));
             if in_place {
                 text.extend([
                     Line::styled(
@@ -4226,6 +4237,10 @@ fn draw_help_modal(frame: &mut Frame<'_>, form: &mut HelpForm, outer: Rect) {
         help_row("Tab", "Move between launch fields"),
         help_row("Enter on path", "Open the local or remote folder picker"),
         help_row("Enter in picker", "Confirm folder; choose New or Resume"),
+        help_row(
+            "u",
+            "Agy profiles: create, make active, or move the selected session",
+        ),
         Line::raw(""),
         help_header("Sessions"),
         help_row(
@@ -5578,7 +5593,7 @@ fn draw_launch_modal_compact(
 ) {
     const FIELDS: usize = 3;
     let focused = match form.field {
-        LaunchField::Kind => 0usize,
+        LaunchField::Kind | LaunchField::Profile => 0usize,
         LaunchField::Path => 1,
         LaunchField::Label => 2,
     };
@@ -5592,9 +5607,17 @@ fn draw_launch_modal_compact(
         let row = Rect::new(content.x, content.y + offset as u16, content.width, 1);
         let (prefix, value, focused_field) = match index {
             0 => {
+                // One row for both choices: the profile takes it while it is
+                // the one being chosen.
+                let line = match form.field {
+                    LaunchField::Profile => profile_line(form),
+                    _ => kind_line(kinds, form.kind),
+                };
                 frame.render_widget(
-                    Paragraph::new(kind_line(kinds, form.kind))
-                        .style(field_style(form.field == LaunchField::Kind)),
+                    Paragraph::new(line).style(field_style(matches!(
+                        form.field,
+                        LaunchField::Kind | LaunchField::Profile
+                    ))),
                     row,
                 );
                 continue;
@@ -5665,8 +5688,16 @@ fn draw_launch_modal(frame: &mut Frame<'_>, form: &LaunchForm, outer: Rect, kind
     frame.render_widget(
         Paragraph::new(kind_line(kinds, form.kind))
             .style(field_style(form.field == LaunchField::Kind)),
-        rows[1],
+        Rect::new(rows[1].x, rows[1].y, rows[1].width, 1),
     );
+    // Agy alone has profiles; its row sits under the runtimes.
+    if form.kind == AgentKind::Agy && rows[1].height > 1 {
+        frame.render_widget(
+            Paragraph::new(profile_line(form))
+                .style(field_style(form.field == LaunchField::Profile)),
+            Rect::new(rows[1].x, rows[1].y + 1, rows[1].width, 1),
+        );
+    }
     frame.render_widget(
         Paragraph::new("Working directory - Enter to browse"),
         rows[2],
@@ -5699,12 +5730,138 @@ fn draw_launch_modal(frame: &mut Frame<'_>, form: &LaunchForm, outer: Rect, kind
     let (text, row) = match form.field {
         LaunchField::Path => (&form.path, rows[3]),
         LaunchField::Label => (&form.label, rows[5]),
-        LaunchField::Kind => return,
+        LaunchField::Kind | LaunchField::Profile => return,
     };
     let x = row.x.saturating_add(
         UnicodeWidthStr::width(text.as_str()).min(row.width.saturating_sub(1) as usize) as u16,
     );
     frame.set_cursor_position((x, row.y));
+}
+
+/// What the launch form's profile is set to, in words.
+fn profile_choice(form: &LaunchForm) -> String {
+    let info = |name: &str| form.profiles.iter().find(|profile| profile.name == name);
+    match form.profile.as_deref() {
+        Some(name) => match info(name) {
+            Some(profile) if !profile.signed_in => format!("{name} (not signed in)"),
+            _ => name.to_string(),
+        },
+        None => match form.profiles.iter().find(|profile| profile.active) {
+            Some(active) => format!("auto ({})", active.name),
+            None => "auto".to_string(),
+        },
+    }
+}
+
+fn profile_line(form: &LaunchForm) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("Profile ", Style::default().fg(MUTED)),
+        Span::styled(
+            format!(" {} ", profile_choice(form)),
+            Style::default().fg(AGY).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  Left/Right", Style::default().fg(MUTED)),
+    ])
+}
+
+/// The profiles panel: one row per profile, the active one marked, and the
+/// keys that act on the highlighted one.
+fn draw_profiles_modal(frame: &mut Frame<'_>, form: &crate::app::ProfilesForm, outer: Rect) {
+    let height = (form.profiles.len() as u16)
+        .saturating_add(9)
+        .min(outer.height);
+    let area = centered_rect(64, height, outer);
+    frame.render_widget(Clear, area);
+    let title = format!(" Agy profiles on {} ", form.target.label);
+    let block = panel(&title, true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = usize::from(inner.width);
+    let mut lines = Vec::new();
+    lines.push(Line::styled(
+        match &form.session {
+            Some(switch) => truncate(
+                &format!(
+                    "Move '{}' (now in {}) — its conversation comes along",
+                    switch.label,
+                    crate::profiles::display(switch.profile.as_deref())
+                ),
+                width,
+            ),
+            None => "New Agy sessions start in the active profile".to_string(),
+        },
+        Style::default().fg(MUTED),
+    ));
+    lines.push(Line::raw(""));
+    if form.loading && form.profiles.is_empty() {
+        lines.push(Line::styled(
+            "Asking the machine...",
+            Style::default().fg(MUTED),
+        ));
+    }
+    for (index, profile) in form.profiles.iter().enumerate() {
+        let selected = index == form.selected;
+        let current = form.session.as_ref().is_some_and(|switch| {
+            crate::profiles::display(switch.profile.as_deref()) == profile.name
+        });
+        let mut spans = vec![
+            Span::styled(
+                if selected { "> " } else { "  " },
+                Style::default().fg(ACCENT),
+            ),
+            Span::styled(
+                profile.name.clone(),
+                if selected {
+                    Style::default().fg(AGY).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ];
+        if profile.active {
+            spans.push(Span::styled("  active", Style::default().fg(Color::Green)));
+        }
+        if current {
+            spans.push(Span::styled("  current", Style::default().fg(ACCENT)));
+        }
+        if !profile.signed_in {
+            spans.push(Span::styled("  not signed in", Style::default().fg(MUTED)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::raw(""));
+    if let Some(name) = &form.creating {
+        lines.push(Line::from(vec![
+            Span::styled("New profile: ", Style::default().fg(MUTED)),
+            Span::styled(name.clone(), field_style(true)),
+        ]));
+        lines.push(Line::styled(
+            "Enter create    Esc cancel",
+            Style::default().fg(MUTED),
+        ));
+    } else if form.confirm_delete {
+        lines.push(Line::styled(
+            "Press d again to delete this profile, its account and its conversations",
+            Style::default().fg(Color::Red),
+        ));
+    } else if let Some(error) = &form.error {
+        lines.push(Line::styled(
+            truncate(error, width),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    lines.push(Line::styled(
+        if form.session.is_some() {
+            "Enter move here   a make active   n new   d delete   Esc close"
+        } else {
+            "Enter/a make active   n new   d delete   Esc close"
+        },
+        Style::default().fg(MUTED),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_temporal_modal(
@@ -7010,6 +7167,7 @@ mod tests {
                 thread: None,
                 parent: None,
                 used_at: None,
+                profile: None,
             });
             app.selected_session_id = Some("ad-codex-1-1-1".into());
 
@@ -7202,6 +7360,7 @@ mod tests {
                 thread: None,
                 parent: None,
                 used_at: None,
+                profile: None,
             });
         }
         app.targets[0].probe.set(AgentKind::Codex, true);
@@ -7307,6 +7466,7 @@ mod tests {
             thread: None,
             parent: parent.map(Into::into),
             used_at: None,
+            profile: None,
         };
         app.sessions = vec![
             session("lead", "/work/project", None, 30),
@@ -7406,6 +7566,7 @@ mod tests {
             thread: None,
             parent: parent.map(Into::into),
             used_at: None,
+            profile: None,
         };
         app.sessions = vec![
             session("lead", None),
@@ -7539,6 +7700,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloomd-temporal-codex-waiting".into());
 
@@ -7603,6 +7765,7 @@ mod tests {
                     thread: None,
                     parent: None,
                     used_at: None,
+                    profile: None,
                 });
             }
         }
@@ -7822,6 +7985,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         app.selected_session_id = Some("muxloomd-terminal-short".into());
         app.terminal_session_id = Some("muxloomd-terminal-short".into());
@@ -8299,6 +8463,7 @@ mod tests {
             thread: None,
             parent: None,
             used_at: None,
+            profile: None,
         });
         let backend = TestBackend::new(150, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -8382,6 +8547,8 @@ mod tests {
                 label: String::new(),
                 temporary: false,
                 field: LaunchField::Path,
+                profile: None,
+                profiles: Vec::new(),
             },
             path: "/work".into(),
             directories: vec!["src".into(), "tests".into()],
@@ -8418,6 +8585,8 @@ mod tests {
                 label: String::new(),
                 temporary: false,
                 field: LaunchField::Path,
+                profile: None,
+                profiles: Vec::new(),
             },
             candidates: vec![crate::model::ResumeCandidate {
                 id: "resume-id".into(),

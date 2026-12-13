@@ -1066,7 +1066,11 @@ impl BridgeConnection {
         powers: Option<crate::model::Powers>,
         initial_prompt: Option<String>,
         first_prompt: Option<String>,
+        profile: Option<String>,
     ) -> Result<DaemonSession> {
+        if profile.is_some() {
+            self.require_capability(crate::profiles::CAPABILITY)?;
+        }
         match self
             .request(DaemonRequest::Launch {
                 session_id,
@@ -1084,6 +1088,7 @@ impl BridgeConnection {
                 powers,
                 initial_prompt,
                 first_prompt,
+                profile,
             })?
             .response
         {
@@ -1093,7 +1098,30 @@ impl BridgeConnection {
     }
 
     pub fn archive(&self, session_id: String) -> Result<()> {
-        self.expect_ack(DaemonRequest::Archive { session_id })
+        self.expect_ack(DaemonRequest::Archive {
+            session_id,
+            keep_fleet: false,
+        })
+    }
+
+    /// Put one session down and leave what it started running, because it is
+    /// coming straight back on its own number.
+    pub fn archive_alone(&self, session_id: String) -> Result<()> {
+        self.require_capability(crate::profiles::CAPABILITY)?;
+        self.expect_ack(DaemonRequest::Archive {
+            session_id,
+            keep_fleet: true,
+        })
+    }
+
+    /// Ask for, or change, the machine's Agy profiles; every answer is the
+    /// list as it stands afterwards.
+    pub fn profiles(&self, request: DaemonRequest) -> Result<Vec<crate::profiles::ProfileInfo>> {
+        self.require_capability(crate::profiles::CAPABILITY)?;
+        match self.request(request)?.response {
+            DaemonResponse::Profiles { profiles } => Ok(profiles),
+            response => bail!("unexpected profile response: {response:?}"),
+        }
     }
 
     /// Name a session on its own record, which is the one every reader of it
@@ -3307,6 +3335,7 @@ impl BridgePool {
         powers: Option<crate::model::Powers>,
         initial_prompt: Option<String>,
         first_prompt: Option<String>,
+        profile: Option<String>,
     ) -> Result<DaemonSession> {
         let connection = self.connection_for_target(target)?;
         let error = match connection.launch(
@@ -3323,6 +3352,7 @@ impl BridgePool {
             powers.clone(),
             initial_prompt.clone(),
             first_prompt.clone(),
+            profile.clone(),
         ) {
             Ok(session) => return Ok(session),
             Err(error) => error,
@@ -3388,6 +3418,7 @@ impl BridgePool {
             powers,
             initial_prompt,
             first_prompt,
+            profile,
         ) {
             Ok(session) => return Ok(session),
             Err(error) => error,
@@ -3404,6 +3435,19 @@ impl BridgePool {
 
     pub fn archive(&self, target: &Target, session_id: String) -> Result<()> {
         self.connection_for_target(target)?.archive(session_id)
+    }
+
+    pub fn archive_alone(&self, target: &Target, session_id: String) -> Result<()> {
+        self.connection_for_target(target)?
+            .archive_alone(session_id)
+    }
+
+    pub fn profiles(
+        &self,
+        target: &Target,
+        request: DaemonRequest,
+    ) -> Result<Vec<crate::profiles::ProfileInfo>> {
+        self.connection_for_target(target)?.profiles(request)
     }
 
     pub fn set_label(&self, target: &Target, session_id: String, label: String) -> Result<()> {
