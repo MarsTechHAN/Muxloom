@@ -578,8 +578,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    // Profiles are made of symbolic links, which only unix offers here.
-    #[cfg(unix)]
     fn scratch(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "muxloom-profiles-{label}-{}-{}",
