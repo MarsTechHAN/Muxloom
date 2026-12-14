@@ -17,7 +17,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::{
     activity::{Activity, Status, agent_status_on_screen},
     channel::ChannelKind,
-    config::{Config, State},
+    config::{CommandConfig, Config, State},
     debug,
     media::{MediaFrame, MediaPlayback, MediaUpdate},
     model::{
@@ -855,6 +855,9 @@ pub enum Modal {
         /// person has typed into it.
         summary: String,
         remove_archive: bool,
+        /// Archived/dead non-terminal subagents descending from this session
+        /// that will be revived alongside it.
+        subagent_count: usize,
     },
     ConfirmHistoryReference {
         form: ResumeForm,
@@ -2915,6 +2918,8 @@ impl App {
                     command,
                     environment,
                     remove_archive_session_id,
+                    resume_subagents: false,
+                    subagent_commands: HashMap::new(),
                 })
                 .is_ok()
             {
@@ -5454,6 +5459,46 @@ impl App {
             .any(|s| s.target_id == target_id && s.id == session_id && s.parent.is_some())
     }
 
+    /// Archived/dead non-terminal, non-temporary sessions descending from
+    /// `root_id` on `target_id` that will be revived alongside it.
+    fn archived_descendant_count(&self, target_id: &str, root_id: &str) -> usize {
+        let mut visited = HashSet::new();
+        visited.insert(root_id.to_string());
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(root_id.to_string());
+        let mut count = 0usize;
+        while let Some(parent_id) = queue.pop_front() {
+            for session in &self.sessions {
+                if session.target_id == target_id
+                    && session.parent.as_deref() == Some(parent_id.as_str())
+                    && visited.insert(session.id.clone())
+                {
+                    if session.dead
+                        && session.kind != AgentKind::Terminal
+                        && !is_temporary_session_id(&session.id)
+                    {
+                        count += 1;
+                    }
+                    queue.push_back(session.id.clone());
+                }
+            }
+        }
+        count
+    }
+
+    fn resumable_commands_for(&self, target_id: &str) -> HashMap<AgentKind, CommandConfig> {
+        [
+            AgentKind::Codex,
+            AgentKind::Claude,
+            AgentKind::OpenCode,
+            AgentKind::Pi,
+            AgentKind::Agy,
+        ]
+        .into_iter()
+        .map(|kind| (kind, self.config.command_for(target_id, kind).clone()))
+        .collect()
+    }
+
     /// Open the profiles panel for the highlighted session's machine. Over a
     /// running root Agy session, Enter moves that session and all its live Agy
     /// subagents together; subagents cannot be switched independently.
@@ -5815,7 +5860,10 @@ impl App {
             label: session.label.clone(),
             temporary: false,
             field: LaunchField::Kind,
-            profile: (session.kind == AgentKind::Agy)
+            // Subagents always follow their live Agy ancestor's profile on the
+            // daemon; passing a stale recorded profile would be refused if the
+            // main agent moved profiles while the subagent was archived.
+            profile: (session.kind == AgentKind::Agy && session.parent.is_none())
                 .then(|| crate::profiles::display(session.profile.as_deref()).to_string()),
             profiles: self.profiles.get(&target.id).cloned().unwrap_or_default(),
         };
@@ -7214,6 +7262,14 @@ impl App {
                             // only a legacy tmux session's.
                             let in_place = is_daemon_session_id(&pending.source_session_id);
                             if let Some(candidate) = chosen {
+                                let subagent_count = if in_place {
+                                    self.archived_descendant_count(
+                                        &target_id,
+                                        &pending.source_session_id,
+                                    )
+                                } else {
+                                    0
+                                };
                                 self.modal = Some(Modal::ConfirmArchivedResume {
                                     source_session_id: pending.source_session_id,
                                     launch: pending.launch,
@@ -7221,6 +7277,7 @@ impl App {
                                     summary: candidate.summary().to_string(),
                                     remove_archive: !in_place
                                         && self.state.remove_archive_after_resume,
+                                    subagent_count,
                                 });
                             } else if let Some(thread) = pending.thread.clone()
                                 && self.restore_archived_conversation(&pending, &thread)
@@ -13124,6 +13181,7 @@ impl App {
                 resume_id,
                 summary,
                 mut remove_archive,
+                subagent_count,
             } => match key.code {
                 // Another profile to bring the conversation back in, picked
                 // the way the launch form picks one; the daemon copies it
@@ -13145,6 +13203,7 @@ impl App {
                         resume_id,
                         summary,
                         remove_archive,
+                        subagent_count,
                     });
                 }
                 // A daemon record has no superseded archive to remove - it
@@ -13159,6 +13218,7 @@ impl App {
                         resume_id,
                         summary,
                         remove_archive,
+                        subagent_count,
                     });
                 }
                 KeyCode::Char('y') | KeyCode::Enter => {
@@ -13185,6 +13245,7 @@ impl App {
                         resume_id,
                         summary,
                         remove_archive,
+                        subagent_count,
                     });
                 }
             },
@@ -13688,6 +13749,13 @@ impl App {
             .last_launch_kinds
             .insert(form.target.id.clone(), form.kind);
         self.persist_state();
+        let target_id = form.target.id.clone();
+        let resume_subagents = revive.is_some() || resume_id.is_some();
+        let subagent_commands = if resume_subagents {
+            self.resumable_commands_for(&target_id)
+        } else {
+            HashMap::new()
+        };
         let request = LaunchRequest {
             target: form.target,
             kind: form.kind,
@@ -13713,6 +13781,8 @@ impl App {
                 command,
                 environment,
                 remove_archive_session_id,
+                resume_subagents,
+                subagent_commands,
             })
             .is_ok()
         {
@@ -19801,6 +19871,7 @@ mod tests {
             resume_id: "thread-id".into(),
             summary: "the conversation".into(),
             remove_archive: true,
+            subagent_count: 0,
         });
 
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
@@ -26165,5 +26236,196 @@ mod tests {
             app.modal.is_none(),
             "Esc in archived-session Resume modal should close instead of opening Launch"
         );
+    }
+
+    #[test]
+    fn resuming_archived_main_agent_counts_subagents_and_sets_resume_subagents() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<Request>();
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+        let worker = Worker {
+            requests: request_tx,
+            events: event_rx,
+            bridges: crate::bridge::BridgePool::default(),
+        };
+        let state_path = std::env::temp_dir().join(format!(
+            "muxloom-resume-subagents-state-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = App::new(
+            Config::default(),
+            PathBuf::from("/tmp/config.toml"),
+            State {
+                show_archived: true,
+                ..State::default()
+            },
+            state_path.clone(),
+            vec![Target::local()],
+            worker,
+        );
+        app.targets[0].probe.set(AgentKind::Agy, true);
+        let main_id = "muxloomd-agy-1700000000-1-0";
+        let sub1_id = "muxloomd-agy-1700000001-1-1";
+        let sub2_id = "muxloomd-claude-1700000002-1-2";
+        let grand_id = "muxloomd-codex-1700000003-1-3";
+        let term_id = "muxloomd-terminal-1700000004-1-4";
+        let make =
+            |id: &str, kind: AgentKind, parent: Option<&str>, profile: Option<&str>| AgentSession {
+                id: id.into(),
+                target_id: "local".into(),
+                kind,
+                path: "/work/project".into(),
+                label: id.into(),
+                created_at: 100,
+                archived_at: Some(200),
+                dead: true,
+                pid: None,
+                working: false,
+                needs_attention: false,
+                attention_reason: None,
+                recap: None,
+                title: None,
+                thread: Some("thread-main".into()),
+                parent: parent.map(Into::into),
+                used_at: Some(150),
+                profile: profile.map(Into::into),
+            };
+        app.sessions = vec![
+            make(main_id, AgentKind::Agy, None, Some("xinyi")),
+            make(sub1_id, AgentKind::Agy, Some(main_id), Some("alice")),
+            make(sub2_id, AgentKind::Claude, Some(main_id), None),
+            make(grand_id, AgentKind::Codex, Some(sub2_id), None),
+            make(term_id, AgentKind::Terminal, Some(main_id), None),
+        ];
+        app.focus = Focus::Agents;
+        app.selected_session_id = Some(main_id.into());
+
+        // Enter on archived main agent triggers ScanResumes (plus ListProfiles for Agy).
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut saw_scan = false;
+        while let Ok(req) = request_rx.try_recv() {
+            if matches!(req, Request::ScanResumes { .. }) {
+                saw_scan = true;
+            }
+        }
+        assert!(saw_scan, "expected ScanResumes request");
+
+        app.handle_worker_event(Event::ResumesScanned {
+            target_id: "local".into(),
+            kind: AgentKind::Agy,
+            path: "/work/project".into(),
+            warning: None,
+            result: Ok(vec![ResumeCandidate {
+                id: "thread-main".into(),
+                kind: AgentKind::Agy,
+                source_path: "/tmp/thread-main".into(),
+                recap: Some("Main task".into()),
+                first_message: None,
+                last_message: None,
+                updated_at: "2026-12-14T00:00:00Z".into(),
+            }]),
+        });
+
+        // ConfirmArchivedResume reports 3 resumable descendants (sub1 + sub2 + grand, excluding terminal).
+        assert!(
+            matches!(
+                app.modal,
+                Some(Modal::ConfirmArchivedResume {
+                    subagent_count: 3,
+                    ref launch,
+                    ..
+                }) if launch.profile.as_deref() == Some("xinyi")
+            ),
+            "unexpected modal: {:?}",
+            app.modal
+        );
+
+        // Confirming dispatches Request::Launch with resume_subagents=true and per-kind commands.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match receive_request(&request_rx) {
+            Request::Launch {
+                request,
+                resume_subagents,
+                subagent_commands,
+                ..
+            } => {
+                assert_eq!(request.revive.as_deref(), Some(main_id));
+                assert!(resume_subagents, "archived resume must cascade subagents");
+                assert!(subagent_commands.contains_key(&AgentKind::Agy));
+                assert!(subagent_commands.contains_key(&AgentKind::Claude));
+                assert!(subagent_commands.contains_key(&AgentKind::Codex));
+            }
+            other => panic!("expected Request::Launch, got {other:?}"),
+        }
+
+        // Resuming an archived Agy subagent leaves `launch.profile == None` so
+        // the daemon inherits the live Agy parent's profile instead of refusing.
+        app.selected_session_id = Some(sub1_id.into());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        while request_rx.try_recv().is_ok() {}
+        assert_eq!(
+            app.pending_archived_resume
+                .as_ref()
+                .and_then(|p| p.launch.profile.as_deref()),
+            None,
+            "archived Agy subagent must not pin its stale recorded profile"
+        );
+
+        // Fresh launch and forced-update resumes must set resume_subagents=false.
+        let fresh_form = LaunchForm {
+            target: Target::local(),
+            kind: AgentKind::Agy,
+            path: "/work/project".into(),
+            label: "fresh".into(),
+            temporary: false,
+            field: LaunchField::Kind,
+            profile: None,
+            profiles: Vec::new(),
+        };
+        app.submit_launch(fresh_form, None, None, None, None);
+        match receive_request(&request_rx) {
+            Request::Launch {
+                resume_subagents,
+                subagent_commands,
+                ..
+            } => {
+                assert!(!resume_subagents, "fresh launch must not scan subagents");
+                assert!(subagent_commands.is_empty());
+            }
+            other => panic!("expected Request::Launch, got {other:?}"),
+        }
+
+        app.dispatch_forced_resumes(
+            &Target::local(),
+            vec![(
+                PendingResume {
+                    session_id: main_id.into(),
+                    kind: AgentKind::Agy,
+                    path: "/work/project".into(),
+                    label: "main".into(),
+                    thread: Some("thread-main".into()),
+                },
+                Some("thread-main".into()),
+            )],
+        );
+        match receive_request(&request_rx) {
+            Request::Launch {
+                resume_subagents,
+                subagent_commands,
+                ..
+            } => {
+                assert!(
+                    !resume_subagents,
+                    "forced update dispatches each previously-live session itself"
+                );
+                assert!(subagent_commands.is_empty());
+            }
+            other => panic!("expected Request::Launch, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(state_path);
     }
 }

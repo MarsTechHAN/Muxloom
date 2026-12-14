@@ -107,6 +107,13 @@ pub enum Request {
         command: CommandConfig,
         environment: Vec<(String, String)>,
         remove_archive_session_id: Option<String>,
+        /// Also revive archived/dead subagents descending from the resumed
+        /// session (true for interactive/UI resumes, false for fresh launches
+        /// and forced-update batch resumes).
+        resume_subagents: bool,
+        /// Per-kind commands for heterogeneous subagent trees when
+        /// `resume_subagents` is true.
+        subagent_commands: HashMap<AgentKind, CommandConfig>,
     },
     Install {
         target: Target,
@@ -886,12 +893,41 @@ impl Worker {
                         command,
                         environment,
                         remove_archive_session_id,
+                        resume_subagents,
+                        subagent_commands,
                     } => {
                         let target_id = request.target.id.clone();
-                        let result = runtime
-                            .launch(&request, &command, &environment)
-                            .map_err(|error| error.to_string());
-                        let notice = runtime.take_bridge_notice(&target_id);
+                        let (result, subagent_note) = if resume_subagents {
+                            match runtime.launch_and_resume_subagents(
+                                &request,
+                                &command,
+                                &environment,
+                                |kind| {
+                                    subagent_commands
+                                        .get(&kind)
+                                        .cloned()
+                                        .unwrap_or_else(|| command.clone())
+                                },
+                            ) {
+                                Ok(outcome) => {
+                                    (Ok(outcome.session_id), outcome.subagents.status_note())
+                                }
+                                Err(error) => (Err(error.to_string()), None),
+                            }
+                        } else {
+                            (
+                                runtime
+                                    .launch(&request, &command, &environment)
+                                    .map_err(|error| error.to_string()),
+                                None,
+                            )
+                        };
+                        let notice = match (runtime.take_bridge_notice(&target_id), subagent_note) {
+                            (Some(bridge), Some(sub)) => Some(format!("{bridge}; {sub}")),
+                            (Some(bridge), None) => Some(bridge),
+                            (None, Some(sub)) => Some(sub),
+                            (None, None) => None,
+                        };
                         if let Err(error) = &result {
                             debug::log(
                                 "worker",

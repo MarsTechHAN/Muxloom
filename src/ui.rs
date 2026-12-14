@@ -3120,6 +3120,7 @@ fn draw_modal(
             launch,
             summary,
             remove_archive,
+            subagent_count,
             ..
         } => {
             let area = centered_rect(72, 14, outer);
@@ -3146,22 +3147,35 @@ fn draw_modal(
                 Line::styled(format!("in {}", launch.path), Style::default().fg(MUTED)),
             ];
             if launch.kind == AgentKind::Agy {
-                text.push(Line::from(vec![
-                    Span::styled("profile ", Style::default().fg(MUTED)),
-                    Span::styled(
-                        profile_choice(launch),
-                        Style::default().fg(AGY).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("   Left/Right", Style::default().fg(MUTED)),
-                ]));
+                if launch.profile.is_some() {
+                    text.push(Line::from(vec![
+                        Span::styled("profile ", Style::default().fg(MUTED)),
+                        Span::styled(
+                            profile_choice(launch),
+                            Style::default().fg(AGY).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("   Left/Right", Style::default().fg(MUTED)),
+                    ]));
+                } else {
+                    text.push(Line::styled(
+                        "profile follows main agent",
+                        Style::default().fg(MUTED),
+                    ));
+                }
             }
             text.push(Line::raw(""));
             if in_place {
+                let note = if *subagent_count > 0 {
+                    format!(
+                        "It comes back on its own entry with {} subagent{} resumed alongside it.",
+                        subagent_count,
+                        if *subagent_count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "It comes back on its own entry: history, label and subagents included.".into()
+                };
                 text.extend([
-                    Line::styled(
-                        "It comes back on its own entry: history, label and subagents included.",
-                        Style::default().fg(MUTED),
-                    ),
+                    Line::styled(note, Style::default().fg(MUTED)),
                     Line::raw(""),
                     Line::styled("Enter/y resume    Esc/n cancel", Style::default().fg(MUTED)),
                 ]);

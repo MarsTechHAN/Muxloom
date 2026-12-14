@@ -255,6 +255,7 @@ impl WebBackend {
             }
             "machine.toggle" => self.rpc_machine_toggle(&params),
             "agent.launch" => self.rpc_agent_launch(&params),
+            "agent.resume_subagents" => self.rpc_agent_resume_subagents(&params),
             "agent.resumes" => self.rpc_agent_resumes(&params),
             "agent.archive" => self.rpc_agent_archive(&params),
             "agent.rename" => self.rpc_agent_rename(&params),
@@ -533,13 +534,15 @@ impl WebBackend {
             .filter(|s| !s.is_empty())
             .map(String::from);
 
-        let (command, environment) = {
+        let (command, environment, config) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.config.command_for(&target.id, kind).clone(),
                 guard.config.environment_for(&target.id).unwrap_or_default(),
+                guard.config.clone(),
             )
         };
+        let is_resume = revive.is_some() || resume_id.is_some();
         let request = LaunchRequest {
             target: target.clone(),
             kind,
@@ -553,9 +556,50 @@ impl WebBackend {
             powers: None,
             profile,
         };
-        let session_id = self.runtime.launch(&request, &command, &environment)?;
+        if is_resume {
+            let outcome = self.runtime.launch_and_resume_subagents(
+                &request,
+                &command,
+                &environment,
+                |k| config.command_for(&target.id, k).clone(),
+            )?;
+            let _ = self.refresh_single_target(&target.id);
+            Ok(json!({
+                "session_id": outcome.session_id,
+                "target_id": target.id,
+                "resumed_subagents": outcome.subagents.resumed,
+                "subagent_failures": outcome.subagents.failures,
+            }))
+        } else {
+            let session_id = self.runtime.launch(&request, &command, &environment)?;
+            let _ = self.refresh_single_target(&target.id);
+            Ok(json!({ "session_id": session_id, "target_id": target.id }))
+        }
+    }
+
+    fn rpc_agent_resume_subagents(&self, params: &Value) -> Result<Value> {
+        let target_id = req_str(params, "target")?;
+        let target = self.enabled_target(&target_id)?;
+        let session_id = req_str(params, "session_id")?;
+        let (environment, config) = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.config.environment_for(&target.id).unwrap_or_default(),
+                guard.config.clone(),
+            )
+        };
+        let summary = self
+            .runtime
+            .resume_subagents(&target, &session_id, &environment, |k| {
+                config.command_for(&target.id, k).clone()
+            })?;
         let _ = self.refresh_single_target(&target.id);
-        Ok(json!({ "session_id": session_id, "target_id": target.id }))
+        Ok(json!({
+            "target_id": target.id,
+            "session_id": session_id,
+            "resumed_subagents": summary.resumed,
+            "subagent_failures": summary.failures,
+        }))
     }
 
     fn rpc_agent_resumes(&self, params: &Value) -> Result<Value> {

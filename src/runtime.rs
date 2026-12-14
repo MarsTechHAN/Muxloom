@@ -34,6 +34,57 @@ const SESSION_PREFIX: &str = "muxloom-";
 pub(crate) const DAEMON_SESSION_PREFIX: &str = "muxloomd-";
 const LEGACY_SESSION_PREFIX: &str = "ad-";
 pub(crate) const TEMPORARY_SESSION_MARKER: &str = "temporal-";
+const SUBAGENT_RESUME_MAX_DEPTH: usize = 5;
+const SUBAGENT_RESUME_MAX_SESSIONS: usize = 32;
+
+/// Summary of reviving archived/dead subagents beneath a parent session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentResumeSummary {
+    pub resumed: usize,
+    pub failures: Vec<String>,
+}
+
+impl SubagentResumeSummary {
+    /// Human-readable status note for UI/CLI reporting, or `None` when no
+    /// subagents were touched.
+    pub fn status_note(&self) -> Option<String> {
+        match (self.resumed, self.failures.len()) {
+            (0, 0) => None,
+            (n, 0) => Some(format!(
+                "{n} subagent{} resumed",
+                if n == 1 { "" } else { "s" }
+            )),
+            (0, f) => Some(format!(
+                "{f} subagent{} failed to resume ({})",
+                if f == 1 { "" } else { "s" },
+                self.failures.join("; ")
+            )),
+            (n, f) => Some(format!(
+                "{n} subagent{} resumed; {f} failed ({})",
+                if n == 1 { "" } else { "s" },
+                self.failures.join("; ")
+            )),
+        }
+    }
+}
+
+/// Outcome of launching or resuming a session together with any archived/dead
+/// subagents in its subtree.
+#[derive(Debug, Clone)]
+pub struct LaunchOutcome {
+    pub session_id: String,
+    pub subagents: SubagentResumeSummary,
+}
+
+/// Outcome of `Runtime::resume_session_by_id`, which revives an archived
+/// session plus its subagents, or revives only the archived subagents when the
+/// named parent session is already live.
+#[derive(Debug, Clone)]
+pub struct ResumeSessionReport {
+    pub session_id: String,
+    pub master_was_already_live: bool,
+    pub subagents: SubagentResumeSummary,
+}
 pub const SSH_CONTROL_PERSIST_OPTION: &str = "ControlPersist=600";
 pub const SSH_SERVER_ALIVE_INTERVAL_OPTION: &str = "ServerAliveInterval=15";
 pub const SSH_SERVER_ALIVE_COUNT_OPTION: &str = "ServerAliveCountMax=3";
@@ -806,6 +857,201 @@ impl Runtime {
             ),
         );
         Ok(session_id)
+    }
+
+    /// Revive every archived/dead non-terminal subagent descending from
+    /// `root_id` on `target` in parent-before-child order. Each subagent comes
+    /// back in place on its own session id, directory, label, role, powers, and
+    /// native conversation; Agy subagents inherit their live Agy ancestor's
+    /// profile on the daemon.
+    pub fn resume_subagents(
+        &self,
+        target: &Target,
+        root_id: &str,
+        environment: &[(String, String)],
+        command_for: impl Fn(AgentKind) -> CommandConfig,
+    ) -> Result<SubagentResumeSummary> {
+        if !is_daemon_session_id(root_id) {
+            return Ok(SubagentResumeSummary::default());
+        }
+        let sessions = self.bridges.list_sessions(target)?;
+        let descendants = plan_subagent_resumes(&sessions, root_id);
+        let mut summary = SubagentResumeSummary::default();
+        for child in descendants {
+            let Ok(child_kind) = child.kind.parse::<AgentKind>() else {
+                continue;
+            };
+            let child_name = if child.label.trim().is_empty() {
+                child.id.as_str()
+            } else {
+                child.label.as_str()
+            };
+            let child_command = command_for(child_kind);
+            if child_command.command.trim().is_empty() {
+                summary
+                    .failures
+                    .push(format!("{child_name}: no {child_kind} command configured"));
+                continue;
+            }
+            let child_resume = child
+                .thread
+                .clone()
+                .or_else(|| child.seed.clone())
+                .filter(|id| !id.trim().is_empty());
+            debug::log(
+                "runtime",
+                format!(
+                    "resume subagent target={} session={} parent={:?} kind={} thread={:?}",
+                    target.id, child.id, child.parent, child_kind, child_resume
+                ),
+            );
+            let child_request = LaunchRequest {
+                target: target.clone(),
+                kind: child_kind,
+                path: child.path.clone(),
+                // Empty keeps the record's own label on the daemon.
+                label: String::new(),
+                temporary: false,
+                resume_id: child_resume,
+                revive: Some(child.id.clone()),
+                initial_prompt: None,
+                parent: child.parent.clone(),
+                // None lets the daemon preserve the record's recorded powers.
+                powers: None,
+                // None lets the daemon inherit the live Agy ancestor's profile
+                // or keep the record's own profile.
+                profile: None,
+            };
+            match self.launch(&child_request, &child_command, environment) {
+                Ok(_) => summary.resumed += 1,
+                Err(error) => {
+                    debug::log(
+                        "runtime",
+                        format!(
+                            "subagent resume failed target={} session={}: {error:#}",
+                            target.id, child.id
+                        ),
+                    );
+                    summary.failures.push(format!("{child_name}: {error:#}"));
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Launch or revive a session and, when it is a daemon resume, also revive
+    /// every archived/dead subagent in its subtree in parent-before-child order.
+    pub fn launch_and_resume_subagents(
+        &self,
+        request: &LaunchRequest,
+        command: &CommandConfig,
+        environment: &[(String, String)],
+        command_for: impl Fn(AgentKind) -> CommandConfig,
+    ) -> Result<LaunchOutcome> {
+        let session_id = self.launch(request, command, environment)?;
+        let is_resume = request.revive.is_some() || request.resume_id.is_some();
+        if !is_resume || !is_daemon_session_id(&session_id) {
+            return Ok(LaunchOutcome {
+                session_id,
+                subagents: SubagentResumeSummary::default(),
+            });
+        }
+        let subagents = match self.resume_subagents(
+            &request.target,
+            &session_id,
+            environment,
+            command_for,
+        ) {
+            Ok(summary) => summary,
+            Err(error) => {
+                debug::log(
+                    "runtime",
+                    format!(
+                        "subagent resume listing failed target={} session={session_id}: {error:#}",
+                        request.target.id
+                    ),
+                );
+                SubagentResumeSummary {
+                    resumed: 0,
+                    failures: vec![format!("could not list subagents: {error:#}")],
+                }
+            }
+        };
+        Ok(LaunchOutcome {
+            session_id,
+            subagents,
+        })
+    }
+
+    /// Resume a daemon session by id together with its archived/dead subagent
+    /// subtree. When `session_id` is already live, leaves it running and only
+    /// revives any archived/dead subagents hanging off it.
+    pub fn resume_session_by_id(
+        &self,
+        target: &Target,
+        session_id: &str,
+        environment: &[(String, String)],
+        command_for: impl Fn(AgentKind) -> CommandConfig,
+    ) -> Result<ResumeSessionReport> {
+        validate_session_id(session_id)?;
+        if !is_daemon_session_id(session_id) {
+            bail!("{session_id} is not a muxloomd session id");
+        }
+        let sessions = self.bridges.list_sessions(target)?;
+        let Some(record) = sessions.iter().find(|session| session.id == session_id) else {
+            bail!("no session {session_id} on {}", target.id);
+        };
+        if record.temporary {
+            bail!("{session_id} is a temporary session and cannot be resumed");
+        }
+        if !record.dead && !record.archived {
+            let subagents = self.resume_subagents(target, session_id, environment, command_for)?;
+            return Ok(ResumeSessionReport {
+                session_id: session_id.to_string(),
+                master_was_already_live: true,
+                subagents,
+            });
+        }
+        if let Some(successor) = live_resumed_successor_id(&sessions, record) {
+            bail!(
+                "session {session_id} was already resumed as {successor}, which is still live; \
+                 run `muxloom resume {successor}` to resume its subagents"
+            );
+        }
+        let kind = record
+            .kind
+            .parse::<AgentKind>()
+            .map_err(|error: String| anyhow!(error))?;
+        if kind == AgentKind::Terminal {
+            bail!("terminal session {session_id} cannot be resumed");
+        }
+        let resume_id = record
+            .thread
+            .clone()
+            .or_else(|| record.seed.clone())
+            .filter(|id| !id.trim().is_empty());
+        let request = LaunchRequest {
+            target: target.clone(),
+            kind,
+            path: record.path.clone(),
+            // Empty preserves the record's own label on the daemon.
+            label: String::new(),
+            temporary: false,
+            resume_id,
+            revive: Some(record.id.clone()),
+            initial_prompt: None,
+            parent: record.parent.clone(),
+            powers: None,
+            profile: None,
+        };
+        let command = command_for(kind);
+        let outcome =
+            self.launch_and_resume_subagents(&request, &command, environment, command_for)?;
+        Ok(ResumeSessionReport {
+            session_id: outcome.session_id,
+            master_was_already_live: false,
+            subagents: outcome.subagents,
+        })
     }
 
     fn launch_legacy_tmux(
@@ -6061,6 +6307,102 @@ fn root_ancestor_label(
     }
 }
 
+/// Walk `resumed_to` links to see whether a stopped record already has a live
+/// successor down the chain (bounded and cycle-guarded).
+fn live_resumed_successor_id<'a>(
+    sessions: &'a [DaemonSession],
+    record: &'a DaemonSession,
+) -> Option<&'a str> {
+    let mut visited = HashSet::new();
+    visited.insert(record.id.as_str());
+    let mut current = record.resumed_to.as_deref();
+    for _ in 0..16 {
+        let next_id = current?;
+        if !visited.insert(next_id) {
+            return None;
+        }
+        let next = sessions.iter().find(|session| session.id == next_id)?;
+        if !next.dead && !next.archived {
+            return Some(next.id.as_str());
+        }
+        current = next.resumed_to.as_deref();
+    }
+    None
+}
+
+/// Plan which archived/dead subagents descending from `root_id` should be
+/// revived alongside it, in parent-before-child BFS order.
+///
+/// - Skips live sessions, temporary scratch chats, plain terminals, unknown
+///   kinds, superseded stopped aliases (whose `resumed_to` names another record
+///   in `sessions`), and records with a live `resumed_to` successor.
+/// - Still traverses through live, terminal, or superseded intermediaries so
+///   stopped grandchildren hanging off them are discovered.
+/// - Deterministic `(created_at, id)` sibling ordering, cycle-guarded, capped
+///   at depth [`SUBAGENT_RESUME_MAX_DEPTH`] and total [`SUBAGENT_RESUME_MAX_SESSIONS`].
+pub(crate) fn plan_subagent_resumes<'a>(
+    sessions: &'a [DaemonSession],
+    root_id: &str,
+) -> Vec<&'a DaemonSession> {
+    let listed: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    let superseded: HashSet<&str> = sessions
+        .iter()
+        .filter(|s| s.dead || s.archived)
+        .filter(|s| {
+            s.resumed_to
+                .as_deref()
+                .is_some_and(|succ| succ != s.id && listed.contains(succ))
+        })
+        .map(|s| s.id.as_str())
+        .collect();
+
+    let mut out = Vec::new();
+    let mut visited: HashSet<&str> = [root_id].into_iter().collect();
+    let mut frontier: Vec<&str> = vec![root_id];
+    let mut depth = 0usize;
+
+    while !frontier.is_empty()
+        && depth < SUBAGENT_RESUME_MAX_DEPTH
+        && out.len() < SUBAGENT_RESUME_MAX_SESSIONS
+    {
+        depth += 1;
+        let mut level: Vec<&DaemonSession> = sessions
+            .iter()
+            .filter(|child| {
+                child
+                    .parent
+                    .as_deref()
+                    .is_some_and(|parent| frontier.contains(&parent))
+                    && !visited.contains(child.id.as_str())
+            })
+            .collect();
+        level.sort_by_key(|child| (child.created_at, child.id.as_str()));
+
+        let mut next: Vec<&str> = Vec::new();
+        for child in level {
+            visited.insert(child.id.as_str());
+            next.push(child.id.as_str());
+
+            let resumable = !child.temporary
+                && (child.dead || child.archived)
+                && !superseded.contains(child.id.as_str())
+                && live_resumed_successor_id(sessions, child).is_none()
+                && child
+                    .kind
+                    .parse::<AgentKind>()
+                    .is_ok_and(|kind| kind != AgentKind::Terminal);
+            if resumable {
+                out.push(child);
+                if out.len() >= SUBAGENT_RESUME_MAX_SESSIONS {
+                    break;
+                }
+            }
+        }
+        frontier = next;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8159,5 +8501,336 @@ mod tests {
         assert!(!heal.move_root);
         let heal_ids: Vec<&str> = heal.descendants.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(heal_ids, vec!["muxloomd-agy-c1", "muxloomd-agy-grand"]);
+    }
+
+    #[test]
+    fn plan_subagent_resumes_walks_bfs_filters_non_resumable_and_skips_superseded() {
+        let mk = |id: &str,
+                  kind: &str,
+                  parent: Option<&str>,
+                  created_at: u64,
+                  dead: bool,
+                  archived: bool,
+                  temporary: bool,
+                  resumed_to: Option<&str>|
+         -> DaemonSession {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "kind": kind,
+                "path": "/work/app",
+                "label": id,
+                "temporary": temporary,
+                "created_at": created_at,
+                "pid": if dead || archived { serde_json::Value::Null } else { serde_json::json!(42) },
+                "dead": dead,
+                "archived": archived,
+                "working": false,
+                "needs_attention": false,
+                "parent": parent,
+                "resumed_to": resumed_to,
+            }))
+            .unwrap()
+        };
+
+        let sessions = vec![
+            mk(
+                "muxloomd-agy-root",
+                "agy",
+                None,
+                1,
+                false,
+                false,
+                false,
+                None,
+            ),
+            // Out of creation order to verify deterministic (created_at, id) sort.
+            mk(
+                "muxloomd-agy-c2",
+                "agy",
+                Some("muxloomd-agy-root"),
+                20,
+                true,
+                false, // dead but archived=false (e.g. process exited on its own)
+                false,
+                None,
+            ),
+            mk(
+                "muxloomd-claude-c1",
+                "claude",
+                Some("muxloomd-agy-root"),
+                10,
+                true,
+                true,
+                false,
+                None,
+            ),
+            // Live intermediary with an archived grandchild: intermediary skipped, grandchild included.
+            mk(
+                "muxloomd-agy-live-mid",
+                "agy",
+                Some("muxloomd-agy-root"),
+                15,
+                false,
+                false,
+                false,
+                None,
+            ),
+            mk(
+                "muxloomd-codex-grand",
+                "codex",
+                Some("muxloomd-agy-live-mid"),
+                30,
+                true,
+                true,
+                false,
+                None,
+            ),
+            // Plain terminal intermediary with archived grandchild: terminal skipped, grandchild included.
+            mk(
+                "muxloomd-terminal-mid",
+                "terminal",
+                Some("muxloomd-agy-root"),
+                16,
+                true,
+                true,
+                false,
+                None,
+            ),
+            mk(
+                "muxloomd-agy-under-term",
+                "agy",
+                Some("muxloomd-terminal-mid"),
+                31,
+                true,
+                true,
+                false,
+                None,
+            ),
+            // Temporary scratch chat: skipped.
+            mk(
+                "muxloomd-agy-temp",
+                "agy",
+                Some("muxloomd-agy-root"),
+                17,
+                true,
+                true,
+                true,
+                None,
+            ),
+            // Superseded stopped alias pointing to another archived child: alias skipped, successor included.
+            mk(
+                "muxloomd-agy-old",
+                "agy",
+                Some("muxloomd-agy-root"),
+                18,
+                true,
+                true,
+                false,
+                Some("muxloomd-agy-new"),
+            ),
+            mk(
+                "muxloomd-agy-new",
+                "agy",
+                Some("muxloomd-agy-root"),
+                19,
+                true,
+                true,
+                false,
+                None,
+            ),
+            // Stopped child whose resumed_to chain leads to a live successor: skipped.
+            mk(
+                "muxloomd-agy-moved",
+                "agy",
+                Some("muxloomd-agy-root"),
+                21,
+                true,
+                true,
+                false,
+                Some("muxloomd-agy-live-succ"),
+            ),
+            mk(
+                "muxloomd-agy-live-succ",
+                "agy",
+                None,
+                22,
+                false,
+                false,
+                false,
+                None,
+            ),
+            // Grandchild under archived c1: must come after depth-1 children.
+            mk(
+                "muxloomd-pi-grand-c1",
+                "pi",
+                Some("muxloomd-claude-c1"),
+                5,
+                true,
+                true,
+                false,
+                None,
+            ),
+            // Unrelated session: ignored.
+            mk(
+                "muxloomd-agy-other",
+                "agy",
+                None,
+                2,
+                true,
+                true,
+                false,
+                None,
+            ),
+        ];
+
+        let planned = plan_subagent_resumes(&sessions, "muxloomd-agy-root");
+        let ids: Vec<&str> = planned.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "muxloomd-claude-c1",
+                "muxloomd-agy-new",
+                "muxloomd-agy-c2",
+                "muxloomd-pi-grand-c1",
+                "muxloomd-codex-grand",
+                "muxloomd-agy-under-term",
+            ]
+        );
+
+        // Cycle safety: two nodes pointing at each other under root terminate cleanly.
+        let cyclic = vec![
+            mk(
+                "muxloomd-agy-root",
+                "agy",
+                None,
+                1,
+                false,
+                false,
+                false,
+                None,
+            ),
+            mk(
+                "muxloomd-agy-a",
+                "agy",
+                Some("muxloomd-agy-root"),
+                2,
+                true,
+                true,
+                false,
+                None,
+            ),
+            mk(
+                "muxloomd-agy-b",
+                "agy",
+                Some("muxloomd-agy-a"),
+                3,
+                true,
+                true,
+                false,
+                None,
+            ),
+        ];
+        let cyclic_ids: Vec<&str> = plan_subagent_resumes(&cyclic, "muxloomd-agy-root")
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(cyclic_ids, vec!["muxloomd-agy-a", "muxloomd-agy-b"]);
+
+        // Depth cap (5) and session cap (32).
+        let mut chain = vec![mk(
+            "muxloomd-agy-0",
+            "agy",
+            None,
+            0,
+            false,
+            false,
+            false,
+            None,
+        )];
+        for depth in 1..=SUBAGENT_RESUME_MAX_DEPTH + 3 {
+            let parent = format!("muxloomd-agy-{}", depth - 1);
+            chain.push(mk(
+                &format!("muxloomd-agy-{depth}"),
+                "agy",
+                Some(&parent),
+                depth as u64,
+                true,
+                true,
+                false,
+                None,
+            ));
+        }
+        assert_eq!(
+            plan_subagent_resumes(&chain, "muxloomd-agy-0").len(),
+            SUBAGENT_RESUME_MAX_DEPTH
+        );
+
+        let mut wide = vec![mk(
+            "muxloomd-agy-w",
+            "agy",
+            None,
+            0,
+            false,
+            false,
+            false,
+            None,
+        )];
+        for i in 0..SUBAGENT_RESUME_MAX_SESSIONS + 5 {
+            wide.push(mk(
+                &format!("muxloomd-agy-w-{i:02}"),
+                "agy",
+                Some("muxloomd-agy-w"),
+                i as u64 + 1,
+                true,
+                true,
+                false,
+                None,
+            ));
+        }
+        assert_eq!(
+            plan_subagent_resumes(&wide, "muxloomd-agy-w").len(),
+            SUBAGENT_RESUME_MAX_SESSIONS
+        );
+    }
+
+    #[test]
+    fn subagent_resume_summary_formats_status_notes() {
+        assert_eq!(SubagentResumeSummary::default().status_note(), None);
+        assert_eq!(
+            SubagentResumeSummary {
+                resumed: 1,
+                failures: Vec::new(),
+            }
+            .status_note()
+            .as_deref(),
+            Some("1 subagent resumed")
+        );
+        assert_eq!(
+            SubagentResumeSummary {
+                resumed: 3,
+                failures: Vec::new(),
+            }
+            .status_note()
+            .as_deref(),
+            Some("3 subagents resumed")
+        );
+        assert_eq!(
+            SubagentResumeSummary {
+                resumed: 2,
+                failures: vec!["worker-3: missing dir".into()],
+            }
+            .status_note()
+            .as_deref(),
+            Some("2 subagents resumed; 1 failed (worker-3: missing dir)")
+        );
+        assert_eq!(
+            SubagentResumeSummary {
+                resumed: 0,
+                failures: vec!["worker-1: boom".into()],
+            }
+            .status_note()
+            .as_deref(),
+            Some("1 subagent failed to resume (worker-1: boom)")
+        );
     }
 }

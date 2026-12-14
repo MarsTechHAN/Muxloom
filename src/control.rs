@@ -1631,6 +1631,11 @@ pub(crate) fn fleet_resume_plan(
     sessions: &[DaemonSession],
     root_id: &str,
 ) -> (Vec<FleetMember>, bool) {
+    let stopped_ids: BTreeSet<&str> = sessions
+        .iter()
+        .filter(|s| s.dead || s.archived)
+        .map(|s| s.id.as_str())
+        .collect();
     let mut members = Vec::new();
     let mut truncated = false;
     let mut seen: BTreeSet<&str> = [root_id].into_iter().collect();
@@ -1656,16 +1661,28 @@ pub(crate) fn fleet_resume_plan(
                 break;
             }
             seen.insert(child.id.as_str());
+            next.push(child.id.as_str());
+            let has_live_successor = live_resumed_successor(sessions, child).is_some();
+            // A stopped record whose `resumed_to` points to another stopped
+            // record already in `sessions` is an obsolete alias; skip
+            // scheduling it so we never double-relaunch the same conversation
+            // alongside its successor.
+            if (child.dead || child.archived)
+                && !has_live_successor
+                && child
+                    .resumed_to
+                    .as_deref()
+                    .is_some_and(|succ| succ != child.id && stopped_ids.contains(succ))
+            {
+                continue;
+            }
             let action = if child.temporary {
                 FleetMemberAction::Ephemeral
-            } else if (!child.dead && !child.archived)
-                || live_resumed_successor(sessions, child).is_some()
-            {
+            } else if (!child.dead && !child.archived) || has_live_successor {
                 FleetMemberAction::Running
             } else {
                 FleetMemberAction::Relaunch
             };
-            next.push(child.id.as_str());
             members.push(FleetMember {
                 record: child.clone(),
                 native: native_resume_id(child).map(str::to_string),
@@ -7851,6 +7868,20 @@ mod tests {
         assert!(!truncated);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].action, FleetMemberAction::Running);
+
+        // A stopped child whose resumed_to points to another stopped child in
+        // `sessions` is an obsolete alias and must not be relaunched alongside
+        // its successor.
+        let master2 = fleet_row("muxloomd-claude-master2", None);
+        let mut old_child = fleet_row("muxloomd-claude-old", Some("muxloomd-claude-master2"));
+        old_child.resumed_to = Some("muxloomd-claude-new".into());
+        let new_child = fleet_row("muxloomd-claude-new", Some("muxloomd-claude-master2"));
+        let (plan, truncated) =
+            fleet_resume_plan(&[master2, old_child, new_child], "muxloomd-claude-master2");
+        assert!(!truncated);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].record.id, "muxloomd-claude-new");
+        assert_eq!(plan[0].action, FleetMemberAction::Relaunch);
     }
 
     #[test]

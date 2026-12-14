@@ -878,6 +878,68 @@
     return count;
   }
 
+  function archivedSubagentCount(targetId, rootId) {
+    const sessions = state.snapshot?.sessions || [];
+    const visited = new Set([rootId]);
+    const queue = [rootId];
+    let count = 0;
+    while (queue.length) {
+      const pid = queue.shift();
+      for (const s of sessions) {
+        if (s.target_id === targetId && s.parent === pid && !visited.has(s.id)) {
+          visited.add(s.id);
+          if (s.dead && s.kind !== 'terminal' && !s.temporary) count += 1;
+          queue.push(s.id);
+        }
+      }
+    }
+    return count;
+  }
+
+  function buildSessionTreeRows(list) {
+    const ids = new Set(list.map((s) => s.id));
+    const children = new Map();
+    const roots = [];
+    for (const s of list) {
+      if (s.parent && s.parent !== s.id && ids.has(s.parent)) {
+        if (!children.has(s.parent)) children.set(s.parent, []);
+        children.get(s.parent).push(s);
+      } else {
+        roots.push(s);
+      }
+    }
+    const rows = [];
+    const seen = new Set();
+    const visit = (node, isChild) => {
+      if (seen.has(node.id)) return;
+      seen.add(node.id);
+      rows.push(isChild ? { ...node, _isChild: true } : node);
+      for (const child of children.get(node.id) || []) {
+        visit(child, true);
+      }
+    };
+    for (const r of roots) visit(r, false);
+    for (const s of list) {
+      if (!seen.has(s.id)) visit(s, false);
+    }
+    return rows;
+  }
+
+  function formatResumeSubagentToast(res, fallback) {
+    const n = res?.resumed_subagents || 0;
+    const fails = Array.isArray(res?.subagent_failures) ? res.subagent_failures : [];
+    if (n > 0 && fails.length > 0) {
+      return `Resumed with ${n} subagent${n === 1 ? '' : 's'} (${fails.length} failed)`;
+    }
+    if (n > 0) {
+      return `Resumed with ${n} subagent${n === 1 ? '' : 's'}`;
+    }
+    if (fails.length > 0) {
+      return `Resumed (${fails.length} subagent${fails.length === 1 ? '' : 's'} failed)`;
+    }
+    return fallback;
+  }
+
   async function openProfilesModal(target, session = null) {
     if (session && session.parent) {
       showToast('Subagents follow their main agent — switch the main agent instead');
@@ -1109,39 +1171,53 @@
       return html;
     }
 
-    // Group live sessions by (temporary ? Temporal Chat : target+path)
+    // Group live sessions by (temporary ? Temporal Chat : target+path),
+    // placing each root's entire descendant subtree beneath it.
     const groups = [];
     const groupMap = new Map();
     const liveIds = new Set(live.map((s) => s.id));
+    const liveChildren = new Map();
+    const liveRoots = [];
     for (const s of live) {
-      const isChild = s.parent && liveIds.has(s.parent);
-      const key = s.temporary ? '__temporal__' : `${s.target_id}::${s.path}`;
-      if (!isChild) {
-        if (!groupMap.has(key)) {
-          const g = {
-            key,
-            title: s.temporary ? 'Temporal Chat' : (machines.length > 1 ? `${s.target_id}  ${truncatePathTail(s.path, 34)}` : truncatePathTail(s.path, 40)),
-            fullPath: s.path,
-            target: s.target_id,
-            temporary: s.temporary,
-            items: [],
-          };
-          groupMap.set(key, g);
-          groups.push(g);
-        }
-        groupMap.get(key).items.push(s);
+      if (s.parent && s.parent !== s.id && liveIds.has(s.parent)) {
+        if (!liveChildren.has(s.parent)) liveChildren.set(s.parent, []);
+        liveChildren.get(s.parent).push(s);
+      } else {
+        liveRoots.push(s);
       }
     }
-    // Attach children right under their parent
+    const liveSeen = new Set();
+    const pushSubtree = (items, node, isChild) => {
+      if (liveSeen.has(node.id)) return;
+      liveSeen.add(node.id);
+      items.push(isChild ? { ...node, _isChild: true } : node);
+      for (const child of liveChildren.get(node.id) || []) {
+        pushSubtree(items, child, true);
+      }
+    };
+    const ensureGroup = (s) => {
+      const key = s.temporary ? '__temporal__' : `${s.target_id}::${s.path}`;
+      if (!groupMap.has(key)) {
+        const g = {
+          key,
+          title: s.temporary ? 'Temporal Chat' : (machines.length > 1 ? `${s.target_id}  ${truncatePathTail(s.path, 34)}` : truncatePathTail(s.path, 40)),
+          fullPath: s.path,
+          target: s.target_id,
+          temporary: s.temporary,
+          items: [],
+        };
+        groupMap.set(key, g);
+        groups.push(g);
+      }
+      return groupMap.get(key);
+    };
+    for (const root of liveRoots) {
+      pushSubtree(ensureGroup(root).items, root, false);
+    }
+    // Cycle-safe fallback: any live session left unvisited still appears.
     for (const s of live) {
-      if (s.parent && liveIds.has(s.parent)) {
-        for (const g of groups) {
-          const pIdx = g.items.findIndex((x) => x.id === s.parent);
-          if (pIdx >= 0) {
-            g.items.splice(pIdx + 1, 0, { ...s, _isChild: true });
-            break;
-          }
-        }
+      if (!liveSeen.has(s.id)) {
+        pushSubtree(ensureGroup(s).items, s, false);
       }
     }
 
@@ -1160,13 +1236,14 @@
     }
 
     if (archived.length > 0) {
+      const archivedRows = state.showArchived ? buildSessionTreeRows(archived) : [];
       html += `
         <section class="folder-group">
           <button class="folder-head" id="btn-toggle-archived" style="width:100%;cursor:pointer">
             <span>${state.showArchived ? '▾' : '▸'} Archived (${archived.length})</span>
             <span>${state.showArchived ? 'Hide' : 'Show'}</span>
           </button>
-          ${state.showArchived ? archived.map((s) => renderAgentRow(s)).join('') : ''}
+          ${state.showArchived ? archivedRows.map((s) => renderAgentRow(s)).join('') : ''}
         </section>
       `;
     }
@@ -1230,12 +1307,16 @@
           <div class="term-screen" id="term-screen" tabindex="0"></div>
         </div>
 
-        ${s.dead ? `
+        ${s.dead ? (() => {
+          const sub = archivedSubagentCount(s.target_id, s.id);
+          const extra = sub > 0 ? ` (+${sub} subagent${sub === 1 ? '' : 's'})` : '';
+          return `
           <div class="term-dock" style="padding:10px 12px;display:flex;gap:8px;justify-content:center">
-            <button class="btn btn-primary" id="term-resume-archived">Resume Archived Session</button>
+            <button class="btn btn-primary" id="term-resume-archived">Resume Archived Session${extra}</button>
             <button class="btn" id="term-back-bottom">Back to Agents</button>
           </div>
-        ` : `
+        `;
+        })() : `
           <div class="term-dock">
             <div class="key-strip">
               <button class="kbtn esc" data-tkey="Escape">Esc</button>
@@ -1448,6 +1529,15 @@
         <div class="folder-path" style="color:var(--muted);margin-bottom:14px">${escapeHtml(s.target_id)}:${escapeHtml(s.path)}</div>
         <div style="display:flex;flex-direction:column;gap:8px">
           <button class="btn btn-primary" id="menu-open">Open Terminal</button>
+          ${s.dead && s.kind !== 'terminal' && !s.temporary ? (() => {
+            const sub = archivedSubagentCount(s.target_id, s.id);
+            const extra = sub > 0 ? ` (+${sub} subagent${sub === 1 ? '' : 's'})` : '';
+            return `<button class="btn btn-primary" id="menu-resume">Resume Session${extra}</button>`;
+          })() : ''}
+          ${!s.dead ? (() => {
+            const sub = archivedSubagentCount(s.target_id, s.id);
+            return sub > 0 ? `<button class="btn" id="menu-resume-subagents">Resume ${sub} Archived Subagent${sub === 1 ? '' : 's'}</button>` : '';
+          })() : ''}
           <button class="btn" id="menu-rename">Rename</button>
           ${s.kind === 'agy' && !s.dead && !s.parent ? (() => {
             const sub = liveAgySubagentCount(s.target_id, s.id);
@@ -1834,9 +1924,11 @@
           label: s.raw_label || '',
           resume_id: s.thread || undefined,
           revive: s.id,
-          profile: s.profile || undefined,
+          profile: s.parent ? undefined : (s.profile || undefined),
         });
         await refreshSnapshot(true);
+        const msg = formatResumeSubagentToast(res, '');
+        if (msg) showToast(msg);
         const revived = state.snapshot?.sessions?.find((x) => x.id === res.session_id) || { ...s, id: res.session_id, dead: false };
         openSession(revived);
       } catch (err) { showToast(err.message); }
@@ -1989,6 +2081,38 @@
     if (m.type === 'agent_menu') {
       const s = m.session;
       onClick('menu-open', () => openSession(s));
+      onClick('menu-resume', async () => {
+        try {
+          showToast('Resuming session…');
+          const res = await client.rpc('agent.launch', {
+            target: s.target_id,
+            kind: s.kind,
+            path: s.path,
+            label: s.raw_label || '',
+            resume_id: s.thread || undefined,
+            revive: s.id,
+            profile: s.parent ? undefined : (s.profile || undefined),
+          });
+          state.modal = null;
+          await refreshSnapshot(true);
+          const msg = formatResumeSubagentToast(res, 'Session resumed');
+          showToast(msg);
+          const revived = state.snapshot?.sessions?.find((x) => x.id === res.session_id) || { ...s, id: res.session_id, dead: false };
+          openSession(revived);
+        } catch (err) { showToast(err.message); }
+      });
+      onClick('menu-resume-subagents', async () => {
+        try {
+          showToast('Resuming archived subagents…');
+          const res = await client.rpc('agent.resume_subagents', {
+            target: s.target_id,
+            session_id: s.id,
+          });
+          state.modal = null;
+          await refreshSnapshot(true);
+          showToast(formatResumeSubagentToast(res, 'No archived subagents to resume'));
+        } catch (err) { showToast(err.message); }
+      });
       onClick('menu-rename', () => { state.modal = { type: 'rename', session: s, value: s.raw_label || '' }; render(); });
       onClick('menu-profiles', () => openProfilesModal(s.target_id, s));
       onClick('menu-files', () => { state.modal = null; state.tab = 'files'; loadFiles(s.target_id, s.path); });

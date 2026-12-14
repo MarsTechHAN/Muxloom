@@ -132,6 +132,65 @@ fn real_main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Resume => {
+            if let Some(log_path) = &options.debug_log {
+                debug::init(log_path)?;
+            }
+            let session_id = options
+                .resume_session
+                .as_deref()
+                .context("`muxloom resume` requires a session id")?;
+            let config = Config::load(&options.config_path)?;
+            let target = match options.machine.as_deref() {
+                None | Some(muxloom::model::LOCAL_TARGET_ID) => Target::local(),
+                Some(alias) => Target::ssh(alias),
+            };
+            let environment = config.environment_for(&target.id)?;
+            let runtime = Runtime::new(&config);
+            let report = runtime
+                .resume_session_by_id(&target, session_id, &environment, |kind| {
+                    config.command_for(&target.id, kind).clone()
+                })
+                .with_context(|| format!("resuming {session_id} on {}", target.id))?;
+            if report.master_was_already_live {
+                if report.subagents.resumed > 0 {
+                    println!(
+                        "Session {} is already live; resumed {} subagent{}.",
+                        report.session_id,
+                        report.subagents.resumed,
+                        if report.subagents.resumed == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    );
+                } else if report.subagents.failures.is_empty() {
+                    println!(
+                        "Session {} is already live; no archived subagents to resume.",
+                        report.session_id
+                    );
+                }
+            } else if let Some(note) = report.subagents.status_note() {
+                println!("Resumed session {} ({note}).", report.session_id);
+            } else {
+                println!("Resumed session {}.", report.session_id);
+            }
+            for failure in &report.subagents.failures {
+                eprintln!("warning: subagent resume failed: {failure}");
+            }
+            if report.master_was_already_live
+                && report.subagents.resumed == 0
+                && !report.subagents.failures.is_empty()
+            {
+                bail!(
+                    "failed to resume {} subagent(s) of {}: {}",
+                    report.subagents.failures.len(),
+                    report.session_id,
+                    report.subagents.failures.join("; ")
+                );
+            }
+            Ok(())
+        }
         Command::Web => {
             if let Some(log_path) = &options.debug_log {
                 debug::init(log_path)?;
@@ -804,6 +863,9 @@ enum Command {
     Mcp,
     /// `board clear`: empty one machine's talk board.
     BoardClear,
+    /// `resume <session_id>`: revive an archived session (or a live session's
+    /// archived subagents) together with its subagent subtree.
+    Resume,
     /// `web`: encrypted mobile-first web UI over IPv6 HTTP.
     Web,
     WebStatus,
@@ -824,6 +886,8 @@ struct CliOptions {
     update_channel: Option<muxloom::update::Channel>,
     /// `--machine`: which machine a command that names one is aimed at.
     machine: Option<String>,
+    /// Session id for `muxloom resume <session_id>`.
+    resume_session: Option<String>,
     /// `--phone`: force single-window phone mode and on-screen control buttons.
     phone: bool,
     web_bind: Option<String>,
@@ -841,6 +905,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     let mut config_explicit = false;
     let mut update_channel = None;
     let mut machine = None;
+    let mut resume_session = None;
     let mut phone = false;
     let mut web_bind = None;
     let mut web_password = None;
@@ -907,6 +972,15 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
                     None => bail!("`board` needs a command: `muxloom board clear`"),
                 }
             }
+            "resume" => {
+                index += 1;
+                let Some(session_id) = args.get(index).filter(|value| !value.starts_with('-'))
+                else {
+                    bail!("`resume` requires a session id: `muxloom resume <SESSION_ID>`");
+                };
+                command = Command::Resume;
+                resume_session = Some(session_id.clone());
+            }
             "--machine" => {
                 index += 1;
                 let Some(name) = args.get(index) else {
@@ -942,8 +1016,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     if update_channel.is_some() && command != Command::Update {
         bail!("--nightly and --stable only apply to `muxloom update`");
     }
-    if machine.is_some() && command != Command::BoardClear {
-        bail!("--machine only applies to `muxloom board clear`");
+    if machine.is_some() && !matches!(command, Command::BoardClear | Command::Resume) {
+        bail!("--machine only applies to `muxloom board clear` and `muxloom resume`");
     }
     let has_web_only = web_bind.is_some()
         || web_password.is_some()
@@ -965,6 +1039,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
         config_explicit,
         update_channel,
         machine,
+        resume_session,
         phone,
         web_bind,
         web_password,
@@ -1096,7 +1171,7 @@ fn parse_terminal_probe_reply(raw: &[u8]) -> (Option<String>, Option<String>) {
 
 fn print_help() {
     println!(
-        "muxloom {}\n\nUSAGE:\n    muxloom [--config PATH] [--phone] [--debug | --debug-log PATH]\n    muxloom web [--bind ADDR | --port PORT] [--password PW] [--daemon] [--rotate-key] [--no-qr]\n    muxloom web status [--no-qr]\n    muxloom web stop\n    muxloom init [--config PATH]\n    muxloom update [--nightly | --stable]\n    muxloom mcp [--config PATH]\n    muxloom board clear [--machine ID]\n\nOPTIONS:\n    -h, --help           Show this help\n    -V, --version        Show version\n        --config PATH    Use a custom TOML config\n        --phone          Force single-window phone mode with on-screen buttons\n        --bind ADDR      Address for `muxloom web` (default: [::]:8765)\n        --port PORT      IPv6 port shorthand for `muxloom web` ([::]:PORT)\n        --password PW    Derive E2E web key from password via PBKDF2-HMAC-SHA256\n    -d, --daemon         Run `muxloom web` detached in the background\n        --rotate-key     Mint a fresh 256-bit E2E web access key\n        --ephemeral      Use an in-memory web key (not persisted to disk)\n        --no-qr          Do not print the terminal QR code\n        --nightly        Update from the rolling nightly build, and stay on it\n        --stable         Update from the tagged releases, and stay on them\n        --machine ID     Which machine `board clear` empties (default: this one)\n        --debug          Write detailed diagnostics to the state directory\n        --debug-log PATH Write diagnostics to a custom file\n\nCOMMANDS:\n    web                  Serve encrypted mobile-first Web UI over IPv6 HTTP\n    init                 Write an example config file\n    update               Download and install the newest build, if newer\n    mcp                  Serve muxloom's control surface over MCP stdio\n    board clear          Empty one machine's talk board, keeping replication marks\n",
+        "muxloom {}\n\nUSAGE:\n    muxloom [--config PATH] [--phone] [--debug | --debug-log PATH]\n    muxloom web [--bind ADDR | --port PORT] [--password PW] [--daemon] [--rotate-key] [--no-qr]\n    muxloom web status [--no-qr]\n    muxloom web stop\n    muxloom init [--config PATH]\n    muxloom update [--nightly | --stable]\n    muxloom mcp [--config PATH]\n    muxloom resume <SESSION_ID> [--machine ID]\n    muxloom board clear [--machine ID]\n\nOPTIONS:\n    -h, --help           Show this help\n    -V, --version        Show version\n        --config PATH    Use a custom TOML config\n        --phone          Force single-window phone mode with on-screen buttons\n        --bind ADDR      Address for `muxloom web` (default: [::]:8765)\n        --port PORT      IPv6 port shorthand for `muxloom web` ([::]:PORT)\n        --password PW    Derive E2E web key from password via PBKDF2-HMAC-SHA256\n    -d, --daemon         Run `muxloom web` detached in the background\n        --rotate-key     Mint a fresh 256-bit E2E web access key\n        --ephemeral      Use an in-memory web key (not persisted to disk)\n        --no-qr          Do not print the terminal QR code\n        --nightly        Update from the rolling nightly build, and stay on it\n        --stable         Update from the tagged releases, and stay on them\n        --machine ID     Which machine `board clear` or `resume` targets (default: this one)\n        --debug          Write detailed diagnostics to the state directory\n        --debug-log PATH Write diagnostics to a custom file\n\nCOMMANDS:\n    web                  Serve encrypted mobile-first Web UI over IPv6 HTTP\n    init                 Write an example config file\n    update               Download and install the newest build, if newer\n    mcp                  Serve muxloom's control surface over MCP stdio\n    resume               Resume an archived session (and its subagents), or revive a live session's archived subagents\n    board clear          Empty one machine's talk board, keeping replication marks\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -1217,5 +1292,21 @@ mod tests {
         );
         assert_eq!(parse(&["web", "stop"]).unwrap().command, Command::WebStop);
         assert!(parse(&["--port", "9000"]).is_err());
+    }
+
+    #[test]
+    fn resume_cli_parses_session_id_and_machine() {
+        let local = parse(&["resume", "muxloomd-agy-1-2-3"]).unwrap();
+        assert_eq!(local.command, Command::Resume);
+        assert_eq!(local.resume_session.as_deref(), Some("muxloomd-agy-1-2-3"));
+        assert_eq!(local.machine, None);
+
+        let remote = parse(&["resume", "muxloomd-agy-1-2-3", "--machine", "gpu-1"]).unwrap();
+        assert_eq!(remote.command, Command::Resume);
+        assert_eq!(remote.resume_session.as_deref(), Some("muxloomd-agy-1-2-3"));
+        assert_eq!(remote.machine.as_deref(), Some("gpu-1"));
+
+        assert!(parse(&["resume"]).is_err());
+        assert!(parse(&["resume", "--machine", "gpu-1"]).is_err());
     }
 }
