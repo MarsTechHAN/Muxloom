@@ -3617,7 +3617,11 @@ mod tests {
         let mut inline = InlineScrollback::default();
         // Write 9 chars, disable autowrap, write two chars at the right edge
         // (second overwrites col 9 without wrapping onto row 1), then re-enable.
-        inline.process(&mut parser, b"123456789\x1b[?7lXY\x1b[?7h\x1b[2DZ");
+        assert!(inline.auto_wrap());
+        inline.process(&mut parser, b"123456789\x1b[?7lXY");
+        assert!(!inline.auto_wrap());
+        inline.process(&mut parser, b"\x1b[?7h\x1b[2DZ");
+        assert!(inline.auto_wrap());
         let screen = parser.screen();
         assert_eq!(screen.cell(0, 9).unwrap().contents(), "Y");
         assert_eq!(
