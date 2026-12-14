@@ -24,7 +24,7 @@ use crate::{
     app::{
         APPROVAL_ARMING, App, ApprovalPrompt, BoardForm, BoardTab, ChannelChats, ChannelKeys,
         ChannelScan, ChannelStep, ChannelsForm, FileManagerForm, Focus, HELP_CONTENT_ROWS,
-        HelpForm, KeysField, LaunchField, LaunchForm, MachineRow, Modal, ModeratorForm,
+        HelpForm, KeysField, LaunchField, LaunchForm, MachineRow, Modal, ModalHit, ModeratorForm,
         ModeratorRow, PaneLayout, PathPickerForm, PhoneAction, PhoneButton, PortForwardForm,
         ResumeForm, ScanState, SearchForm, SettingsForm, SettingsRow, SettingsScope,
     },
@@ -46,6 +46,9 @@ const TERMINAL: Color = Color::Green;
 const MUTED: Color = Color::DarkGray;
 /// Pill background for touch control keys on phone screens.
 const CONTROL_KEY_BG: Color = Color::Rgb(48, 55, 68);
+/// Top bar background in phone mode so full-bleed terminal content separates
+/// cleanly from the navigation bar without spending a border row.
+const PHONE_BAR_BG: Color = Color::Rgb(26, 30, 38);
 /// The stripe behind a folder row, so the folders read as separate blocks.
 const GROUP_BAND: Color = Color::Rgb(42, 48, 58);
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -94,6 +97,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         app.layout_debug_signature = Some(signature);
     }
     app.phone_buttons.clear();
+    app.modal_hits.clear();
     if phone {
         let has_attention = !app.attention_sessions().is_empty();
         let show_controls = if app.modal.is_some() {
@@ -101,15 +105,29 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         } else {
             area.height >= 5
         };
+        let active_focus = if app.state.flatten && app.focus == Focus::Machines {
+            Focus::Agents
+        } else {
+            app.focus
+        };
         let header_height = if area.height < 4 {
             0
-        } else if has_attention && area.height >= 10 {
+        } else if has_attention
+            && ((active_focus != Focus::Recap && area.height >= 12)
+                || (active_focus == Focus::Recap && area.height >= 24))
+        {
             2
         } else {
             1
         };
         let footer_height = if area.height >= 2 { 1 } else { 0 };
-        let control_height = if show_controls { 1 } else { 0 };
+        let control_height = if !show_controls {
+            0
+        } else if app.modal.is_none() && area.height >= 14 {
+            2
+        } else {
+            1
+        };
         let vertical = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -190,6 +208,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 }
 
 fn draw_active_modal(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    app.modal_hits.clear();
+    let phone = app.phone_mode();
     // Which runtimes the machine offers is the app's knowledge, not the
     // form's, and the modal is drawn from a mutable borrow of it.
     let kinds = match app.modal.as_ref() {
@@ -208,7 +228,9 @@ fn draw_active_modal(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             app.modal = Some(Modal::Board(form));
         }
         Some(mut modal) => {
-            draw_modal(frame, &mut modal, area, &kinds);
+            let mut hits = Vec::new();
+            draw_modal(frame, &mut modal, area, &kinds, &mut hits, phone);
+            app.modal_hits = hits;
             app.modal = Some(modal);
         }
         None => {}
@@ -398,6 +420,7 @@ fn draw_phone_header(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     app.attention_ids = attention.iter().map(|(id, _, _)| id.clone()).collect();
     app.attention_banner = None;
 
+    let bar_bg = Style::default().bg(PHONE_BAR_BG);
     let active_tab = Style::default()
         .fg(Color::Black)
         .bg(ACCENT)
@@ -412,77 +435,280 @@ fn draw_phone_header(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .file_manager
         .as_ref()
         .is_some_and(|form| form.preview_path.is_some());
+    let right_limit = area.x.saturating_add(area.width);
     let mut spans = Vec::new();
     let mut cursor_x = area.x;
-    let right_limit = area.x.saturating_add(area.width);
-    let brand = " MUXLOOM ";
-    let brand_width = UnicodeWidthStr::width(brand) as u16;
-    if area.width >= 34 && cursor_x.saturating_add(brand_width) <= right_limit {
-        spans.push(Span::styled(
-            brand,
-            Style::default()
-                .fg(Color::Black)
-                .bg(ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-        cursor_x = cursor_x.saturating_add(brand_width);
-    }
-    let wide = area.width >= 64;
-    let mut tabs: Vec<(&str, Focus)> = Vec::with_capacity(3);
-    if !app.state.flatten {
-        tabs.push((if wide { " Machines " } else { " Mach " }, Focus::Machines));
-    }
-    tabs.push((
-        if app.file_manager.is_some() {
-            " Files "
-        } else {
-            " Agents "
-        },
-        Focus::Agents,
-    ));
-    tabs.push((
-        if preview_open {
-            " Preview "
-        } else if wide {
-            " Terminal "
-        } else {
-            " Term "
-        },
-        Focus::Recap,
-    ));
 
-    for (index, (label, focus)) in tabs.into_iter().enumerate() {
-        let gap = u16::from(index > 0 || cursor_x > area.x);
-        let width = UnicodeWidthStr::width(label) as u16;
-        if cursor_x.saturating_add(gap).saturating_add(width) > right_limit {
-            break;
-        }
-        if gap > 0 {
-            spans.push(Span::raw(" "));
-            cursor_x = cursor_x.saturating_add(1);
-        }
-        let style = if active_focus == focus {
-            active_tab
+    let help_label = " ? ";
+    let help_width = UnicodeWidthStr::width(help_label) as u16;
+    let inline_attention =
+        (area.height == 1 && !attention.is_empty()).then(|| format!(" !{} ", attention.len()));
+    let inline_attention_width = inline_attention
+        .as_deref()
+        .map(|chip| UnicodeWidthStr::width(chip) as u16)
+        .unwrap_or(0);
+
+    if active_focus == Focus::Recap {
+        // Inside a full-bleed terminal or preview, the top bar serves as a
+        // compact native app bar: back button on the left, active session name
+        // + mode pill in the middle, attention/help on the right.
+        let back_label = if preview_open {
+            if area.width >= 34 {
+                " ← Files "
+            } else {
+                " ← "
+            }
+        } else if area.width >= 38 {
+            " ← Agents "
+        } else if area.width >= 28 {
+            " ← Back "
         } else {
-            inactive_tab
+            " ← "
         };
-        app.phone_buttons.push(PhoneButton {
-            area: Rect::new(cursor_x, area.y, width, 1),
-            action: PhoneAction::Focus(focus),
-        });
-        spans.push(Span::styled(label.to_string(), style));
-        cursor_x = cursor_x.saturating_add(width);
-    }
+        let back_width = UnicodeWidthStr::width(back_label) as u16;
+        if cursor_x.saturating_add(back_width) <= right_limit {
+            app.phone_buttons.push(PhoneButton {
+                area: Rect::new(cursor_x, area.y, back_width, 1),
+                action: PhoneAction::Focus(Focus::Agents),
+            });
+            spans.push(Span::styled(back_label, active_tab));
+            cursor_x = cursor_x.saturating_add(back_width);
+        }
 
-    // On a single-row phone header, fold any attention alert into a compact
-    // yellow chip right next to the tabs so it stays one tap away.
-    if area.height == 1 && !attention.is_empty() {
-        let chip = format!(" !{} ", attention.len());
-        let width = UnicodeWidthStr::width(chip.as_str()) as u16;
-        if cursor_x.saturating_add(1).saturating_add(width) <= right_limit {
-            spans.push(Span::raw(" "));
+        // Reserve room on the right for inline !N (if 1-row header) and ?.
+        let right_reserved =
+            help_width
+                .saturating_add(1)
+                .saturating_add(if inline_attention_width > 0 {
+                    inline_attention_width + 1
+                } else {
+                    0
+                });
+        let middle_limit = right_limit.saturating_sub(right_reserved);
+
+        // Mode badge on the session (clickable to jump to live when scrolled).
+        let (mode_label, mode_style, mode_action): (Option<String>, Style, Option<PhoneAction>) =
+            if preview_open || app.selected_file_watch().is_some() {
+                (None, Style::default(), None)
+            } else if app.forwarded_in_view().is_some() {
+                (
+                    Some(" SNAP ".into()),
+                    Style::default().fg(Color::Cyan).bg(GROUP_BAND),
+                    None,
+                )
+            } else if app.history_offset > 0 {
+                (
+                    Some(format!(" ↑{} ", app.history_offset)),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    Some(PhoneAction::JumpToLive),
+                )
+            } else if app.interactive {
+                (
+                    Some(" INPUT ".into()),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                    None,
+                )
+            } else if app.selected_session().is_some_and(|session| session.dead) {
+                (
+                    Some(" ARCH ".into()),
+                    Style::default().fg(Color::Gray).bg(GROUP_BAND),
+                    None,
+                )
+            } else {
+                (
+                    Some(" VIEW ".into()),
+                    Style::default().fg(Color::Gray).bg(GROUP_BAND),
+                    None,
+                )
+            };
+        let mode_width = mode_label
+            .as_deref()
+            .map(|label| UnicodeWidthStr::width(label) as u16)
+            .unwrap_or(0);
+
+        let (prefix_glyph, prefix_color, raw_title) = if preview_open {
+            let path = app
+                .file_manager
+                .as_ref()
+                .and_then(|form| form.preview_path.as_deref())
+                .unwrap_or("Preview");
+            ("", Color::White, path.to_string())
+        } else if let Some(watch) = app.selected_file_watch() {
+            ("📄", Color::Cyan, watch.label.clone())
+        } else if let Some(peer) = app.forwarded_in_view() {
+            let label = app
+                .selected_session()
+                .map(|session| session.display_label().to_string())
+                .unwrap_or_else(|| peer.peer.display().to_string());
+            ("»", Color::Cyan, label)
+        } else if let Some(session) = app.selected_session() {
+            let (icon, _, color) = agent_visual(session.kind);
+            (icon, color, session.display_label().to_string())
+        } else {
+            ("", MUTED, "Terminal".to_string())
+        };
+
+        let title_budget = middle_limit
+            .saturating_sub(cursor_x)
+            .saturating_sub(if mode_width > 0 { mode_width + 2 } else { 1 });
+        if title_budget >= 3 {
+            spans.push(Span::styled(" ", bar_bg));
             cursor_x = cursor_x.saturating_add(1);
-            app.attention_banner = Some(Rect::new(cursor_x, area.y, width, 1));
+            let mut used = 0u16;
+            if !prefix_glyph.is_empty() {
+                let gw = UnicodeWidthStr::width(prefix_glyph) as u16 + 1;
+                if gw < title_budget {
+                    spans.push(Span::styled(
+                        format!("{prefix_glyph} "),
+                        Style::default()
+                            .fg(prefix_color)
+                            .bg(PHONE_BAR_BG)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    cursor_x = cursor_x.saturating_add(gw);
+                    used = used.saturating_add(gw);
+                }
+            }
+            let text_room = title_budget.saturating_sub(used) as usize;
+            let display_title = if preview_open {
+                truncate_path_tail(&raw_title, text_room)
+            } else {
+                truncate(&raw_title, text_room)
+            };
+            let tw = UnicodeWidthStr::width(display_title.as_str()) as u16;
+            spans.push(Span::styled(
+                display_title,
+                Style::default()
+                    .fg(Color::White)
+                    .bg(PHONE_BAR_BG)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            cursor_x = cursor_x.saturating_add(tw);
+        }
+
+        if let Some(badge) = mode_label
+            && cursor_x.saturating_add(1).saturating_add(mode_width) <= middle_limit
+        {
+            spans.push(Span::styled(" ", bar_bg));
+            cursor_x = cursor_x.saturating_add(1);
+            if let Some(action) = mode_action {
+                app.phone_buttons.push(PhoneButton {
+                    area: Rect::new(cursor_x, area.y, mode_width, 1),
+                    action,
+                });
+            }
+            spans.push(Span::styled(badge, mode_style));
+            cursor_x = cursor_x.saturating_add(mode_width);
+        }
+
+        // Right-align inline attention chip and ? button.
+        let right_needed = if inline_attention_width > 0 {
+            inline_attention_width + 1 + help_width
+        } else {
+            help_width
+        };
+        if right_limit.saturating_sub(cursor_x) >= right_needed {
+            let pad = right_limit
+                .saturating_sub(cursor_x)
+                .saturating_sub(right_needed);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad as usize), bar_bg));
+                cursor_x = cursor_x.saturating_add(pad);
+            }
+            if let Some(chip) = inline_attention {
+                app.attention_banner = Some(Rect::new(cursor_x, area.y, inline_attention_width, 1));
+                spans.push(Span::styled(
+                    chip,
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                cursor_x = cursor_x.saturating_add(inline_attention_width);
+                spans.push(Span::styled(" ", bar_bg));
+                cursor_x = cursor_x.saturating_add(1);
+            }
+            app.phone_buttons.push(PhoneButton {
+                area: Rect::new(cursor_x, area.y, help_width, 1),
+                action: PhoneAction::Key(KeyCode::Char('?'), KeyModifiers::NONE),
+            });
+            spans.push(Span::styled(
+                help_label,
+                Style::default().fg(Color::Gray).bg(GROUP_BAND),
+            ));
+            cursor_x = cursor_x.saturating_add(help_width);
+        }
+        if cursor_x < right_limit {
+            spans.push(Span::styled(
+                " ".repeat((right_limit - cursor_x) as usize),
+                bar_bg,
+            ));
+        }
+    } else {
+        // List views (Machines / Agents / Files): compact tab strip without
+        // wasting columns on a wide logo.
+        let wide = area.width >= 58;
+        let mut tabs: Vec<(&str, Focus)> = Vec::with_capacity(3);
+        if !app.state.flatten {
+            tabs.push((if wide { " Machines " } else { " Mach " }, Focus::Machines));
+        }
+        tabs.push((
+            if app.file_manager.is_some() {
+                " Files "
+            } else {
+                " Agents "
+            },
+            Focus::Agents,
+        ));
+        tabs.push((
+            if preview_open {
+                " Preview "
+            } else if wide {
+                " Terminal "
+            } else {
+                " Term "
+            },
+            Focus::Recap,
+        ));
+
+        for (index, (label, focus)) in tabs.into_iter().enumerate() {
+            let gap = u16::from(index > 0);
+            let width = UnicodeWidthStr::width(label) as u16;
+            if cursor_x.saturating_add(gap).saturating_add(width) > right_limit {
+                break;
+            }
+            if gap > 0 {
+                spans.push(Span::styled(" ", bar_bg));
+                cursor_x = cursor_x.saturating_add(1);
+            }
+            let style = if active_focus == focus {
+                active_tab
+            } else {
+                inactive_tab
+            };
+            app.phone_buttons.push(PhoneButton {
+                area: Rect::new(cursor_x, area.y, width, 1),
+                action: PhoneAction::Focus(focus),
+            });
+            spans.push(Span::styled(label.to_string(), style));
+            cursor_x = cursor_x.saturating_add(width);
+        }
+
+        if let Some(chip) = inline_attention
+            && cursor_x
+                .saturating_add(1)
+                .saturating_add(inline_attention_width)
+                <= right_limit
+        {
+            spans.push(Span::styled(" ", bar_bg));
+            cursor_x = cursor_x.saturating_add(1);
+            app.attention_banner = Some(Rect::new(cursor_x, area.y, inline_attention_width, 1));
             spans.push(Span::styled(
                 chip,
                 Style::default()
@@ -490,59 +716,69 @@ fn draw_phone_header(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     .bg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ));
-            cursor_x = cursor_x.saturating_add(width);
+            cursor_x = cursor_x.saturating_add(inline_attention_width);
         }
-    }
 
-    // Help button on the far right, plus compact fleet counts if room allows.
-    let help_label = " ? ";
-    let help_width = UnicodeWidthStr::width(help_label) as u16;
-    let counts = format!("{online}/{enabled} {running}r");
-    let counts_width = UnicodeWidthStr::width(counts.as_str()) as u16;
-    let remaining = right_limit.saturating_sub(cursor_x);
-    if remaining >= counts_width + help_width + 3 {
-        let pad = remaining - counts_width - help_width - 2;
-        if pad > 0 {
-            spans.push(Span::raw(" ".repeat(pad as usize)));
-            cursor_x = cursor_x.saturating_add(pad);
+        let counts = format!("{online}/{enabled} {running}r");
+        let counts_width = UnicodeWidthStr::width(counts.as_str()) as u16;
+        let remaining = right_limit.saturating_sub(cursor_x);
+        if remaining >= counts_width + help_width + 2 {
+            let pad = remaining - counts_width - help_width - 1;
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad as usize), bar_bg));
+                cursor_x = cursor_x.saturating_add(pad);
+            }
+            spans.push(Span::styled(
+                counts,
+                Style::default().fg(Color::Gray).bg(PHONE_BAR_BG),
+            ));
+            spans.push(Span::styled(" ", bar_bg));
+            cursor_x = cursor_x.saturating_add(counts_width + 1);
+            app.phone_buttons.push(PhoneButton {
+                area: Rect::new(cursor_x, area.y, help_width, 1),
+                action: PhoneAction::Key(KeyCode::Char('?'), KeyModifiers::NONE),
+            });
+            spans.push(Span::styled(
+                help_label,
+                Style::default().fg(Color::Gray).bg(GROUP_BAND),
+            ));
+            cursor_x = cursor_x.saturating_add(help_width);
+        } else if remaining > help_width {
+            let pad = remaining - help_width;
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad as usize), bar_bg));
+                cursor_x = cursor_x.saturating_add(pad);
+            }
+            app.phone_buttons.push(PhoneButton {
+                area: Rect::new(cursor_x, area.y, help_width, 1),
+                action: PhoneAction::Key(KeyCode::Char('?'), KeyModifiers::NONE),
+            });
+            spans.push(Span::styled(
+                help_label,
+                Style::default().fg(Color::Gray).bg(GROUP_BAND),
+            ));
+            cursor_x = cursor_x.saturating_add(help_width);
         }
-        spans.push(Span::styled(counts, Style::default().fg(MUTED)));
-        spans.push(Span::raw(" "));
-        cursor_x = cursor_x.saturating_add(counts_width + 1);
-        app.phone_buttons.push(PhoneButton {
-            area: Rect::new(cursor_x, area.y, help_width, 1),
-            action: PhoneAction::Key(KeyCode::Char('?'), KeyModifiers::NONE),
-        });
-        spans.push(Span::styled(
-            help_label,
-            Style::default().fg(Color::Gray).bg(GROUP_BAND),
-        ));
-    } else if remaining > help_width {
-        let pad = remaining - help_width - 1;
-        if pad > 0 {
-            spans.push(Span::raw(" ".repeat(pad as usize)));
-            cursor_x = cursor_x.saturating_add(pad);
+        if cursor_x < right_limit {
+            spans.push(Span::styled(
+                " ".repeat((right_limit - cursor_x) as usize),
+                bar_bg,
+            ));
         }
-        spans.push(Span::raw(" "));
-        cursor_x = cursor_x.saturating_add(1);
-        app.phone_buttons.push(PhoneButton {
-            area: Rect::new(cursor_x, area.y, help_width, 1),
-            action: PhoneAction::Key(KeyCode::Char('?'), KeyModifiers::NONE),
-        });
-        spans.push(Span::styled(
-            help_label,
-            Style::default().fg(Color::Gray).bg(GROUP_BAND),
-        ));
     }
 
     let mut lines = vec![Line::from(spans)];
     if area.height >= 2
         && let Some((_, target, label)) = attention.first()
     {
-        let badge = format!(" INPUT REQUIRED {} ", attention.len());
+        let badge = if area.width >= 48 {
+            format!(" INPUT REQUIRED {} ", attention.len())
+        } else {
+            format!(" !{} INPUT ", attention.len())
+        };
         let rest_room =
-            (area.width as usize).saturating_sub(UnicodeWidthStr::width(badge.as_str()) + 2);
-        let detail = truncate(&format!("{target} / {label}"), rest_room);
+            (area.width as usize).saturating_sub(UnicodeWidthStr::width(badge.as_str()) + 1);
+        let detail = truncate(&format!("{target}/{label}"), rest_room);
         lines.push(Line::from(vec![
             Span::styled(
                 badge,
@@ -551,17 +787,70 @@ fn draw_phone_header(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     .bg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("  {detail}"), Style::default().fg(Color::Yellow)),
+            Span::styled(format!(" {detail}"), Style::default().fg(Color::Yellow)),
         ]));
         app.attention_banner = Some(Rect::new(area.x, area.y + 1, area.width, 1));
     }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+type ControlGroup = Vec<(&'static str, Style, PhoneAction)>;
+
+fn render_phone_control_row(
+    frame: &mut Frame<'_>,
+    buttons: &mut Vec<PhoneButton>,
+    row_area: Rect,
+    groups: Vec<ControlGroup>,
+) {
+    if row_area.width == 0 || row_area.height == 0 {
+        return;
+    }
+    let mut spans = Vec::new();
+    let mut cursor_x = row_area.x;
+    let right_limit = row_area.x.saturating_add(row_area.width);
+    if row_area.width >= 36 && cursor_x < right_limit {
+        spans.push(Span::raw(" "));
+        cursor_x = cursor_x.saturating_add(1);
+    }
+    let mut placed_any = false;
+    for group in groups {
+        let group_width: u16 = group
+            .iter()
+            .enumerate()
+            .map(|(index, (label, _, _))| {
+                UnicodeWidthStr::width(*label) as u16 + u16::from(index > 0)
+            })
+            .sum();
+        let leading_gap = u16::from(placed_any);
+        if cursor_x
+            .saturating_add(leading_gap)
+            .saturating_add(group_width)
+            > right_limit
+        {
+            continue;
+        }
+        for (label, style, action) in group {
+            if placed_any {
+                spans.push(Span::raw(" "));
+                cursor_x = cursor_x.saturating_add(1);
+            }
+            let width = UnicodeWidthStr::width(label) as u16;
+            buttons.push(PhoneButton {
+                area: Rect::new(cursor_x, row_area.y, width, 1),
+                action,
+            });
+            spans.push(Span::styled(label.to_string(), style));
+            cursor_x = cursor_x.saturating_add(width);
+            placed_any = true;
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), row_area);
+}
+
 /// On-screen control keys for phone terminals (such as Termius / Terminus),
 /// where Esc, arrows, Tab, Enter, Ctrl-C, and paging are awkward on a soft
-/// keyboard. Buttons are added in priority order (with directional pairs kept
-/// together) and each rendered pill records its exact cell rectangle.
+/// keyboard. Uses a two-row ergonomic thumb dock when height allows, keeping
+/// primary actions on row 1 and D-pad/paging/mode controls on row 2.
 fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -591,28 +880,29 @@ fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let key = |code: KeyCode| PhoneAction::Key(code, KeyModifiers::NONE);
     let ctrl = |ch: char| PhoneAction::Key(KeyCode::Char(ch), KeyModifiers::CONTROL);
     let ch = |c: char| PhoneAction::Key(KeyCode::Char(c), KeyModifiers::NONE);
-    let pg_up_label = if area.width >= 50 {
+    let pg_up_label = if area.width >= 48 {
         " Pg↑ "
     } else {
         " P↑ "
     };
-    let pg_dn_label = if area.width >= 50 {
+    let pg_dn_label = if area.width >= 48 {
         " Pg↓ "
     } else {
         " P↓ "
     };
 
-    // Each group is placed atomically so pairs like ←/→ or Pg↑/Pg↓ never
-    // appear with only one half on a narrow phone.
-    let mut groups: Vec<Vec<(&str, Style, PhoneAction)>> = Vec::new();
+    let mut row1: Vec<ControlGroup> = Vec::new();
+    let mut row2: Vec<ControlGroup> = Vec::new();
+    let two_rows = area.height >= 2;
+
     if let Some(modal) = app.modal.as_ref() {
         match modal {
             Modal::Approval(_) => {
-                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
-                groups.push(vec![(" Allow ", ok_style, ch('y'))]);
-                groups.push(vec![(" Always ", primary_style, ch('a'))]);
-                groups.push(vec![(" Deny ", danger_style, ch('n'))]);
-                groups.push(vec![
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![(" Allow ", ok_style, ch('y'))]);
+                row1.push(vec![(" Always ", primary_style, ch('a'))]);
+                row1.push(vec![(" Deny ", danger_style, ch('n'))]);
+                row1.push(vec![
                     (" ← ", key_style, key(KeyCode::Left)),
                     (" → ", key_style, key(KeyCode::Right)),
                 ]);
@@ -623,31 +913,102 @@ fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             | Modal::ConfirmHistoryReference { .. }
             | Modal::ConfirmForcedUpdate { .. }
             | Modal::UpdatePrompt(_) => {
-                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
-                groups.push(vec![(" Yes ", ok_style, ch('y'))]);
-                groups.push(vec![(" No ", danger_style, ch('n'))]);
-                groups.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![(" Yes ", ok_style, ch('y'))]);
+                row1.push(vec![(" No ", danger_style, ch('n'))]);
+                row1.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
             }
             Modal::Help(_) => {
-                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
-                groups.push(vec![
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![
                     (" ↑ ", key_style, key(KeyCode::Up)),
                     (" ↓ ", key_style, key(KeyCode::Down)),
                 ]);
-                groups.push(vec![
+                row1.push(vec![
                     (pg_up_label, nav_style, key(KeyCode::PageUp)),
                     (pg_dn_label, nav_style, key(KeyCode::PageDown)),
                 ]);
             }
-            _ => {
-                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
-                groups.push(vec![
+            Modal::Launch(_) => {
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![(" Next ⏎ ", primary_style, key(KeyCode::Enter))]);
+                row1.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
+                row1.push(vec![
+                    (" ← ", key_style, key(KeyCode::Left)),
+                    (" → ", key_style, key(KeyCode::Right)),
+                ]);
+                row1.push(vec![
                     (" ↑ ", key_style, key(KeyCode::Up)),
                     (" ↓ ", key_style, key(KeyCode::Down)),
                 ]);
-                groups.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
-                groups.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
-                groups.push(vec![
+            }
+            Modal::Temporal(_) => {
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![(" Start ⏎ ", primary_style, key(KeyCode::Enter))]);
+                row1.push(vec![
+                    (" ← ", key_style, key(KeyCode::Left)),
+                    (" → ", key_style, key(KeyCode::Right)),
+                ]);
+            }
+            Modal::Profiles(form) => {
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                if form.creating.is_some() {
+                    row1.push(vec![(" Create ⏎ ", primary_style, key(KeyCode::Enter))]);
+                } else {
+                    row1.push(vec![(" Use ⏎ ", primary_style, key(KeyCode::Enter))]);
+                    row1.push(vec![(" +New ", key_style, ch('n'))]);
+                    row1.push(vec![(" Del ", danger_style, ch('d'))]);
+                    row1.push(vec![
+                        (" ↑ ", key_style, key(KeyCode::Up)),
+                        (" ↓ ", key_style, key(KeyCode::Down)),
+                    ]);
+                }
+            }
+            Modal::PathPicker(_) => {
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![(" Use ⏎ ", ok_style, key(KeyCode::Enter))]);
+                row1.push(vec![(" ← Up ", key_style, key(KeyCode::Left))]);
+                row1.push(vec![(" Open → ", primary_style, key(KeyCode::Right))]);
+                row1.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+            }
+            Modal::Resume(_) => {
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![(" Start ⏎ ", primary_style, key(KeyCode::Enter))]);
+                row1.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                row1.push(vec![(" ← Back ", nav_style, key(KeyCode::Left))]);
+            }
+            Modal::Search(_) => {
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![(" Open ⏎ ", primary_style, key(KeyCode::Enter))]);
+                row1.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+            }
+            Modal::Board(_) => {
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
+                row1.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                row1.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
+            }
+            _ => {
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                row1.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
+                ]);
+                row1.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
+                row1.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
+                row1.push(vec![
                     (" ← ", key_style, key(KeyCode::Left)),
                     (" → ", key_style, key(KeyCode::Right)),
                 ]);
@@ -655,33 +1016,43 @@ fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
     } else if let Some(form) = app.file_manager.as_ref() {
         if form.preview_path.is_some() {
-            if form
+            let has_sel = form
                 .preview_selection
-                .is_some_and(|selection| selection.anchor != selection.cursor)
-            {
-                groups.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
+                .is_some_and(|selection| selection.anchor != selection.cursor);
+            if has_sel {
+                row1.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
             }
-            groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
-            groups.push(vec![
-                (" ↑ ", key_style, key(KeyCode::Up)),
-                (" ↓ ", key_style, key(KeyCode::Down)),
-            ]);
-            groups.push(vec![(" Top ", nav_style, ch('g'))]);
-            groups.push(vec![(
+            row1.push(vec![(" ← Files ", esc_style, key(KeyCode::Esc))]);
+            row1.push(vec![(" Top ", nav_style, ch('g'))]);
+            row1.push(vec![(
                 " End ",
                 nav_style,
                 PhoneAction::Key(KeyCode::Char('G'), KeyModifiers::SHIFT),
             )]);
-            groups.push(vec![(" Rld ", nav_style, ch('r'))]);
-        } else {
-            groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
-            groups.push(vec![
+            row1.push(vec![(" Rld ", nav_style, ch('r'))]);
+            row2.push(vec![
                 (" ↑ ", key_style, key(KeyCode::Up)),
                 (" ↓ ", key_style, key(KeyCode::Down)),
             ]);
-            groups.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
-            groups.push(vec![(" Up ", key_style, key(KeyCode::Left))]);
-            groups.push(vec![(" Close ", danger_style, ctrl('f'))]);
+            row2.push(vec![
+                (pg_up_label, nav_style, key(KeyCode::PageUp)),
+                (pg_dn_label, nav_style, key(KeyCode::PageDown)),
+            ]);
+            row2.push(vec![(" Close ", danger_style, ctrl('f'))]);
+        } else {
+            row1.push(vec![(" ← Up ", key_style, key(KeyCode::Left))]);
+            row1.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
+            row1.push(vec![(" Find ", nav_style, ch('/'))]);
+            row1.push(vec![(" Close ", danger_style, ctrl('f'))]);
+            row2.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+            row2.push(vec![
+                (" ↑ ", key_style, key(KeyCode::Up)),
+                (" ↓ ", key_style, key(KeyCode::Down)),
+            ]);
+            row2.push(vec![
+                (pg_up_label, nav_style, key(KeyCode::PageUp)),
+                (pg_dn_label, nav_style, key(KeyCode::PageDown)),
+            ]);
         }
     } else {
         let active_focus = if app.state.flatten && app.focus == Focus::Machines {
@@ -693,113 +1064,135 @@ fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             .terminal_selection
             .is_some_and(|selection| selection.anchor != selection.cursor);
         match active_focus {
-            Focus::Recap if app.interactive => {
+            Focus::Recap if app.history_offset > 0 => {
+                row1.push(vec![(" ↓ Live ", primary_style, PhoneAction::JumpToLive)]);
                 if has_terminal_selection {
-                    groups.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
+                    row1.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
                 }
-                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
-                groups.push(vec![
+                row1.push(vec![
+                    (pg_up_label, key_style, key(KeyCode::PageUp)),
+                    (pg_dn_label, key_style, key(KeyCode::PageDown)),
+                ]);
+                row1.push(vec![(" Type ", ok_style, key(KeyCode::Enter))]);
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+
+                row2.push(vec![
                     (" ↑ ", key_style, key(KeyCode::Up)),
                     (" ↓ ", key_style, key(KeyCode::Down)),
                 ]);
-                groups.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
-                groups.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
-                groups.push(vec![(" ^C ", danger_style, ctrl('c'))]);
-                groups.push(vec![(" Paste ", nav_style, PhoneAction::Paste)]);
-                groups.push(vec![
-                    (" ← ", key_style, key(KeyCode::Left)),
-                    (" → ", key_style, key(KeyCode::Right)),
+                row2.push(vec![(" Files ", nav_style, ctrl('f'))]);
+                row2.push(vec![(" Rfr ", nav_style, PhoneAction::Refresh)]);
+            }
+            Focus::Recap if app.interactive => {
+                if two_rows {
+                    if has_terminal_selection {
+                        row1.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
+                    }
+                    row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                    row1.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
+                    row1.push(vec![(
+                        " S-Tab ",
+                        nav_style,
+                        PhoneAction::Key(KeyCode::BackTab, KeyModifiers::SHIFT),
+                    )]);
+                    row1.push(vec![(" ^C ", danger_style, ctrl('c'))]);
+                    row1.push(vec![(" Paste ", nav_style, PhoneAction::Paste)]);
+                    row1.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
+
+                    row2.push(vec![
+                        (" ← ", key_style, key(KeyCode::Left)),
+                        (" ↑ ", key_style, key(KeyCode::Up)),
+                        (" ↓ ", key_style, key(KeyCode::Down)),
+                        (" → ", key_style, key(KeyCode::Right)),
+                    ]);
+                    row2.push(vec![
+                        (pg_up_label, nav_style, key(KeyCode::PageUp)),
+                        (pg_dn_label, nav_style, key(KeyCode::PageDown)),
+                    ]);
+                    row2.push(vec![(" Done ", esc_style, PhoneAction::ExitInput)]);
+                } else {
+                    if has_terminal_selection {
+                        row1.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
+                    }
+                    row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                    row1.push(vec![
+                        (" ↑ ", key_style, key(KeyCode::Up)),
+                        (" ↓ ", key_style, key(KeyCode::Down)),
+                    ]);
+                    row1.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
+                    row1.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
+                    row1.push(vec![(" ^C ", danger_style, ctrl('c'))]);
+                    row1.push(vec![(" Done ", esc_style, PhoneAction::ExitInput)]);
+                }
+            }
+            Focus::Recap => {
+                row1.push(vec![(" Type ", primary_style, key(KeyCode::Enter))]);
+                if has_terminal_selection {
+                    row1.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
+                }
+                row1.push(vec![(" Paste ", nav_style, PhoneAction::Paste)]);
+                row1.push(vec![(" Files ", nav_style, ctrl('f'))]);
+                row1.push(vec![(" Rfr ", nav_style, PhoneAction::Refresh)]);
+                row1.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+
+                row2.push(vec![
+                    (" ↑ ", key_style, key(KeyCode::Up)),
+                    (" ↓ ", key_style, key(KeyCode::Down)),
                 ]);
-                groups.push(vec![
+                row2.push(vec![
                     (pg_up_label, nav_style, key(KeyCode::PageUp)),
                     (pg_dn_label, nav_style, key(KeyCode::PageDown)),
                 ]);
-                groups.push(vec![(
-                    " S-Tab ",
-                    nav_style,
-                    PhoneAction::Key(KeyCode::BackTab, KeyModifiers::SHIFT),
-                )]);
-            }
-            Focus::Recap => {
-                if has_terminal_selection {
-                    groups.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
-                }
-                groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
-                groups.push(vec![
-                    (" ↑ ", key_style, key(KeyCode::Up)),
-                    (" ↓ ", key_style, key(KeyCode::Down)),
-                ]);
-                groups.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
-                groups.push(vec![(" Files ", nav_style, ctrl('f'))]);
+                row2.push(vec![(" Prof ", nav_style, PhoneAction::OpenProfiles)]);
+                row2.push(vec![(" Arch ", danger_style, PhoneAction::Archive)]);
             }
             Focus::Agents => {
+                row1.push(vec![(" +New ", primary_style, ch('n'))]);
+                row1.push(vec![(" Tmp ", key_style, ch('t'))]);
+                row1.push(vec![(" Find ", nav_style, ch('/'))]);
+                row1.push(vec![(" Files ", nav_style, ctrl('f'))]);
+                row1.push(vec![(" Board ", nav_style, PhoneAction::OpenBoard)]);
+
                 if !app.state.flatten {
-                    groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
+                    row2.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
                 }
-                groups.push(vec![
+                row2.push(vec![
                     (" ↑ ", key_style, key(KeyCode::Up)),
                     (" ↓ ", key_style, key(KeyCode::Down)),
                 ]);
-                groups.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
-                groups.push(vec![(" New ", key_style, ch('n'))]);
-                groups.push(vec![(" Tmp ", key_style, ch('t'))]);
-                groups.push(vec![(" Files ", nav_style, ctrl('f'))]);
-                groups.push(vec![(" / ", nav_style, ch('/'))]);
+                row2.push(vec![(" Open ", key_style, key(KeyCode::Enter))]);
+                row2.push(vec![(" Prof ", nav_style, PhoneAction::OpenProfiles)]);
+                row2.push(vec![(" Set ", nav_style, ch(','))]);
+                row2.push(vec![(" Arch ", danger_style, PhoneAction::Archive)]);
             }
             Focus::Machines => {
-                groups.push(vec![
+                row1.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
+                row1.push(vec![(" Toggle ", key_style, ch(' '))]);
+                row1.push(vec![(" +New ", key_style, ch('n'))]);
+                row1.push(vec![(" Find ", nav_style, ch('/'))]);
+                row1.push(vec![(" Board ", nav_style, PhoneAction::OpenBoard)]);
+
+                row2.push(vec![
                     (" ↑ ", key_style, key(KeyCode::Up)),
                     (" ↓ ", key_style, key(KeyCode::Down)),
                 ]);
-                groups.push(vec![(" Open ", primary_style, key(KeyCode::Enter))]);
-                groups.push(vec![(" Toggle ", key_style, ch(' '))]);
-                groups.push(vec![(" New ", key_style, ch('n'))]);
-                groups.push(vec![(" Set ", nav_style, ch(','))]);
-                groups.push(vec![(" / ", nav_style, ch('/'))]);
+                row2.push(vec![(" Chat ", nav_style, ch('c'))]);
+                row2.push(vec![(" Set ", nav_style, ch(','))]);
+                row2.push(vec![(" Rfr ", nav_style, PhoneAction::Refresh)]);
             }
         }
     }
 
-    let mut spans = Vec::new();
-    let mut cursor_x = area.x;
-    let right_limit = area.x.saturating_add(area.width);
-    if cursor_x < right_limit {
-        spans.push(Span::raw(" "));
-        cursor_x = cursor_x.saturating_add(1);
+    if two_rows && !row2.is_empty() {
+        let top_row = Rect::new(area.x, area.y, area.width, 1);
+        let bottom_row = Rect::new(area.x, area.y + 1, area.width, 1);
+        render_phone_control_row(frame, &mut app.phone_buttons, top_row, row1);
+        render_phone_control_row(frame, &mut app.phone_buttons, bottom_row, row2);
+    } else {
+        let single_row = Rect::new(area.x, area.y, area.width, 1);
+        row1.extend(row2);
+        render_phone_control_row(frame, &mut app.phone_buttons, single_row, row1);
     }
-    let mut placed_any = false;
-    for group in groups {
-        let group_width: u16 = group
-            .iter()
-            .enumerate()
-            .map(|(index, (label, _, _))| {
-                UnicodeWidthStr::width(*label) as u16 + u16::from(index > 0)
-            })
-            .sum();
-        let leading_gap = u16::from(placed_any);
-        if cursor_x
-            .saturating_add(leading_gap)
-            .saturating_add(group_width)
-            > right_limit
-        {
-            continue;
-        }
-        for (label, style, action) in group {
-            if placed_any {
-                spans.push(Span::raw(" "));
-                cursor_x = cursor_x.saturating_add(1);
-            }
-            let width = UnicodeWidthStr::width(label) as u16;
-            app.phone_buttons.push(PhoneButton {
-                area: Rect::new(cursor_x, area.y, width, 1),
-                action,
-            });
-            spans.push(Span::styled(label.to_string(), style));
-            cursor_x = cursor_x.saturating_add(width);
-            placed_any = true;
-        }
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_content(frame: &mut Frame<'_>, app: &mut App, area: Rect, portrait: bool, compact: bool) {
@@ -815,6 +1208,7 @@ fn draw_content(frame: &mut Frame<'_>, app: &mut App, area: Rect, portrait: bool
         draw_agents(frame, app, agent_area);
     } else {
         app.agent_rows.clear();
+        app.agent_fold_hits.clear();
     }
     if let Some(recap_area) = panes.recap {
         draw_terminal_panel(frame, app, recap_area);
@@ -1229,13 +1623,14 @@ fn draw_machines(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .position(|(row, _)| *row == app.selected_machine_row());
     app.machine_rows = rows;
     app.machine_list_state.select(selected);
+    let phone = app.phone_mode();
     let title = if app.state.hide_disabled {
         " Machines - enabled "
     } else {
         " Machines "
     };
     let list = List::new(items)
-        .block(panel(title, app.focus == Focus::Machines))
+        .block(pane_block(title, app.focus == Focus::Machines, phone))
         .highlight_style(list_highlight_style(app.focus == Focus::Machines, false))
         .highlight_symbol(if app.focus == Focus::Machines {
             "> "
@@ -1246,10 +1641,12 @@ fn draw_machines(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 }
 
 fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let phone = app.phone_mode();
+    app.agent_fold_hits.clear();
     if let Some(form) = app.file_manager.as_mut() {
         app.agent_rows.clear();
         app.archive_row = None;
-        draw_file_browser(frame, form, area, app.focus == Focus::Agents);
+        draw_file_browser(frame, form, area, app.focus == Focus::Agents, phone);
         return;
     }
     let sessions: Vec<_> = app
@@ -1302,6 +1699,7 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // pane can still be told which one it fell out of. Empty for the rows that
     // belong to no folder — the bands themselves, the watches, the archive.
     let mut row_groups: Vec<String> = Vec::new();
+    let mut fold_badges: Vec<(usize, String, u16, u16)> = Vec::new();
     let mut selected_row = None;
     let mut previous_group = String::new();
     let mut archive_header_added = false;
@@ -1368,8 +1766,14 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             } else {
                 Color::Gray
             };
+            let group_budget = area.width.saturating_sub(if phone { 2 } else { 4 }) as usize;
+            let display_group = format_group_label(
+                app.state.flatten.then_some(session.target_id.as_str()),
+                folder,
+                group_budget,
+            );
             let spans = vec![Span::styled(
-                truncate(&group, area.width.saturating_sub(4) as usize),
+                display_group,
                 Style::default().fg(colour).add_modifier(Modifier::BOLD),
             )];
             // A band across the whole row is what separates one folder's agents
@@ -1451,6 +1855,14 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             text
         });
         let count_width = count.as_deref().map(str::len).unwrap_or_default();
+        let label_budget = (area.width as usize).saturating_sub(
+            (if phone { 6 } else { 10 }) + UnicodeWidthStr::width(branch.as_str()) + count_width,
+        );
+        let display_label = truncate(session.display_label(), label_budget);
+        let badge_x_offset = (UnicodeWidthStr::width(branch.as_str())
+            + UnicodeWidthStr::width(activity)
+            + 1
+            + UnicodeWidthStr::width(display_label.as_str())) as u16;
         let mut label = vec![
             Span::styled(branch.clone(), Style::default().fg(MUTED)),
             Span::styled(
@@ -1467,14 +1879,13 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             ),
             Span::raw(" "),
             Span::styled(
-                truncate(
-                    session.display_label(),
-                    (area.width as usize).saturating_sub(10 + branch.chars().count() + count_width),
-                ),
+                display_label,
                 agent_style(Style::default().fg(Color::White)),
             ),
         ];
         if let Some(count) = count {
+            let bw = UnicodeWidthStr::width(count.as_str()) as u16;
+            fold_badges.push((row, session.id.clone(), badge_x_offset, bw));
             label.push(Span::styled(
                 count,
                 if shape.attention {
@@ -1490,34 +1901,72 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
         let mut lines = vec![Line::from(label)];
         if selected {
-            let value_width = area.width.saturating_sub(14) as usize;
-            lines.push(Line::from(vec![
-                Span::styled("    folder  ", agent_style(Style::default().fg(MUTED))),
-                Span::styled(
-                    truncate(folder, value_width),
-                    agent_style(Style::default().fg(Color::Gray)),
-                ),
-            ]));
-            lines.push(Line::from(vec![
-                Span::styled("    status  ", agent_style(Style::default().fg(MUTED))),
-                Span::styled(
-                    format!("{icon} {runtime_name}  {state}"),
+            if phone {
+                // On a narrow phone the folder band already sits directly above
+                // top-level rows, so collapse the selected details into one
+                // crisp metadata line (and show folder only for subagents).
+                let short_state = if app.is_restoring(&session.target_id, &session.id) {
+                    "restoring..."
+                } else if recoverable && app.is_restorable(&session.target_id, &session.id) {
+                    "backup · tap to restore"
+                } else if recoverable {
+                    "backup · read-only"
+                } else if session.dead {
+                    "archived · tap to resume"
+                } else if session.needs_attention {
+                    "waiting for input"
+                } else if session.working {
+                    "working"
+                } else {
+                    "idle"
+                };
+                let mut detail = format!("  {icon} {runtime_name} · {short_state}");
+                if shape.descendants > 0 {
+                    detail.push_str(&format!(" · {} sub", shape.descendants));
+                }
+                lines.push(Line::from(Span::styled(
+                    truncate(&detail, area.width.saturating_sub(3) as usize),
                     agent_style(Style::default().fg(state_color)),
-                ),
-            ]));
-            if shape.descendants > 0 {
-                lines.push(Line::from(vec![
-                    Span::styled("    task    ", agent_style(Style::default().fg(MUTED))),
-                    Span::styled(
-                        format!(
-                            "{} subagent{}  space {}",
-                            shape.descendants,
-                            if shape.descendants == 1 { "" } else { "s" },
-                            if shape.folded { "lists" } else { "folds" }
+                )));
+                if shape.depth > 0 {
+                    lines.push(Line::from(vec![
+                        Span::styled("  dir ", agent_style(Style::default().fg(MUTED))),
+                        Span::styled(
+                            truncate_path_tail(folder, area.width.saturating_sub(9) as usize),
+                            agent_style(Style::default().fg(Color::Gray)),
                         ),
+                    ]));
+                }
+            } else {
+                let value_width = area.width.saturating_sub(14) as usize;
+                lines.push(Line::from(vec![
+                    Span::styled("    folder  ", agent_style(Style::default().fg(MUTED))),
+                    Span::styled(
+                        truncate_path_tail(folder, value_width),
                         agent_style(Style::default().fg(Color::Gray)),
                     ),
                 ]));
+                lines.push(Line::from(vec![
+                    Span::styled("    status  ", agent_style(Style::default().fg(MUTED))),
+                    Span::styled(
+                        format!("{icon} {runtime_name}  {state}"),
+                        agent_style(Style::default().fg(state_color)),
+                    ),
+                ]));
+                if shape.descendants > 0 {
+                    lines.push(Line::from(vec![
+                        Span::styled("    task    ", agent_style(Style::default().fg(MUTED))),
+                        Span::styled(
+                            format!(
+                                "{} subagent{}  space {}",
+                                shape.descendants,
+                                if shape.descendants == 1 { "" } else { "s" },
+                                if shape.folded { "lists" } else { "folds" }
+                            ),
+                            agent_style(Style::default().fg(Color::Gray)),
+                        ),
+                    ]));
+                }
             }
         }
         let height = lines.len() as u16;
@@ -1556,7 +2005,7 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         " Agents by folder "
     };
     let list = List::new(items)
-        .block(panel(title, app.focus == Focus::Agents))
+        .block(pane_block(title, app.focus == Focus::Agents, phone))
         .highlight_style(list_highlight_style(app.focus == Focus::Agents, true))
         .highlight_symbol(if app.focus == Focus::Agents {
             "> "
@@ -1565,11 +2014,37 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         });
     frame.render_stateful_widget(list, area, &mut app.agent_list_state);
 
+    let offset = app.agent_list_state.offset();
+    // Map visible fold badges to screen rectangles so tapping `[+] 2` folds or
+    // unfolds subagents without opening the parent terminal.
+    let content_x = area.x.saturating_add(if phone { 2 } else { 3 });
+    let max_y = area
+        .y
+        .saturating_add(area.height.saturating_sub(u16::from(!phone)));
+    let mut row_y = area.y.saturating_add(1);
+    for (row_index, (_, height)) in app.agent_rows.iter().enumerate().skip(offset) {
+        if row_y >= max_y {
+            break;
+        }
+        if let Some((_, session_id, x_off, width)) =
+            fold_badges.iter().find(|(idx, _, _, _)| *idx == row_index)
+        {
+            let x = content_x.saturating_add(*x_off);
+            let avail = area.x.saturating_add(area.width).saturating_sub(x);
+            if avail > 0 {
+                app.agent_fold_hits.push((
+                    session_id.clone(),
+                    Rect::new(x, row_y, (*width).min(avail), 1),
+                ));
+            }
+        }
+        row_y = row_y.saturating_add(*height);
+    }
+
     // A folder band scrolls away with the rows above it, and the agent left at
     // the top of the pane is then in no folder at all — the one row on screen
     // that cannot say where it is. Repeat the band it fell out of along the
     // pane's own edge, which costs no row and reads in the same colour.
-    let offset = app.agent_list_state.offset();
     let scrolled_out_of = row_groups
         .get(offset)
         .filter(|group| !group.is_empty())
@@ -1584,7 +2059,11 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let room = (area.width as usize).saturating_sub(UnicodeWidthStr::width(title) + 5);
         if room >= 4 {
             let (attention, working) = state_by_group.get(group).copied().unwrap_or_default();
-            let text = format!(" {} ", truncate(group, room));
+            let shortened = match group.split_once("  ") {
+                Some((target, folder)) => format_group_label(Some(target), folder, room),
+                None => truncate_path_tail(group, room),
+            };
+            let text = format!(" {shortened} ");
             let width = UnicodeWidthStr::width(text.as_str()) as u16;
             frame.buffer_mut().set_string(
                 area.x + area.width.saturating_sub(width + 1),
@@ -1716,27 +2195,36 @@ fn draw_terminal_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     } else {
         " Agent terminal ".into()
     };
-    let show_back = app.focus == Focus::Recap;
-    app.terminal_back = show_back.then(|| Rect::new(area.x + 1, area.y, 8.min(area.width), 1));
-    let mut title_spans = Vec::new();
-    if show_back {
-        title_spans.push(Span::styled(
-            " ← Back ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let inner = if app.phone_mode() {
+        // Phone mode renders the terminal full-bleed: the top app bar already
+        // carries back navigation, session title, and INPUT/VIEW/scroll status.
+        app.terminal_back = None;
+        area
+    } else {
+        let show_back = app.focus == Focus::Recap;
+        app.terminal_back = show_back.then(|| Rect::new(area.x + 1, area.y, 8.min(area.width), 1));
+        let mut title_spans = Vec::new();
+        if show_back {
+            title_spans.push(Span::styled(
+                " ← Back ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            title_spans.push(Span::raw(" "));
+        }
+        title_spans.push(Span::raw(title.trim().to_string()));
         title_spans.push(Span::raw(" "));
-    }
-    title_spans.push(Span::raw(title.trim().to_string()));
-    title_spans.push(Span::raw(" "));
-    let block = Block::default()
-        .title(Line::from(title_spans))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if show_back { ACCENT } else { Color::DarkGray }));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+        let block = Block::default()
+            .title(Line::from(title_spans))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if show_back { ACCENT } else { Color::DarkGray }));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    };
+    app.pane_layout.recap_inner = Some(inner);
     app.resize_agent_viewport(inner.width, inner.height);
 
     if app.attached_history_is_buffered() {
@@ -1802,19 +2290,25 @@ fn draw_forwarded_screen(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         Some(session) => format!(" {machine} / {} / snapshot via {via} ", session.kind),
         None => format!(" {machine} - reached through {via} "),
     };
-    let block = Block::default()
-        .title(Line::from(vec![
-            Span::raw(title.trim().to_string()),
-            Span::raw(" "),
-        ]))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if app.focus == Focus::Recap {
-            ACCENT
-        } else {
-            Color::DarkGray
-        }));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = if app.phone_mode() {
+        area
+    } else {
+        let block = Block::default()
+            .title(Line::from(vec![
+                Span::raw(title.trim().to_string()),
+                Span::raw(" "),
+            ]))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if app.focus == Focus::Recap {
+                ACCENT
+            } else {
+                Color::DarkGray
+            }));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    };
+    app.pane_layout.recap_inner = Some(inner);
     app.resize_agent_viewport(inner.width, inner.height);
 
     let waiting = |what: &str| {
@@ -2441,8 +2935,10 @@ fn draw_footer(frame: &mut Frame<'_>, app: &mut App, area: Rect, phone: bool) {
     // Something said on the board while nobody was reading gets a chip of its
     // own, after that one: it is news rather than a warning, and it is the one
     // piece of footer chrome that opens what it points at.
-    let board = if app.board.unread == 0 || area.width < 60 {
+    let board = if app.board.unread == 0 || (!phone && area.width < 60) {
         String::new()
+    } else if phone {
+        format!(" ●{} ", app.board.unread)
     } else {
         format!(" ● {} board ", app.board.unread)
     };
@@ -2574,12 +3070,19 @@ fn draw_approval_modal(frame: &mut Frame<'_>, prompt: &ApprovalPrompt, outer: Re
     );
 }
 
-fn draw_modal(frame: &mut Frame<'_>, modal: &mut Modal, outer: Rect, kinds: &[AgentKind]) {
+fn draw_modal(
+    frame: &mut Frame<'_>,
+    modal: &mut Modal,
+    outer: Rect,
+    kinds: &[AgentKind],
+    hits: &mut Vec<(ModalHit, Rect)>,
+    phone: bool,
+) {
     match modal {
-        Modal::Launch(form) => draw_launch_modal(frame, form, outer, kinds),
-        Modal::Profiles(form) => draw_profiles_modal(frame, form, outer),
-        Modal::Temporal(form) => draw_temporal_modal(frame, form, outer, kinds),
-        Modal::Moderator(form) => draw_moderator_modal(frame, form, outer, kinds),
+        Modal::Launch(form) => draw_launch_modal(frame, form, outer, kinds, hits, phone),
+        Modal::Profiles(form) => draw_profiles_modal(frame, form, outer, hits),
+        Modal::Temporal(form) => draw_temporal_modal(frame, form, outer, kinds, hits, phone),
+        Modal::Moderator(form) => draw_moderator_modal(frame, form, outer, kinds, hits, phone),
         Modal::PortForward(form) => draw_port_forward_modal(frame, form, outer),
         Modal::Channels(form) => draw_channels_modal(frame, form, outer),
         Modal::Approval(prompt) => draw_approval_modal(frame, prompt, outer),
@@ -2832,8 +3335,6 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &mut Modal, outer: Rect, kinds: &[Ag
             );
         }
         Modal::UpdatePrompt(prompt) => {
-            let area = centered_rect(64, 11, outer);
-            frame.render_widget(Clear, area);
             let action = if prompt.can_self_update {
                 "Update the installed bundle now? The change applies on the next launch."
             } else {
@@ -2841,30 +3342,61 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &mut Modal, outer: Rect, kinds: &[Ag
                  is updated elsewhere — with cargo, or by the package manager that owns it \
                  — but the cache is what updates machines."
             };
-            let text = vec![
-                Line::raw(""),
-                Line::styled(
-                    format!("muxloom {} is available", prompt.latest),
-                    Style::default().fg(Color::Yellow).bold(),
-                ),
-                // Two nightlies differ only by a commit count, so the build
-                // being left behind has to be on screen to make sense of it.
-                Line::styled(
-                    format!("this one is {}", prompt.current),
-                    Style::default().fg(MUTED),
-                ),
-                Line::raw(""),
-                Line::raw(action),
-                Line::raw(""),
-                Line::styled(
-                    "Enter/y update    Esc/n not now",
-                    Style::default().fg(MUTED),
-                ),
-                Line::styled(
-                    "(config: update_prompt, update_channel)",
-                    Style::default().fg(MUTED),
-                ),
-            ];
+            let target_w = 64u16.min(if outer.width <= 56 {
+                outer.width
+            } else {
+                outer.width.saturating_sub(2)
+            });
+            let inner_w = target_w.saturating_sub(2).max(1) as usize;
+            let headline = format!("muxloom {} is available", prompt.latest);
+            let current = format!("this one is {}", prompt.current);
+            let wrapped_rows = |text: &str| -> u16 {
+                // Word-wrapping can add a line compared to raw char division,
+                // so add 1 row of slack when wrapping multi-line prose.
+                let w = UnicodeWidthStr::width(text);
+                if w <= inner_w {
+                    1
+                } else {
+                    (w.div_ceil(inner_w) + 1) as u16
+                }
+            };
+            let tight = outer.height <= 18;
+            let needed_h = 2 // borders
+                + u16::from(!tight)
+                + wrapped_rows(&headline)
+                + wrapped_rows(&current)
+                + 1
+                + wrapped_rows(action)
+                + 1
+                + 2; // action hint + config hint
+            let area = centered_rect(64, needed_h.max(11), outer);
+            frame.render_widget(Clear, area);
+            let mut text = Vec::new();
+            if !tight {
+                text.push(Line::raw(""));
+            }
+            text.push(Line::styled(
+                headline,
+                Style::default().fg(Color::Yellow).bold(),
+            ));
+            // Two nightlies differ only by a commit count, so the build
+            // being left behind has to be on screen to make sense of it.
+            text.push(Line::styled(current, Style::default().fg(MUTED)));
+            text.push(Line::raw(""));
+            text.push(Line::raw(action));
+            text.push(Line::raw(""));
+            text.push(Line::styled(
+                if phone {
+                    "Yes update    No / Esc later"
+                } else {
+                    "Enter/y update    Esc/n not now"
+                },
+                Style::default().fg(MUTED),
+            ));
+            text.push(Line::styled(
+                "(config: update_prompt, update_channel)",
+                Style::default().fg(MUTED),
+            ));
             frame.render_widget(
                 Paragraph::new(text)
                     .alignment(Alignment::Center)
@@ -2925,8 +3457,8 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &mut Modal, outer: Rect, kinds: &[Ag
         Modal::Search(form) => draw_search_modal(frame, form, outer),
         // Drawn by `draw` instead, which still holds the board it reads from.
         Modal::Board(_) => {}
-        Modal::PathPicker(form) => draw_path_picker(frame, form, outer),
-        Modal::Resume(form) => draw_resume_modal(frame, form, outer),
+        Modal::PathPicker(form) => draw_path_picker(frame, form, outer, hits, phone),
+        Modal::Resume(form) => draw_resume_modal(frame, form, outer, hits, phone),
         Modal::RenameAgent { value, .. } => {
             let area = centered_rect(54, 8, outer);
             frame.render_widget(Clear, area);
@@ -2961,29 +3493,46 @@ fn draw_file_browser(
     form: &mut FileManagerForm,
     outer: Rect,
     focused: bool,
+    phone: bool,
 ) {
-    let title = format!(
-        " Files{}  {}:{}{} ",
-        if form.loading || form.searching {
-            " [loading]"
-        } else if form.error.is_some() {
-            " [error]"
-        } else {
-            ""
-        },
-        form.target.label,
-        truncate(&form.path, outer.width.saturating_sub(20) as usize),
-        if form.query.is_empty() {
-            String::new()
-        } else {
-            if form.query.starts_with('/') {
-                format!("  search: {}", &form.query[1..])
-            } else {
-                format!("  match: {}", form.query)
-            }
-        }
-    );
-    let block = panel(&title, focused);
+    let status_tag = if form.loading || form.searching {
+        " [loading]"
+    } else if form.error.is_some() {
+        " [error]"
+    } else {
+        ""
+    };
+    let query_suffix = if form.query.is_empty() {
+        String::new()
+    } else if form.query.starts_with('/') {
+        format!("  /{}", &form.query[1..])
+    } else {
+        format!("  match: {}", form.query)
+    };
+    let title = if phone {
+        let budget = (outer.width as usize).saturating_sub(
+            UnicodeWidthStr::width(status_tag) + UnicodeWidthStr::width(query_suffix.as_str()) + 4,
+        );
+        format!(
+            " {}{}{} ",
+            truncate_path_tail(&form.path, budget),
+            status_tag,
+            query_suffix
+        )
+    } else {
+        let prefix = format!(" Files{status_tag}  {}:", form.target.label);
+        let budget = (outer.width as usize).saturating_sub(
+            UnicodeWidthStr::width(prefix.as_str())
+                + UnicodeWidthStr::width(query_suffix.as_str())
+                + 3,
+        );
+        format!(
+            "{prefix}{}{} ",
+            truncate_path_tail(&form.path, budget),
+            query_suffix
+        )
+    };
+    let block = pane_block(&title, focused, phone);
     let inner = block.inner(outer);
     frame.render_widget(block, outer);
     let rows = Layout::default()
@@ -3083,6 +3632,18 @@ fn draw_file_browser(
     // else to say so: the rows look current and only the title carries a tag.
     let footer = if let Some(error) = form.error.as_deref().filter(|_| !form.entries.is_empty()) {
         error
+    } else if phone {
+        if form.loading || form.searching {
+            "Loading..."
+        } else if form.query.starts_with('/') {
+            if form.search_truncated {
+                "Too many matches — narrow your filter"
+            } else {
+                "Tap to open · Esc clears search"
+            }
+        } else {
+            "Tap item to open · ← Up parent · Find searches"
+        }
     } else if form.preview_path.is_some() {
         "Double-click/Enter close  Scroll or arrows page  Right-click parent"
     } else if form.loading || form.searching {
@@ -3109,19 +3670,26 @@ fn draw_file_browser(
 }
 
 fn draw_file_preview_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let phone = app.phone_mode();
     let path = app
         .file_manager
         .as_ref()
         .and_then(|form| form.preview_path.as_deref())
         .unwrap_or_default()
         .to_string();
-    let title = format!(
-        " Preview  {} ",
-        truncate(&path, area.width.saturating_sub(14) as usize)
-    );
-    let block = panel(&title, app.focus == Focus::Recap);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = if phone {
+        area
+    } else {
+        let title = format!(
+            " Preview  {} ",
+            truncate_path_tail(&path, area.width.saturating_sub(14) as usize)
+        );
+        let block = panel(&title, app.focus == Focus::Recap);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    };
+    app.pane_layout.recap_inner = Some(inner);
     let form = app
         .file_manager
         .as_mut()
@@ -3682,16 +4250,22 @@ fn draw_file_watch_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     else {
         return;
     };
-    let title = format!(
-        " Watching  {}  (x to stop) ",
-        truncate(
-            &app.file_watches[index].path,
-            area.width.saturating_sub(26) as usize
-        )
-    );
-    let block = panel(&title, app.focus == Focus::Recap);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = if app.phone_mode() {
+        area
+    } else {
+        let title = format!(
+            " Watching  {}  (x to stop) ",
+            truncate_path_tail(
+                &app.file_watches[index].path,
+                area.width.saturating_sub(26) as usize
+            )
+        );
+        let block = panel(&title, app.focus == Focus::Recap);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    };
+    app.pane_layout.recap_inner = Some(inner);
     let watch = &mut app.file_watches[index];
     // Reuse the preview pipeline: a watch is a file preview that keeps
     // refreshing. The styled body is cached per content, the way the browser's
@@ -4580,7 +5154,13 @@ fn help_row(shortcut: &'static str, action: &'static str) -> Line<'static> {
     ])
 }
 
-fn draw_path_picker(frame: &mut Frame<'_>, form: &PathPickerForm, outer: Rect) {
+fn draw_path_picker(
+    frame: &mut Frame<'_>,
+    form: &PathPickerForm,
+    outer: Rect,
+    hits: &mut Vec<(ModalHit, Rect)>,
+    phone: bool,
+) {
     let area = centered_rect(92, 27, outer);
     frame.render_widget(Clear, area);
     let title = format!(
@@ -4598,7 +5178,7 @@ fn draw_path_picker(frame: &mut Frame<'_>, form: &PathPickerForm, outer: Rect) {
     }
     if let Some(row) = modal_row(inner, 0) {
         frame.render_widget(
-            Paragraph::new(truncate(&form.path, inner.width as usize))
+            Paragraph::new(truncate_path_tail(&form.path, inner.width as usize))
                 .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
             row,
         );
@@ -4653,6 +5233,7 @@ fn draw_path_picker(frame: &mut Frame<'_>, form: &PathPickerForm, outer: Rect) {
         let Some(row) = modal_row(inner, 3 + visible as u16) else {
             break;
         };
+        hits.push((ModalHit::PathPickerRow(index), row));
         let selected = index == form.selected;
         let row_text = format!("{} {directory}/", if selected { ">" } else { " " });
         frame.render_widget(
@@ -4667,7 +5248,11 @@ fn draw_path_picker(frame: &mut Frame<'_>, form: &PathPickerForm, outer: Rect) {
     if let Some(row) = modal_row(inner, inner.height.saturating_sub(1)) {
         frame.render_widget(
             Paragraph::new(truncate(
-                "Type to match  Backspace/Ctrl-u edit  Arrows navigate  Enter use  Esc back",
+                if phone {
+                    "Tap folder to open · ← Up · Use ⏎"
+                } else {
+                    "Type to match  Backspace/Ctrl-u edit  Arrows navigate  Enter use  Esc back"
+                },
                 inner.width as usize,
             ))
             .style(Style::default().fg(MUTED)),
@@ -4684,13 +5269,19 @@ fn draw_path_picker(frame: &mut Frame<'_>, form: &PathPickerForm, outer: Rect) {
     }
 }
 
-fn draw_resume_modal(frame: &mut Frame<'_>, form: &ResumeForm, outer: Rect) {
+fn draw_resume_modal(
+    frame: &mut Frame<'_>,
+    form: &ResumeForm,
+    outer: Rect,
+    hits: &mut Vec<(ModalHit, Rect)>,
+    phone: bool,
+) {
     let area = centered_rect(96, 27, outer);
     frame.render_widget(Clear, area);
     let title = format!(
         " Start {} in {} ",
         form.launch.kind,
-        truncate(&form.launch.path, area.width.saturating_sub(24) as usize)
+        truncate_path_tail(&form.launch.path, area.width.saturating_sub(18) as usize)
     );
     let block = panel(&title, true);
     let inner = block.inner(area);
@@ -4717,6 +5308,7 @@ fn draw_resume_modal(frame: &mut Frame<'_>, form: &ResumeForm, outer: Rect) {
 
     let new_selected = form.selected == 0;
     if let Some(row) = modal_row(inner, 0) {
+        hits.push((ModalHit::ResumeRow(0), row));
         frame.render_widget(
             Paragraph::new(if new_selected {
                 "> New session"
@@ -4785,6 +5377,10 @@ fn draw_resume_modal(frame: &mut Frame<'_>, form: &ResumeForm, outer: Rect) {
         if y.saturating_add(height as u16) > last_y {
             break;
         }
+        hits.push((
+            ModalHit::ResumeRow(index + 1),
+            Rect::new(inner.x, y, inner.width, height as u16),
+        ));
         let background = if selected {
             Color::Rgb(42, 48, 58)
         } else {
@@ -4833,9 +5429,14 @@ fn draw_resume_modal(frame: &mut Frame<'_>, form: &ResumeForm, outer: Rect) {
         }
     }
     frame.render_widget(
-        Paragraph::new(
-            "Up/Down select   Enter launch   type to search other machines   Left/Esc back",
-        )
+        Paragraph::new(truncate(
+            if phone {
+                "Tap New or tap session twice · Start ⏎"
+            } else {
+                "Up/Down select   Enter launch   type to search other machines   Left/Esc back"
+            },
+            inner.width as usize,
+        ))
         .style(Style::default().fg(MUTED)),
         Rect::new(inner.x, footer_y, inner.width, 1),
     );
@@ -5030,7 +5631,10 @@ fn draw_search_modal(frame: &mut Frame<'_>, form: &mut SearchForm, outer: Rect) 
             .line_number
             .map(|line| format!(" line {line}"))
             .unwrap_or_default();
-        let second = format!("  {}", result.path);
+        let second = format!(
+            "  {}",
+            truncate_path_tail(&result.path, inner.width.saturating_sub(2) as usize)
+        );
         let third = format!("  [{}{}] {}", result.match_kind, line, result.snippet);
         let background = if selected {
             Color::Rgb(42, 48, 58)
@@ -5677,20 +6281,40 @@ fn field_window(text: &str, cursor: usize, width: usize) -> (String, usize) {
 /// The runtime row, with the hint that Left/Right change it. Only the
 /// runtimes the machine offers are on it, so the row is as short as the
 /// machine is bare.
-fn kind_line(kinds: &[AgentKind], current: AgentKind) -> Line<'static> {
+fn kind_line(
+    kinds: &[AgentKind],
+    current: AgentKind,
+    row: Rect,
+    hits: &mut Vec<(ModalHit, Rect)>,
+    phone: bool,
+) -> Line<'static> {
     let mut spans = Vec::with_capacity(kinds.len() * 2 + 1);
+    let mut x = row.x;
+    let right = row.x.saturating_add(row.width);
     for kind in kinds {
-        if !spans.is_empty() {
+        let gap = u16::from(!spans.is_empty());
+        let label = format!(" {} ", kind.as_str().to_uppercase());
+        let width = UnicodeWidthStr::width(label.as_str()) as u16;
+        if gap > 0 {
             spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
+        }
+        if x < right {
+            let visible_w = width.min(right.saturating_sub(x));
+            if visible_w > 0 {
+                hits.push((
+                    ModalHit::LaunchKind(*kind),
+                    Rect::new(x, row.y, visible_w, 1),
+                ));
+            }
         }
         let (_, _, color) = agent_visual(*kind);
-        spans.push(segment(
-            format!(" {} ", kind.as_str().to_uppercase()),
-            *kind == current,
-            color,
-        ));
+        spans.push(segment(label, *kind == current, color));
+        x = x.saturating_add(width);
     }
-    spans.push(Span::styled("  Left/Right", Style::default().fg(MUTED)));
+    if !phone {
+        spans.push(Span::styled("  Left/Right", Style::default().fg(MUTED)));
+    }
     Line::from(spans)
 }
 
@@ -5702,6 +6326,8 @@ fn draw_launch_modal_compact(
     form: &LaunchForm,
     content: Rect,
     kinds: &[AgentKind],
+    hits: &mut Vec<(ModalHit, Rect)>,
+    phone: bool,
 ) {
     const FIELDS: usize = 3;
     let focused = match form.field {
@@ -5722,8 +6348,11 @@ fn draw_launch_modal_compact(
                 // One row for both choices: the profile takes it while it is
                 // the one being chosen.
                 let line = match form.field {
-                    LaunchField::Profile => profile_line(form),
-                    _ => kind_line(kinds, form.kind),
+                    LaunchField::Profile => {
+                        hits.push((ModalHit::LaunchProfile, row));
+                        profile_line(form, phone)
+                    }
+                    _ => kind_line(kinds, form.kind, row, hits, phone),
                 };
                 frame.render_widget(
                     Paragraph::new(line).style(field_style(matches!(
@@ -5737,6 +6366,7 @@ fn draw_launch_modal_compact(
             1 => ("Dir ", form.path.as_str(), LaunchField::Path),
             _ => ("Label ", form.label.as_str(), LaunchField::Label),
         };
+        hits.push((ModalHit::LaunchField(focused_field), row));
         let is_focused = form.field == focused_field;
         frame.render_widget(
             Paragraph::new(Line::from(vec![
@@ -5765,7 +6395,14 @@ fn draw_launch_modal_compact(
     }
 }
 
-fn draw_launch_modal(frame: &mut Frame<'_>, form: &LaunchForm, outer: Rect, kinds: &[AgentKind]) {
+fn draw_launch_modal(
+    frame: &mut Frame<'_>,
+    form: &LaunchForm,
+    outer: Rect,
+    kinds: &[AgentKind],
+    hits: &mut Vec<(ModalHit, Rect)>,
+    phone: bool,
+) {
     let area = centered_rect(70, 13, outer);
     frame.render_widget(Clear, area);
     let inner = Block::default()
@@ -5780,7 +6417,7 @@ fn draw_launch_modal(frame: &mut Frame<'_>, form: &LaunchForm, outer: Rect, kind
     // The captioned layout below needs its ten rows; anything less and the
     // later constraints resolve to nothing and the fields vanish silently.
     if content.height < 10 {
-        draw_launch_modal_compact(frame, form, content, kinds);
+        draw_launch_modal_compact(frame, form, content, kinds, hits, phone);
         return;
     }
 
@@ -5797,30 +6434,71 @@ fn draw_launch_modal(frame: &mut Frame<'_>, form: &LaunchForm, outer: Rect, kind
         ])
         .split(content);
     frame.render_widget(Paragraph::new("Agent runtime"), rows[0]);
+    let kind_row = Rect::new(rows[1].x, rows[1].y, rows[1].width, 1);
     frame.render_widget(
-        Paragraph::new(kind_line(kinds, form.kind))
+        Paragraph::new(kind_line(kinds, form.kind, kind_row, hits, phone))
             .style(field_style(form.field == LaunchField::Kind)),
-        Rect::new(rows[1].x, rows[1].y, rows[1].width, 1),
+        kind_row,
     );
     // Agy alone has profiles; its row sits under the runtimes.
     if form.kind == AgentKind::Agy && rows[1].height > 1 {
+        let profile_row = Rect::new(rows[1].x, rows[1].y + 1, rows[1].width, 1);
+        hits.push((ModalHit::LaunchProfile, profile_row));
         frame.render_widget(
-            Paragraph::new(profile_line(form))
+            Paragraph::new(profile_line(form, phone))
                 .style(field_style(form.field == LaunchField::Profile)),
-            Rect::new(rows[1].x, rows[1].y + 1, rows[1].width, 1),
+            profile_row,
         );
     }
+    if phone {
+        let browse_label = " Browse ";
+        let browse_w = UnicodeWidthStr::width(browse_label) as u16;
+        let caption = "Working directory";
+        let caption_w = UnicodeWidthStr::width(caption) as u16;
+        if rows[2].width >= caption_w + browse_w + 2 {
+            let pad = rows[2].width - caption_w - browse_w;
+            let browse_x = rows[2].x + caption_w + pad;
+            hits.push((
+                ModalHit::LaunchBrowse,
+                Rect::new(browse_x, rows[2].y, browse_w, 1),
+            ));
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(caption),
+                    Span::raw(" ".repeat(pad as usize)),
+                    Span::styled(
+                        browse_label,
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ])),
+                rows[2],
+            );
+        } else {
+            frame.render_widget(Paragraph::new(caption), rows[2]);
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new("Working directory - Enter to browse"),
+            rows[2],
+        );
+    }
+    hits.push((ModalHit::LaunchField(LaunchField::Path), rows[3]));
+    let shown_path = if form.field == LaunchField::Path {
+        form.path.clone()
+    } else {
+        truncate_path_tail(&form.path, rows[3].width as usize)
+    };
     frame.render_widget(
-        Paragraph::new("Working directory - Enter to browse"),
-        rows[2],
-    );
-    frame.render_widget(
-        Paragraph::new(form.path.as_str())
+        Paragraph::new(shown_path)
             .style(field_style(form.field == LaunchField::Path))
             .block(Block::default().borders(Borders::BOTTOM)),
         rows[3],
     );
     frame.render_widget(Paragraph::new("Label (optional)"), rows[4]);
+    hits.push((ModalHit::LaunchField(LaunchField::Label), rows[5]));
     frame.render_widget(
         Paragraph::new(form.label.as_str())
             .style(field_style(form.field == LaunchField::Label))
@@ -5829,13 +6507,15 @@ fn draw_launch_modal(frame: &mut Frame<'_>, form: &LaunchForm, outer: Rect, kind
     );
     // A shell is never asked about resuming, so promising that step would be a
     // keypress the folder row does not take.
-    let hint = if form.kind == AgentKind::Terminal {
+    let hint = if phone {
+        "Tap runtime/profile · Browse picks folder · Next ⏎"
+    } else if form.kind == AgentKind::Terminal {
         "Enter advances runtime -> folder -> start    Tab edits label"
     } else {
         "Enter advances runtime -> folder -> New/Resume    Tab edits label"
     };
     frame.render_widget(
-        Paragraph::new(hint).style(Style::default().fg(MUTED)),
+        Paragraph::new(truncate(hint, rows[6].width as usize)).style(Style::default().fg(MUTED)),
         rows[6],
     );
 
@@ -5865,20 +6545,33 @@ fn profile_choice(form: &LaunchForm) -> String {
     }
 }
 
-fn profile_line(form: &LaunchForm) -> Line<'static> {
-    Line::from(vec![
+fn profile_line(form: &LaunchForm, phone: bool) -> Line<'static> {
+    let mut spans = vec![
         Span::styled("Profile ", Style::default().fg(MUTED)),
         Span::styled(
             format!(" {} ", profile_choice(form)),
             Style::default().fg(AGY).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  Left/Right", Style::default().fg(MUTED)),
-    ])
+    ];
+    spans.push(Span::styled(
+        if phone {
+            "  tap to switch"
+        } else {
+            "  Left/Right"
+        },
+        Style::default().fg(MUTED),
+    ));
+    Line::from(spans)
 }
 
 /// The profiles panel: one row per profile, the active one marked, and the
 /// keys that act on the highlighted one.
-fn draw_profiles_modal(frame: &mut Frame<'_>, form: &crate::app::ProfilesForm, outer: Rect) {
+fn draw_profiles_modal(
+    frame: &mut Frame<'_>,
+    form: &crate::app::ProfilesForm,
+    outer: Rect,
+    hits: &mut Vec<(ModalHit, Rect)>,
+) {
     let height = (form.profiles.len() as u16)
         .saturating_add(9)
         .min(outer.height);
@@ -5903,7 +6596,7 @@ fn draw_profiles_modal(frame: &mut Frame<'_>, form: &crate::app::ProfilesForm, o
                 ),
                 width,
             ),
-            None => "New Agy sessions start in the active profile".to_string(),
+            None => truncate("New Agy sessions start in the active profile", width),
         },
         Style::default().fg(MUTED),
     ));
@@ -5915,6 +6608,12 @@ fn draw_profiles_modal(frame: &mut Frame<'_>, form: &crate::app::ProfilesForm, o
         ));
     }
     for (index, profile) in form.profiles.iter().enumerate() {
+        let row_offset = lines.len() as u16;
+        if form.creating.is_none()
+            && let Some(row) = modal_row(inner, row_offset)
+        {
+            hits.push((ModalHit::ProfileRow(index), row));
+        }
         let selected = index == form.selected;
         let current = form.session.as_ref().is_some_and(|switch| {
             crate::profiles::display(switch.profile.as_deref()) == profile.name
@@ -5956,7 +6655,10 @@ fn draw_profiles_modal(frame: &mut Frame<'_>, form: &crate::app::ProfilesForm, o
         ));
     } else if form.confirm_delete {
         lines.push(Line::styled(
-            "Press d again to delete this profile, its account and its conversations",
+            truncate(
+                "Press d again to delete this profile, its account and its conversations",
+                width,
+            ),
             Style::default().fg(Color::Red),
         ));
     } else if let Some(error) = &form.error {
@@ -5966,11 +6668,14 @@ fn draw_profiles_modal(frame: &mut Frame<'_>, form: &crate::app::ProfilesForm, o
         ));
     }
     lines.push(Line::styled(
-        if form.session.is_some() {
-            "Enter move here   a make active   n new   d delete   Esc close"
-        } else {
-            "Enter/a make active   n new   d delete   Esc close"
-        },
+        truncate(
+            if form.session.is_some() {
+                "Enter move here   a make active   n new   d delete   Esc close"
+            } else {
+                "Enter/a make active   n new   d delete   Esc close"
+            },
+            width,
+        ),
         Style::default().fg(MUTED),
     ));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -5981,6 +6686,8 @@ fn draw_temporal_modal(
     form: &crate::app::TemporalForm,
     outer: Rect,
     kinds: &[AgentKind],
+    hits: &mut Vec<(ModalHit, Rect)>,
+    phone: bool,
 ) {
     let area = centered_rect(62, 11, outer);
     frame.render_widget(Clear, area);
@@ -6002,7 +6709,10 @@ fn draw_temporal_modal(
         ])
         .split(inner);
     frame.render_widget(Paragraph::new("Choose agent runtime"), rows[0]);
-    frame.render_widget(Paragraph::new(kind_line(kinds, form.kind)), rows[1]);
+    frame.render_widget(
+        Paragraph::new(kind_line(kinds, form.kind, rows[1], hits, phone)),
+        rows[1],
+    );
     let mut name = vec![
         Span::styled("Name: ", Style::default().fg(MUTED)),
         Span::styled(
@@ -6023,15 +6733,22 @@ fn draw_temporal_modal(
     // than offering a project for it to move into.
     frame.render_widget(
         Paragraph::new(truncate(
-            "Folder: a scratch folder muxloom makes, removed with the chat",
+            "Folder: scratch folder, removed with the chat",
             inner.width as usize,
         ))
         .style(Style::default().fg(Color::Gray)),
         rows[3],
     );
     frame.render_widget(
-        Paragraph::new("Enter start    Ctrl-u clear    Esc cancel")
-            .style(Style::default().fg(MUTED)),
+        Paragraph::new(truncate(
+            if phone {
+                "Tap runtime · type name · Start ⏎"
+            } else {
+                "Enter start    Ctrl-u clear    Esc cancel"
+            },
+            inner.width as usize,
+        ))
+        .style(Style::default().fg(MUTED)),
         rows[5],
     );
 }
@@ -6045,6 +6762,8 @@ fn draw_moderator_modal(
     form: &ModeratorForm,
     outer: Rect,
     kinds: &[AgentKind],
+    hits: &mut Vec<(ModalHit, Rect)>,
+    phone: bool,
 ) {
     let area = centered_rect(72, 24, outer);
     frame.render_widget(Clear, area);
@@ -6069,7 +6788,10 @@ fn draw_moderator_modal(
 
     let rows = form.rows();
     let selected = form.row();
-    frame.render_widget(Paragraph::new(kind_line(kinds, form.kind)), layout[0]);
+    frame.render_widget(
+        Paragraph::new(kind_line(kinds, form.kind, layout[0], hits, phone)),
+        layout[0],
+    );
     let name_style = if selected == ModeratorRow::Name {
         Style::default().fg(Color::White).bg(Color::Rgb(42, 48, 58))
     } else {
@@ -7055,6 +7777,15 @@ fn panel<'a>(title: &'a str, focused: bool) -> Block<'a> {
         .border_style(Style::default().fg(if focused { ACCENT } else { Color::DarkGray }))
 }
 
+/// Bordered panel on desktop; top-rule-only on phone so narrow list panes
+/// reclaim two columns of width and one row of height.
+fn pane_block<'a>(title: &'a str, focused: bool, phone: bool) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .borders(if phone { Borders::TOP } else { Borders::ALL })
+        .border_style(Style::default().fg(if focused { ACCENT } else { Color::DarkGray }))
+}
+
 fn list_highlight_style(focused: bool, bold: bool) -> Style {
     if !focused {
         return Style::default();
@@ -7157,8 +7888,18 @@ fn modal_row(inner: Rect, offset: u16) -> Option<Rect> {
 }
 
 fn centered_rect(width: u16, height: u16, outer: Rect) -> Rect {
-    let width = width.min(outer.width.saturating_sub(2)).max(1);
-    let height = height.min(outer.height.saturating_sub(2)).max(1);
+    let max_width = if outer.width <= 56 {
+        outer.width
+    } else {
+        outer.width.saturating_sub(2)
+    };
+    let max_height = if outer.height <= 18 {
+        outer.height
+    } else {
+        outer.height.saturating_sub(2)
+    };
+    let width = width.min(max_width).max(1);
+    let height = height.min(max_height).max(1);
     Rect {
         x: outer.x + outer.width.saturating_sub(width) / 2,
         y: outer.y + outer.height.saturating_sub(height) / 2,
@@ -7228,6 +7969,62 @@ fn truncate(value: &str, max: usize) -> String {
     }
     result.push_str("...");
     result
+}
+
+/// Truncate a filesystem path from the left along directory boundaries so the
+/// leaf project/folder names remain distinguishable on narrow mobile screens
+/// (e.g. `…/AX8860/tools/lean4kernel` instead of `/Volumes/TiPlus9100_2TB...`).
+fn truncate_path_tail(value: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(value) <= max {
+        return value.to_string();
+    }
+    let sep = if value.contains('/') {
+        '/'
+    } else if value.contains('\\') {
+        '\\'
+    } else {
+        return truncate(value, max);
+    };
+    let parts: Vec<&str> = value.split(sep).filter(|part| !part.is_empty()).collect();
+    let Some((&last, parents)) = parts.split_last() else {
+        return truncate(value, max);
+    };
+    let prefix = format!("…{sep}");
+    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
+    if max <= prefix_w {
+        return truncate(last, max);
+    }
+    let avail = max - prefix_w;
+    if UnicodeWidthStr::width(last) > avail {
+        return format!("{prefix}{}", truncate(last, avail));
+    }
+    let mut kept = vec![last];
+    let mut used = UnicodeWidthStr::width(last);
+    for &part in parents.iter().rev() {
+        let next = UnicodeWidthStr::width(part) + 1;
+        if used + next > avail {
+            break;
+        }
+        kept.push(part);
+        used += next;
+    }
+    kept.reverse();
+    format!("{prefix}{}", kept.join(&sep.to_string()))
+}
+
+fn format_group_label(target_id: Option<&str>, folder: &str, max: usize) -> String {
+    let Some(target) = target_id else {
+        return truncate_path_tail(folder, max);
+    };
+    let target_w = UnicodeWidthStr::width(target);
+    if target_w + 6 >= max {
+        return truncate(&format!("{target}  {folder}"), max);
+    }
+    let folder_budget = max.saturating_sub(target_w + 2);
+    format!("{target}  {}", truncate_path_tail(folder, folder_budget))
 }
 
 #[cfg(test)]
@@ -8530,6 +9327,178 @@ mod tests {
                 "modal Down button missing at {w}x{h}"
             );
         }
+    }
+
+    #[test]
+    fn truncate_path_tail_keeps_leaf_folders_distinguishable() {
+        let a = "/Volumes/TiPlus9100_2TB/AX8860/tools/lean4kernel";
+        let b = "/Volumes/TiPlus9100_2TB/AX8860/infra/deploy";
+        let ta = truncate_path_tail(a, 28);
+        let tb = truncate_path_tail(b, 28);
+        assert_eq!(ta, "…/AX8860/tools/lean4kernel");
+        assert_eq!(tb, "…/AX8860/infra/deploy");
+        assert_ne!(ta, tb);
+        assert_eq!(truncate_path_tail("Temporal Chat", 28), "Temporal Chat");
+        assert_eq!(
+            format_group_label(Some("local"), a, 38),
+            "local  …/AX8860/tools/lean4kernel"
+        );
+    }
+
+    #[test]
+    fn phone_two_row_controls_tail_paths_full_bleed_terminal_and_update_prompt_fit() {
+        let render = |app: &mut App, w: u16, h: u16| -> Vec<String> {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect()
+        };
+
+        let config = Config {
+            touch: "on".into(),
+            ..Config::default()
+        };
+        let worker = Worker::start(Runtime::new(&config));
+        let mut state = State::default();
+        state.enabled_hosts.insert("local".into());
+        state.flatten = true;
+        let mut app = App::new(
+            config,
+            PathBuf::from("unused-config.toml"),
+            state,
+            PathBuf::from("unused-state.json"),
+            vec![Target::local()],
+            worker,
+        );
+        // Flatten mode must start on Agents, not hidden Machines.
+        assert_eq!(app.focus, Focus::Agents);
+        app.sessions = vec![
+            AgentSession {
+                id: "muxloomd-agy-1-1-0".into(),
+                target_id: "local".into(),
+                kind: AgentKind::Agy,
+                path: "/Volumes/TiPlus9100_2TB/AX8860/tools/lean4kernel".into(),
+                label: "lean4kernel".into(),
+                created_at: 2,
+                archived_at: None,
+                dead: false,
+                pid: Some(100),
+                working: true,
+                needs_attention: false,
+                attention_reason: None,
+                recap: None,
+                title: None,
+                thread: None,
+                parent: None,
+                used_at: Some(200),
+                profile: Some("xinyi".into()),
+            },
+            AgentSession {
+                id: "muxloomd-codex-1-1-1".into(),
+                target_id: "local".into(),
+                kind: AgentKind::Codex,
+                path: "/Volumes/TiPlus9100_2TB/AX8860/infra/deploy".into(),
+                label: "deploy".into(),
+                created_at: 1,
+                archived_at: None,
+                dead: false,
+                pid: Some(101),
+                working: false,
+                needs_attention: false,
+                attention_reason: None,
+                recap: None,
+                title: None,
+                thread: None,
+                parent: None,
+                used_at: Some(100),
+                profile: None,
+            },
+        ];
+        app.selected_session_id = Some("muxloomd-agy-1-1-0".into());
+
+        // 1. Agents view at 38x24 and 44x28 distinguishes both project paths.
+        for (w, h) in [(38u16, 24u16), (44, 28)] {
+            let rows = render(&mut app, w, h);
+            let joined = rows.join("\n");
+            assert!(
+                joined.contains("lean4kernel"),
+                "missing leaf path at {w}x{h}:\n{joined}"
+            );
+            assert!(
+                joined.contains("deploy"),
+                "missing second leaf path at {w}x{h}:\n{joined}"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::OpenBoard),
+                "Board button missing at {w}x{h}"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::OpenProfiles),
+                "Profiles button missing at {w}x{h}"
+            );
+        }
+
+        // 2. Full-bleed Terminal INPUT mode at 44x16 (keyboard up) & 44x28.
+        app.focus = Focus::Recap;
+        app.interactive = true;
+        for (w, h) in [(38u16, 24u16), (44, 16), (44, 28)] {
+            let rows = render(&mut app, w, h);
+            assert_eq!(app.pane_layout.recap_inner, app.pane_layout.recap);
+            assert_eq!(app.pane_layout.recap_inner.unwrap().width, w);
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::ExitInput),
+                "Done button missing at {w}x{h}:\n{}",
+                rows.join("\n")
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Key(KeyCode::Left, KeyModifiers::NONE)),
+                "Left arrow missing at {w}x{h}"
+            );
+            assert!(
+                app.phone_buttons
+                    .iter()
+                    .any(|b| b.action == PhoneAction::Key(KeyCode::Right, KeyModifiers::NONE)),
+                "Right arrow missing at {w}x{h}"
+            );
+        }
+
+        // 3. Terminal scrolled up shows JumpToLive button and ↑offset badge.
+        app.history_offset = 18;
+        let rows = render(&mut app, 44, 28);
+        assert!(rows[0].contains("↑18"), "missing scroll badge: {}", rows[0]);
+        assert!(
+            app.phone_buttons
+                .iter()
+                .any(|b| b.action == PhoneAction::JumpToLive),
+            "↓ Live button missing"
+        );
+        app.history_offset = 0;
+
+        // 4. UpdatePrompt does not clip text or prompt on 44x28.
+        app.modal = Some(Modal::UpdatePrompt(crate::app::UpdatePrompt {
+            latest: "0.5.6-nightly.45".into(),
+            current: "0.5.6-nightly.40".into(),
+            tag: "nightly".into(),
+            version: "0.5.6".into(),
+            can_self_update: false,
+        }));
+        let rows = render(&mut app, 44, 28);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("updates machines") && joined.contains("Yes update"),
+            "UpdatePrompt clipped at 44x28:\n{joined}"
+        );
     }
 
     #[test]

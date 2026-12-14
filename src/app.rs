@@ -1838,6 +1838,25 @@ pub enum PhoneAction {
     Key(KeyCode, KeyModifiers),
     Copy,
     Paste,
+    ExitInput,
+    JumpToLive,
+    Refresh,
+    OpenBoard,
+    OpenProfiles,
+    Archive,
+}
+
+/// Clickable control inside an open modal, recorded by the renderer and
+/// dispatched on tap release so vertical swipes inside modals still scroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalHit {
+    LaunchKind(AgentKind),
+    LaunchProfile,
+    LaunchField(LaunchField),
+    LaunchBrowse,
+    ProfileRow(usize),
+    PathPickerRow(usize),
+    ResumeRow(usize),
 }
 
 /// The pane a press landed in. A gesture keeps steering that pane until the
@@ -1927,6 +1946,9 @@ pub struct PaneLayout {
     pub machines: Option<Rect>,
     pub agents: Option<Rect>,
     pub recap: Option<Rect>,
+    /// Inner drawable area of the terminal pane (equals `recap` when borderless
+    /// in phone mode, or `recap` inset by 1 cell when bordered on desktop).
+    pub recap_inner: Option<Rect>,
     pub machine_divider: Option<Rect>,
     pub agents_divider: Option<Rect>,
     pub portrait_machine_divider: Option<Rect>,
@@ -2136,6 +2158,8 @@ pub struct App {
     /// on the top bar and control keys (Esc, arrows, Enter, Tab, Ctrl-C, etc.)
     /// along the bottom bar.
     pub phone_buttons: Vec<PhoneButton>,
+    pub modal_hits: Vec<(ModalHit, Rect)>,
+    pub agent_fold_hits: Vec<(String, Rect)>,
     pub layout_debug_signature: Option<(u16, u16, u16, u16, bool, bool)>,
     pub attention_ids: Vec<String>,
     /// Prompts the user has already been shown, keyed by session id and holding
@@ -2310,6 +2334,11 @@ impl App {
                 TargetStatus::new(target, enabled)
             })
             .collect();
+        let initial_focus = if state.flatten {
+            Focus::Agents
+        } else {
+            Focus::Machines
+        };
         Self {
             config,
             config_path,
@@ -2335,7 +2364,7 @@ impl App {
             channel_attempt: 0,
             channel_asleep: HashSet::new(),
             sessions: Vec::new(),
-            focus: Focus::Machines,
+            focus: initial_focus,
             selected_target: 0,
             moderators_selected: false,
             moderator_state_dir: state_dir.clone(),
@@ -2370,6 +2399,8 @@ impl App {
             terminal_back: None,
             needs_full_redraw: false,
             phone_buttons: Vec::new(),
+            modal_hits: Vec::new(),
+            agent_fold_hits: Vec::new(),
             layout_debug_signature: None,
             attention_ids: Vec::new(),
             attention_ack: HashMap::new(),
@@ -3830,6 +3861,15 @@ impl App {
             Modal::PortForward(form) => {
                 form.selected = clamped_index(form.selected, form.row_count(), delta)
             }
+            Modal::Profiles(form) => {
+                if !form.profiles.is_empty() && form.creating.is_none() {
+                    form.selected = clamped_index(form.selected, form.profiles.len(), delta);
+                    form.confirm_delete = false;
+                }
+            }
+            Modal::Moderator(form) => {
+                form.selected = clamped_index(form.selected, form.rows().len(), delta);
+            }
             Modal::Board(_) => {
                 let Some(Modal::Board(mut form)) = self.modal.take() else {
                     return;
@@ -3848,13 +3888,127 @@ impl App {
 
     /// A tap inside the open modal.
     fn click_modal(&mut self, column: u16, row: u16) {
+        if let Some(hit) = self
+            .modal_hits
+            .iter()
+            .find(|(_, area)| inside(*area, column, row))
+            .map(|(hit, _)| *hit)
+        {
+            match hit {
+                ModalHit::LaunchKind(kind) => match self.modal.as_mut() {
+                    Some(Modal::Launch(form)) => {
+                        form.kind = kind;
+                        form.field = LaunchField::Kind;
+                    }
+                    Some(Modal::Temporal(form)) => {
+                        form.kind = kind;
+                    }
+                    Some(Modal::Moderator(form)) => {
+                        form.kind = kind;
+                        form.selected = 0;
+                    }
+                    _ => {}
+                },
+                ModalHit::LaunchProfile => {
+                    if let Some(Modal::Launch(form)) = self.modal.as_mut() {
+                        form.field = LaunchField::Profile;
+                        form.profile = step_profile(&form.profiles, form.profile.as_deref(), true);
+                    }
+                }
+                ModalHit::LaunchField(field) => {
+                    if let Some(Modal::Launch(form)) = self.modal.as_mut() {
+                        form.field = field;
+                    }
+                }
+                ModalHit::LaunchBrowse => {
+                    if let Some(Modal::Launch(form)) = self.modal.take() {
+                        self.open_path_picker(form);
+                    }
+                }
+                ModalHit::ProfileRow(index) => {
+                    let already = matches!(
+                        self.modal.as_ref(),
+                        Some(Modal::Profiles(form))
+                            if form.creating.is_none() && form.selected == index
+                    );
+                    if let Some(Modal::Profiles(form)) = self.modal.as_mut()
+                        && form.creating.is_none()
+                        && index < form.profiles.len()
+                    {
+                        form.selected = index;
+                        form.confirm_delete = false;
+                        if already {
+                            let Some(Modal::Profiles(form)) = self.modal.take() else {
+                                return;
+                            };
+                            self.handle_profiles_key(
+                                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                                form,
+                            );
+                        }
+                    }
+                }
+                ModalHit::PathPickerRow(index) => {
+                    let phone = self.phone_mode();
+                    let should_enter = matches!(
+                        self.modal.as_ref(),
+                        Some(Modal::PathPicker(form))
+                            if !form.loading && (phone || form.selected == index)
+                    );
+                    if let Some(Modal::PathPicker(form)) = self.modal.as_mut()
+                        && !form.loading
+                    {
+                        let count = matched_directories(form).len();
+                        if index < count {
+                            form.selected = index;
+                            if should_enter && let Some(modal) = self.modal.take() {
+                                self.handle_modal(
+                                    KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                                    modal,
+                                );
+                            }
+                        }
+                    }
+                }
+                ModalHit::ResumeRow(index) => {
+                    let phone = self.phone_mode();
+                    let should_confirm = matches!(
+                        self.modal.as_ref(),
+                        Some(Modal::Resume(form))
+                            if !form.history_active()
+                                && (form.selected == index || (phone && index == 0))
+                    );
+                    if let Some(Modal::Resume(form)) = self.modal.as_mut()
+                        && !form.history_active()
+                        && index <= form.candidates.len()
+                    {
+                        form.selected = index;
+                        if should_confirm && let Some(modal) = self.modal.take() {
+                            self.handle_modal(
+                                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                                modal,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let phone = self.phone_mode();
         if let Some(Modal::Search(form)) = self.modal.as_mut()
             && let Some((index, _)) = form
                 .result_rows
                 .iter()
                 .find(|(_, area)| inside(*area, column, row))
         {
-            form.selected = *index;
+            let index = *index;
+            let open_now = phone || form.selected == index;
+            form.selected = index;
+            if open_now && let Some(result) = form.results.get(index).cloned() {
+                self.modal = None;
+                self.open_search_result(result);
+            }
+            return;
         }
         if let Some(Modal::Board(form)) = self.modal.as_mut()
             && let Some((id, _)) = form
@@ -3925,6 +4079,13 @@ impl App {
         self.phone_detected = enabled;
         if enabled {
             self.touch_detected = true;
+            if self.state.flatten && self.focus == Focus::Machines {
+                self.focus = Focus::Agents;
+            }
+            if self.status_message == "Space enables a machine; n starts an agent" {
+                self.status_message =
+                    "Tap an agent to open · swipe to scroll or switch panes".into();
+            }
         }
     }
 
@@ -4015,7 +4176,49 @@ impl App {
                 self.clipboard_paste = true;
                 Action::Continue
             }
+            PhoneAction::ExitInput => {
+                self.release_terminal_input("View mode — tap Type or screen to resume typing");
+                Action::Continue
+            }
+            PhoneAction::JumpToLive => {
+                self.jump_to_live();
+                Action::Continue
+            }
+            PhoneAction::Refresh => {
+                if self.focus == Focus::Recap && self.terminal.is_some() {
+                    self.refresh_attached_terminal();
+                    self.status_message = "Terminal refreshed".into();
+                } else {
+                    self.refresh_enabled_manual();
+                }
+                Action::Continue
+            }
+            PhoneAction::OpenBoard => {
+                self.open_board();
+                Action::Continue
+            }
+            PhoneAction::OpenProfiles => {
+                self.open_profiles();
+                Action::Continue
+            }
+            PhoneAction::Archive => {
+                self.open_kill_confirmation();
+                Action::Continue
+            }
         }
+    }
+
+    /// Snap the terminal view straight back to live bottom output.
+    fn jump_to_live(&mut self) {
+        self.history_offset = 0;
+        self.terminal_scrollback_pin = 0;
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.set_scrollback(0);
+        }
+        self.release_selection_for_scroll();
+        self.history_loading = false;
+        self.history_message.clear();
+        self.status_message = "Returned to live output".into();
     }
 
     /// Whether a drag in the terminal pane or the file preview scrolls instead
@@ -4441,7 +4644,8 @@ impl App {
                     }
                     form.selected = index;
                     form.return_path = None;
-                    if double_click {
+                    let open_now = self.phone_mode() || double_click;
+                    if open_now {
                         self.last_file_click = None;
                         self.open_file_entry(form);
                         return true;
@@ -5525,8 +5729,11 @@ impl App {
             }
             if take_input {
                 self.focus = Focus::Recap;
-                self.status_message =
-                    "Agent terminal input active; Left returns to agent list".into();
+                self.status_message = if self.phone_mode() {
+                    "Typing · swipe right or tap Done to exit input".into()
+                } else {
+                    "Agent terminal input active; Left returns to agent list".into()
+                };
             }
             return;
         }
@@ -5759,7 +5966,11 @@ impl App {
         self.interactive = take_input;
         if take_input {
             self.focus = Focus::Recap;
-            self.status_message = "Agent terminal input active; Left returns to agent list".into();
+            self.status_message = if self.phone_mode() {
+                "Typing · swipe right or tap Done to exit input".into()
+            } else {
+                "Agent terminal input active; Left returns to agent list".into()
+            };
         }
         debug::log(
             "app",
@@ -5996,8 +6207,11 @@ impl App {
                 ),
             );
             if take_input {
-                self.status_message =
-                    "Agent terminal input active; Left returns to agent list".into();
+                self.status_message = if self.phone_mode() {
+                    "Typing · swipe right or tap Done to exit input".into()
+                } else {
+                    "Agent terminal input active; Left returns to agent list".into()
+                };
             } else {
                 self.set_background_status("Live terminal connected in background");
             }
@@ -9033,7 +9247,15 @@ impl App {
         if next == Focus::Recap {
             self.focus_recap_pane();
         } else {
-            self.release_terminal_input("Terminal remains attached; focus moved to a sidebar");
+            self.release_terminal_input(if self.phone_mode() {
+                match next {
+                    Focus::Machines => "Machines",
+                    Focus::Agents => "Agents",
+                    Focus::Recap => "Terminal",
+                }
+            } else {
+                "Terminal remains attached; focus moved to a sidebar"
+            });
         }
     }
 
@@ -11739,13 +11961,13 @@ impl App {
     }
 
     fn request_media_preview(&mut self, target: Target, path: String, kind: FilePreviewKind) {
-        let area = self.pane_layout.recap;
-        let width = area
-            .map(|area| area.width.saturating_sub(2))
+        let inner = self.terminal_inner();
+        let width = inner
+            .map(|area| area.width)
             .unwrap_or(self.agent_viewport_width)
             .clamp(1, 240);
-        let height = area
-            .map(|area| area.height.saturating_sub(4).saturating_mul(2))
+        let height = inner
+            .map(|area| area.height.saturating_sub(2).saturating_mul(2))
             .unwrap_or_else(|| self.agent_viewport_height.saturating_mul(2))
             .clamp(2, 240);
         let Some(form) = self.file_manager.as_mut() else {
@@ -13767,23 +13989,29 @@ impl App {
             }
             match hit {
                 Some((MachineRow::Machine(target_index), item_line)) => {
-                    let already_selected =
-                        self.selected_machine_row() == MachineRow::Machine(target_index);
+                    let phone = self.phone_mode();
                     self.select_machine_row(MachineRow::Machine(target_index));
                     self.ensure_session_selection();
                     let target_id = self.targets[target_index].target.id.clone();
-                    // Border + list highlight + two-character state marker put
-                    // the rendered `[x]` checkbox in these three columns.
-                    let checkbox_start = area.x.saturating_add(5);
-                    let checkbox_end = checkbox_start.saturating_add(3);
-                    let checkbox_hit =
-                        item_line == 0 && (checkbox_start..checkbox_end).contains(&column);
-                    if checkbox_hit && self.is_machine_double_click(&target_id) {
+                    // Border (desktop only) + list highlight + two-character
+                    // state marker put the rendered `[x]` checkbox here. On a
+                    // phone, widen the tap zone by 1 cell on each side and
+                    // toggle in one tap.
+                    let checkbox_start = area.x.saturating_add(if phone { 4 } else { 5 });
+                    let checkbox_hit = if phone {
+                        item_line == 0
+                            && (checkbox_start.saturating_sub(1)..checkbox_start.saturating_add(4))
+                                .contains(&column)
+                    } else {
+                        item_line == 0
+                            && (checkbox_start..checkbox_start.saturating_add(3)).contains(&column)
+                    };
+                    if checkbox_hit && (phone || self.is_machine_double_click(&target_id)) {
                         self.last_machine_click = None;
                         self.toggle_target(target_index);
                     } else if !checkbox_hit {
                         self.last_machine_click = None;
-                        if self.phone_mode() && already_selected {
+                        if phone {
                             self.focus = Focus::Agents;
                         }
                     }
@@ -13792,21 +14020,18 @@ impl App {
                 // checkbox to hit: one is not a machine, and the other is one
                 // this dashboard has no route to enable or disable.
                 Some((MachineRow::Moderators, _)) => {
-                    let already_selected = self.selected_machine_row() == MachineRow::Moderators;
                     self.select_machine_row(MachineRow::Moderators);
                     self.ensure_session_selection();
                     self.last_machine_click = None;
-                    if self.phone_mode() && already_selected {
+                    if self.phone_mode() {
                         self.focus = Focus::Agents;
                     }
                 }
                 Some((MachineRow::Forwarded(index), _)) => {
-                    let already_selected =
-                        self.selected_machine_row() == MachineRow::Forwarded(index);
                     self.select_machine_row(MachineRow::Forwarded(index));
                     self.ensure_session_selection();
                     self.last_machine_click = None;
-                    if self.phone_mode() && already_selected {
+                    if self.phone_mode() {
                         self.focus = Focus::Agents;
                     }
                 }
@@ -13821,6 +14046,16 @@ impl App {
         {
             self.release_terminal_input("Agent selected");
             self.focus = Focus::Agents;
+            if let Some(fold_id) = self
+                .agent_fold_hits
+                .iter()
+                .find(|(_, rect)| inside(*rect, column, row))
+                .map(|(id, _)| id.clone())
+            {
+                self.select_session(fold_id);
+                self.toggle_task_fold();
+                return;
+            }
             let mut line = row.saturating_sub(area.y.saturating_add(1));
             let mut hit = None;
             for (row_index, (id, height)) in self
@@ -13839,9 +14074,8 @@ impl App {
                 if self.archive_row == Some(row_index) {
                     self.toggle_archived();
                 } else if let Some(id) = id {
-                    let already_selected = self.selected_session_id.as_deref() == Some(id.as_str());
                     self.select_session(id);
-                    if self.phone_mode() && already_selected {
+                    if self.phone_mode() {
                         self.focus = Focus::Recap;
                         self.activate_terminal();
                     }
@@ -13927,20 +14161,12 @@ impl App {
         {
             return false;
         }
-        let Some(area) = self
-            .pane_layout
-            .recap
-            .filter(|area| inside(*area, mouse.column, mouse.row))
+        let Some(inner) = self
+            .terminal_inner()
+            .filter(|inner| inside(*inner, mouse.column, mouse.row))
         else {
             return false;
         };
-        if mouse.column <= area.x
-            || mouse.column >= area.x + area.width.saturating_sub(1)
-            || mouse.row <= area.y
-            || mouse.row >= area.y + area.height.saturating_sub(1)
-        {
-            return false;
-        }
         if matches!(
             mouse.kind,
             MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
@@ -13948,10 +14174,10 @@ impl App {
             mouse.modifiers.remove(KeyModifiers::ALT);
         }
         self.focus = Focus::Recap;
-        let column = mouse.column.saturating_sub(area.x + 1);
+        let column = mouse.column.saturating_sub(inner.x);
         let row = mouse
             .row
-            .saturating_sub(area.y + 1)
+            .saturating_sub(inner.y)
             .saturating_add(self.terminal_view_top());
         if let Some(terminal) = self.terminal.as_mut() {
             match terminal.write_mouse(mouse, column, row) {
@@ -13991,24 +14217,33 @@ impl App {
         }
     }
 
+    /// Inner terminal viewport cell rectangle: full-bleed when phone mode
+    /// draws no border, or 1-cell inset when desktop borders are active.
+    fn terminal_inner(&self) -> Option<Rect> {
+        self.pane_layout.recap_inner.or_else(|| {
+            self.pane_layout.recap.map(|area| {
+                Rect::new(
+                    area.x.saturating_add(1),
+                    area.y.saturating_add(1),
+                    area.width.saturating_sub(2),
+                    area.height.saturating_sub(2),
+                )
+            })
+        })
+    }
+
     /// The emulator row drawn on the terminal pane's first row: zero unless
     /// the pane is shorter than the grid. See
     /// [`crate::terminal_session::view_top`], which the painter uses too.
     fn terminal_view_top(&self) -> u16 {
-        let (Some(terminal), Some(area)) = (self.terminal.as_ref(), self.pane_layout.recap) else {
+        let (Some(terminal), Some(inner)) = (self.terminal.as_ref(), self.terminal_inner()) else {
             return 0;
         };
-        crate::terminal_session::view_top(terminal.screen(), area.height.saturating_sub(2))
+        crate::terminal_session::view_top(terminal.screen(), inner.height)
     }
 
     fn terminal_cell_at(&self, column: u16, row: u16) -> Option<TerminalPoint> {
-        let area = self.pane_layout.recap?;
-        let inner = Rect::new(
-            area.x.saturating_add(1),
-            area.y.saturating_add(1),
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
-        );
+        let inner = self.terminal_inner()?;
         inside(inner, column, row).then_some(TerminalPoint {
             row: row.saturating_sub(inner.y),
             column: column.saturating_sub(inner.x),
@@ -17977,6 +18212,103 @@ mod tests {
 
         app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 9, 18));
         assert!(app.take_clipboard_paste_request());
+    }
+
+    #[test]
+    fn phone_single_tap_opens_agents_toggles_machines_and_exits_input() {
+        let mut app = ux_test_app(vec![Target::local(), Target::ssh("gpu")]);
+        app.config.touch = "on".into();
+        app.focus = Focus::Machines;
+        app.pane_layout.machines = Some(Rect::new(0, 1, 44, 20));
+        app.machine_rows = vec![
+            (MachineRow::Moderators, 2),
+            (MachineRow::Machine(0), 2),
+            (MachineRow::Machine(1), 2),
+        ];
+
+        // Single tap on checkbox toggles machine 1 on phone (no double click).
+        let before = app.targets[1].enabled;
+        tap(
+            &mut app,
+            pointer(MouseEventKind::Down(MouseButton::Left), 5, 6),
+        );
+        assert_eq!(
+            app.targets[1].enabled, !before,
+            "single tap must toggle checkbox on phone"
+        );
+        assert_eq!(app.focus, Focus::Machines);
+
+        // Single tap on machine name immediately enters Agents.
+        tap(
+            &mut app,
+            pointer(MouseEventKind::Down(MouseButton::Left), 12, 4),
+        );
+        assert_eq!(app.selected_target, 0);
+        assert_eq!(app.focus, Focus::Agents);
+
+        // Single tap on an agent immediately switches to Recap.
+        app.sessions.push(AgentSession {
+            id: "muxloomd-agy-1-1-0".into(),
+            target_id: "local".into(),
+            kind: AgentKind::Agy,
+            path: "/work/demo".into(),
+            label: "demo".into(),
+            created_at: 1,
+            archived_at: None,
+            dead: false,
+            pid: Some(42),
+            working: false,
+            needs_attention: false,
+            attention_reason: None,
+            recap: None,
+            title: None,
+            thread: None,
+            parent: None,
+            used_at: None,
+            profile: None,
+        });
+        app.pane_layout.machines = None;
+        app.pane_layout.agents = Some(Rect::new(0, 1, 44, 20));
+        app.agent_rows = vec![(None, 1), (Some("muxloomd-agy-1-1-0".into()), 1)];
+        tap(
+            &mut app,
+            pointer(MouseEventKind::Down(MouseButton::Left), 10, 3),
+        );
+        assert_eq!(app.focus, Focus::Recap);
+        assert_eq!(
+            app.selected_session_id.as_deref(),
+            Some("muxloomd-agy-1-1-0")
+        );
+
+        // ExitInput releases interactive mode while staying on Recap; JumpToLive resets scrollback.
+        app.interactive = true;
+        app.history_offset = 12;
+        app.handle_phone_action(PhoneAction::ExitInput);
+        assert!(!app.interactive);
+        assert_eq!(app.focus, Focus::Recap);
+        app.handle_phone_action(PhoneAction::JumpToLive);
+        assert_eq!(app.history_offset, 0);
+
+        // Tapping a runtime pill inside Launch modal switches kind directly.
+        app.modal = Some(Modal::Launch(LaunchForm {
+            target: Target::local(),
+            kind: AgentKind::Codex,
+            path: "/work".into(),
+            label: String::new(),
+            temporary: false,
+            field: LaunchField::Kind,
+            profile: None,
+            profiles: Vec::new(),
+        }));
+        app.modal_hits = vec![(ModalHit::LaunchKind(AgentKind::Agy), Rect::new(10, 5, 5, 1))];
+        tap(
+            &mut app,
+            pointer(MouseEventKind::Down(MouseButton::Left), 12, 5),
+        );
+        let Some(Modal::Launch(form)) = app.modal.as_ref() else {
+            panic!("expected launch modal");
+        };
+        assert_eq!(form.kind, AgentKind::Agy);
     }
 
     #[test]
