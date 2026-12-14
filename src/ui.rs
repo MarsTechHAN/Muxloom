@@ -6635,11 +6635,21 @@ fn draw_profiles_modal(
     lines.push(Line::styled(
         match &form.session {
             Some(switch) => truncate(
-                &format!(
-                    "Move '{}' (now in {}) — its conversation comes along",
-                    switch.label,
-                    crate::profiles::display(switch.profile.as_deref())
-                ),
+                &if switch.subagent_count > 0 {
+                    format!(
+                        "Move '{}' (+{} subagent{}) (now in {}) — conversations move together",
+                        switch.label,
+                        switch.subagent_count,
+                        if switch.subagent_count == 1 { "" } else { "s" },
+                        crate::profiles::display(switch.profile.as_deref())
+                    )
+                } else {
+                    format!(
+                        "Move '{}' (now in {}) — its conversation comes along",
+                        switch.label,
+                        crate::profiles::display(switch.profile.as_deref())
+                    )
+                },
                 width,
             ),
             None => truncate(

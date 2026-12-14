@@ -4809,15 +4809,41 @@ mod platform {
         };
         let parent = carried.and_then(|record| record.parent.clone()).or(parent);
         let inherited_agy_profile = ancestor_agy_profile(state, parent.as_deref());
+        let live_inherited_agy_profile = live_ancestor_agy_profile(state, parent.as_deref());
         // Which home an Agy session runs in. Explicit `"auto"` runs
         // quota-aware load balancing; another explicit name uses that profile;
-        // a resumed record keeps its own; a subagent ALWAYS inherits its
-        // ancestor Agy session's resolved profile (never re-balancing away from
-        // its main agent); and a fresh top-level launch honours the machine's
-        // active setting (`auto` load-balancing or concrete active profile).
+        // a resumed record follows its live Agy ancestor's current profile (or
+        // keeps its own if it is a root session); a fresh subagent ALWAYS
+        // inherits its ancestor Agy session's resolved profile (never
+        // re-balancing away from its main agent); and a fresh top-level launch
+        // honours the machine's active setting (`auto` load-balancing or
+        // concrete active profile).
+        //
+        // Switching a subagent independently away from its live Agy main agent
+        // is refused: switch the main agent instead so the whole subtree moves
+        // together.
         let profile_home = if kind.parse::<AgentKind>() == Ok(AgentKind::Agy) {
             let store = profile_store(state)?;
             let agy_cmd = (!executable.trim().is_empty()).then_some(executable.as_str());
+            if resuming.is_some() && parent.is_some() && requested_profile.is_some() {
+                if crate::profiles::is_auto(requested_profile.as_deref()) {
+                    bail!(
+                        "cannot switch subagent {session_id} independently; \
+                         switch its main agent instead"
+                    );
+                }
+                let requested_norm = crate::profiles::normalize(requested_profile.as_deref());
+                if let Some(live_anc) = &live_inherited_agy_profile
+                    && requested_norm != *live_anc
+                {
+                    bail!(
+                        "cannot switch subagent {session_id} to profile {} independently; \
+                         its main agent runs in {} — switch the main agent instead",
+                        crate::profiles::display(requested_norm.as_deref()),
+                        crate::profiles::display(live_anc.as_deref()),
+                    );
+                }
+            }
             let profile = if crate::profiles::is_auto(requested_profile.as_deref()) {
                 pick_balanced_profile(state, &store, agy_cmd, &environment)
                     .unwrap_or_else(|| store.active())
@@ -4825,7 +4851,9 @@ mod platform {
                 match requested_profile.as_deref() {
                     Some(name) => crate::profiles::normalize(Some(name)),
                     None => match carried {
-                        Some(record) => crate::profiles::normalize(record.profile.as_deref()),
+                        Some(record) => live_inherited_agy_profile.clone().unwrap_or_else(|| {
+                            crate::profiles::normalize(record.profile.as_deref())
+                        }),
                         None => match inherited_agy_profile.clone() {
                             Some(inherited) => inherited,
                             None if store.active_is_auto() => {
@@ -5428,6 +5456,33 @@ mod platform {
                 .or_else(|_| persisted_session(state, &id).map(|session| session.snapshot()))
                 .ok()?;
             if record.kind.parse::<AgentKind>() == Ok(AgentKind::Agy) {
+                return Some(record.profile);
+            }
+            current = record.parent;
+        }
+        None
+    }
+
+    /// The profile of the nearest *live* Agy ancestor of `parent`, walking up
+    /// the full parent chain (cycle-guarded); `Some(None)` for `default`.
+    fn live_ancestor_agy_profile(
+        state: &DaemonState,
+        parent: Option<&str>,
+    ) -> Option<Option<String>> {
+        let mut current = parent.map(str::to_string);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = current {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            let record = daemon_session(state, &id)
+                .map(|session| session.snapshot())
+                .or_else(|_| persisted_session(state, &id).map(|session| session.snapshot()))
+                .ok()?;
+            if !record.dead
+                && !record.archived
+                && record.kind.parse::<AgentKind>() == Ok(AgentKind::Agy)
+            {
                 return Some(record.profile);
             }
             current = record.parent;
@@ -14363,6 +14418,99 @@ mod platform {
             child_def.stop().unwrap();
             main_def.stop().unwrap();
             top_auto.stop().unwrap();
+            discard_root(paths.root);
+        }
+
+        /// Daemon refuses switching a subagent away from its live Agy main
+        /// agent, allows moving the subagent once its main agent has moved, and
+        /// brings archived subagents back into their live main agent's current
+        /// profile automatically.
+        #[test]
+        fn daemon_blocks_standalone_subagent_switch_and_follows_root_switch() {
+            struct Home(Option<std::ffi::OsString>);
+            impl Drop for Home {
+                fn drop(&mut self) {
+                    // SAFETY: the suite runs one test at a time.
+                    unsafe {
+                        match &self.0 {
+                            Some(home) => std::env::set_var("HOME", home),
+                            None => std::env::remove_var("HOME"),
+                        }
+                    }
+                }
+            }
+            let state = test_state("agy-subtree-switch");
+            let paths = state.paths.clone();
+            let home = paths.root.join("home");
+            fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+            let _home = Home(std::env::var_os("HOME"));
+            // SAFETY: the suite runs one test at a time, and the guard restores HOME.
+            unsafe { std::env::set_var("HOME", &home) };
+
+            let store = profile_store(&state).unwrap();
+            let _work_home = store.create("work").unwrap();
+
+            let spawn = |id: &str, parent: Option<&str>, profile: Option<&str>| {
+                launch_session(
+                    &state,
+                    id.into(),
+                    "agy".into(),
+                    "/tmp".into(),
+                    String::new(),
+                    false,
+                    "/bin/sh".into(),
+                    vec!["-c".into(), "sleep 30".into()],
+                    vec![],
+                    1,
+                    80,
+                    24,
+                    parent.map(str::to_string),
+                    None,
+                    None,
+                    profile.map(str::to_string),
+                )
+            };
+
+            let root = spawn("muxloomd-agy-main", None, Some("default")).unwrap();
+            let child = spawn("muxloomd-agy-sub1", Some("muxloomd-agy-main"), None).unwrap();
+            assert_eq!(root.snapshot().profile, None);
+            assert_eq!(child.snapshot().profile, None);
+
+            // Archive child alone and attempt to switch it to `work` while `main` is still live in `default`:
+            // daemon must refuse.
+            let cpid = child.snapshot().pid;
+            archive_one(&state, "muxloomd-agy-sub1").unwrap();
+            if let Some(pid) = cpid {
+                wait_for_exit(pid, Duration::from_secs(5));
+            }
+            let err = spawn("muxloomd-agy-sub1", Some("muxloomd-agy-main"), Some("work"))
+                .err()
+                .expect("standalone subagent switch must be refused");
+            assert!(
+                err.to_string().contains("switch the main agent instead"),
+                "{err:#}"
+            );
+
+            // Now move `main` to `work` first.
+            let rpid = root.snapshot().pid;
+            archive_one(&state, "muxloomd-agy-main").unwrap();
+            if let Some(pid) = rpid {
+                wait_for_exit(pid, Duration::from_secs(5));
+            }
+            let root_work = spawn("muxloomd-agy-main", None, Some("work")).unwrap();
+            assert_eq!(root_work.snapshot().profile.as_deref(), Some("work"));
+
+            // Now reviving `sub1` with `profile: None` automatically follows `main` into `work`,
+            // and reviving with `profile: Some("work")` is allowed too.
+            let child_work = spawn("muxloomd-agy-sub1", Some("muxloomd-agy-main"), None).unwrap();
+            assert_eq!(
+                child_work.snapshot().profile.as_deref(),
+                Some("work"),
+                "revived subagent must follow its live main agent's new profile"
+            );
+
+            child_work.stop().unwrap();
+            root_work.stop().unwrap();
             discard_root(paths.root);
         }
 

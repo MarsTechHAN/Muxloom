@@ -3016,10 +3016,13 @@ END {
         self.bridges.profiles(target, request)
     }
 
-    /// Move a running Agy session into another profile without changing what
-    /// it is: put it down alone (its children keep running), then bring it
-    /// back on its own number, its conversation copied into the new home by
-    /// the daemon on the way. `request` is that revival.
+    /// Move a running root Agy session — together with every live Agy subagent
+    /// in its subtree — into another profile without changing what they are:
+    /// each session is put down alone and brought back on its own number with
+    /// its conversation copied into the new home by the daemon.
+    ///
+    /// Moving a subagent independently is refused: move its main agent instead
+    /// so the whole subtree stays on one account.
     pub fn switch_profile(
         &self,
         request: &LaunchRequest,
@@ -3034,23 +3037,98 @@ END {
         if request.kind != AgentKind::Agy {
             bail!("only Agy sessions have profiles");
         }
-        if request.resume_id.is_none() {
+        if crate::profiles::is_auto(request.profile.as_deref()) {
+            bail!("moving a running session requires a concrete profile name, not `auto`");
+        }
+        let target_profile = crate::profiles::normalize(request.profile.as_deref());
+        let sessions = self.bridges.list_sessions(&request.target)?;
+        let plan = plan_profile_switch(&sessions, session_id, target_profile.as_deref())?;
+
+        if !plan.move_root && plan.descendants.is_empty() {
+            return Ok(session_id.to_string());
+        }
+
+        if plan.move_root {
+            if request.resume_id.is_none() {
+                bail!(
+                    "{session_id} has not recorded which conversation it is having yet; \
+                     send it a message first so there is a conversation to carry over"
+                );
+            }
+            debug::log(
+                "runtime",
+                format!(
+                    "switch profile target={} session={session_id} profile={} subagents={}",
+                    request.target.id,
+                    crate::profiles::display(request.profile.as_deref()),
+                    plan.descendants.len()
+                ),
+            );
+            self.bridges
+                .archive_alone(&request.target, session_id.to_string())?;
+            self.launch(request, command, environment)?;
+        }
+
+        let mut failures = Vec::new();
+        for child in plan.descendants {
+            let child_resume = child.thread.clone().or_else(|| child.seed.clone());
+            debug::log(
+                "runtime",
+                format!(
+                    "switch subagent profile target={} session={} parent={:?} profile={} thread={:?}",
+                    request.target.id,
+                    child.id,
+                    child.parent,
+                    crate::profiles::display(request.profile.as_deref()),
+                    child_resume
+                ),
+            );
+            let child_request = LaunchRequest {
+                target: request.target.clone(),
+                kind: AgentKind::Agy,
+                path: child.path.clone(),
+                // Empty keeps the record's own label.
+                label: String::new(),
+                temporary: child.temporary,
+                resume_id: child_resume,
+                revive: Some(child.id.clone()),
+                initial_prompt: None,
+                parent: child.parent.clone(),
+                powers: child.powers.clone(),
+                profile: request.profile.clone(),
+            };
+            if let Err(error) = self
+                .bridges
+                .archive_alone(&request.target, child.id.clone())
+                .and_then(|()| {
+                    self.launch(&child_request, command, environment)
+                        .map(|_| ())
+                })
+            {
+                let name = if child.label.trim().is_empty() {
+                    child.id.as_str()
+                } else {
+                    child.label.as_str()
+                };
+                debug::log(
+                    "runtime",
+                    format!(
+                        "subagent profile switch failed target={} session={}: {error:#}",
+                        request.target.id, child.id
+                    ),
+                );
+                failures.push(format!("{name}: {error:#}"));
+            }
+        }
+        if !failures.is_empty() {
             bail!(
-                "{session_id} has not recorded which conversation it is having yet; \
-                 send it a message first so there is a conversation to carry over"
+                "moved main session to profile {}, but failed to move {} subagent(s): {}",
+                crate::profiles::display(request.profile.as_deref()),
+                failures.len(),
+                failures.join("; ")
             );
         }
-        debug::log(
-            "runtime",
-            format!(
-                "switch profile target={} session={session_id} profile={}",
-                request.target.id,
-                crate::profiles::display(request.profile.as_deref())
-            ),
-        );
-        self.bridges
-            .archive_alone(&request.target, session_id.to_string())?;
-        self.launch(request, command, environment)
+        Ok(session_id.to_string())
     }
 
     pub fn archive(&self, target: &Target, session_id: &str) -> Result<()> {
@@ -5888,6 +5966,101 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+struct ProfileSwitchPlan<'a> {
+    move_root: bool,
+    descendants: Vec<&'a crate::daemon_protocol::DaemonSession>,
+}
+
+/// Plan a profile switch for `session_id` into `target_profile`:
+/// - Refuses switching any subagent (`parent.is_some()`) independently.
+/// - Collects every live Agy descendant in topological parent-before-child
+///   order (walking through non-Agy intermediaries as well) that is not
+///   already running in `target_profile`.
+/// - Skips moving `root` itself if it is already in `target_profile`, so a
+///   partially-migrated fleet still brings any straggler subagents along.
+fn plan_profile_switch<'a>(
+    sessions: &'a [crate::daemon_protocol::DaemonSession],
+    session_id: &str,
+    target_profile: Option<&str>,
+) -> Result<ProfileSwitchPlan<'a>> {
+    let target_norm = crate::profiles::normalize(target_profile);
+    let root_record = sessions.iter().find(|s| s.id == session_id);
+    if let Some(root) = root_record
+        && root.parent.is_some()
+    {
+        let ancestor = root_ancestor_label(sessions, root);
+        let self_name = if root.label.trim().is_empty() {
+            root.id.as_str()
+        } else {
+            root.label.as_str()
+        };
+        bail!(
+            "cannot switch subagent '{self_name}' independently — switch its main agent \
+             '{ancestor}' instead so all subagents move together"
+        );
+    }
+    let move_root = root_record
+        .is_none_or(|root| crate::profiles::normalize(root.profile.as_deref()) != target_norm);
+    let descendants = live_agy_descendants(sessions, session_id)
+        .into_iter()
+        .filter(|child| crate::profiles::normalize(child.profile.as_deref()) != target_norm)
+        .collect();
+    Ok(ProfileSwitchPlan {
+        move_root,
+        descendants,
+    })
+}
+
+fn live_agy_descendants<'a>(
+    sessions: &'a [crate::daemon_protocol::DaemonSession],
+    root_id: &str,
+) -> Vec<&'a crate::daemon_protocol::DaemonSession> {
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(root_id.to_string());
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root_id.to_string());
+    let mut out = Vec::new();
+    while let Some(parent_id) = queue.pop_front() {
+        for session in sessions {
+            if session.parent.as_deref() == Some(parent_id.as_str())
+                && visited.insert(session.id.clone())
+            {
+                if !session.dead
+                    && !session.archived
+                    && session.kind.parse::<AgentKind>() == Ok(AgentKind::Agy)
+                {
+                    out.push(session);
+                }
+                queue.push_back(session.id.clone());
+            }
+        }
+    }
+    out
+}
+
+fn root_ancestor_label(
+    sessions: &[crate::daemon_protocol::DaemonSession],
+    session: &crate::daemon_protocol::DaemonSession,
+) -> String {
+    let mut current = session;
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(current.id.as_str());
+    while let Some(parent_id) = current.parent.as_deref() {
+        let Some(parent) = sessions.iter().find(|s| s.id == parent_id) else {
+            return parent_id.to_string();
+        };
+        if !seen.insert(parent.id.as_str()) {
+            break;
+        }
+        current = parent;
+    }
+    if !current.label.trim().is_empty() {
+        current.label.clone()
+    } else {
+        current.id.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7897,5 +8070,94 @@ mod tests {
         assert!(candidates[0].source_path.ends_with(
             ".gemini/antigravity-cli/brain/c-1/.system_generated/logs/transcript.jsonl"
         ));
+    }
+
+    #[test]
+    fn profile_switch_plan_moves_subtree_and_refuses_standalone_subagents() {
+        let mk = |id: &str,
+                  kind: &str,
+                  label: &str,
+                  parent: Option<&str>,
+                  profile: Option<&str>,
+                  dead: bool|
+         -> DaemonSession {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "kind": kind,
+                "path": "/work/lean4kernel",
+                "label": label,
+                "created_at": 1,
+                "dead": dead,
+                "archived": dead,
+                "working": false,
+                "needs_attention": false,
+                "parent": parent,
+                "profile": profile,
+                "thread": format!("conv-{id}"),
+            }))
+            .unwrap()
+        };
+        let sessions = vec![
+            mk("muxloomd-agy-root", "agy", "lean4kernel", None, None, false),
+            mk(
+                "muxloomd-agy-c1",
+                "agy",
+                "prover-1",
+                Some("muxloomd-agy-root"),
+                None,
+                false,
+            ),
+            mk(
+                "muxloomd-term-mid",
+                "terminal",
+                "shell",
+                Some("muxloomd-agy-root"),
+                None,
+                false,
+            ),
+            mk(
+                "muxloomd-agy-grand",
+                "agy",
+                "prover-2",
+                Some("muxloomd-term-mid"),
+                None,
+                false,
+            ),
+            mk(
+                "muxloomd-agy-arch",
+                "agy",
+                "archived-child",
+                Some("muxloomd-agy-root"),
+                None,
+                true,
+            ),
+            mk("muxloomd-agy-other", "agy", "unrelated", None, None, false),
+        ];
+
+        // Switching a direct subagent or grandchild alone must be refused and name the root.
+        let err = plan_profile_switch(&sessions, "muxloomd-agy-c1", Some("xinyi"))
+            .err()
+            .expect("subagent switch refused");
+        assert!(err.to_string().contains("lean4kernel"), "{err}");
+        let err = plan_profile_switch(&sessions, "muxloomd-agy-grand", Some("xinyi"))
+            .err()
+            .expect("grandchild switch refused");
+        assert!(err.to_string().contains("lean4kernel"), "{err}");
+
+        // Switching root moves root + both live Agy descendants (including across non-Agy intermediate),
+        // skips archived/non-Agy/unrelated sessions.
+        let plan = plan_profile_switch(&sessions, "muxloomd-agy-root", Some("xinyi")).unwrap();
+        assert!(plan.move_root);
+        let ids: Vec<&str> = plan.descendants.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["muxloomd-agy-c1", "muxloomd-agy-grand"]);
+
+        // Half-migrated fleet: root is already on `xinyi`, subagents still on `default`.
+        // Selecting `xinyi` on root heals the straggler subagents without bouncing root.
+        let mut half = sessions;
+        half[0].profile = Some("xinyi".into());
+        let heal = plan_profile_switch(&half, "muxloomd-agy-root", Some("xinyi")).unwrap();
+        assert!(!heal.move_root);
+        let heal_ids: Vec<&str> = heal.descendants.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(heal_ids, vec!["muxloomd-agy-c1", "muxloomd-agy-grand"]);
     }
 }

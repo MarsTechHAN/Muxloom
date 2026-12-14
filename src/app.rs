@@ -112,6 +112,8 @@ pub struct ProfileSwitch {
     pub path: String,
     pub thread: Option<String>,
     pub profile: Option<String>,
+    /// Live Agy subagents in this session's subtree that move along with it.
+    pub subagent_count: usize,
 }
 
 /// One line of a moderator's scope: a machine it may drive, or an agent it may
@@ -5401,9 +5403,60 @@ impl App {
         });
     }
 
+    /// All live Agy sessions descending from `root_id` on `target_id` (walking
+    /// through non-Agy intermediaries as well).
+    fn live_agy_descendants(&self, target_id: &str, root_id: &str) -> Vec<&AgentSession> {
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(root_id.to_string());
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(root_id.to_string());
+        let mut out = Vec::new();
+        while let Some(parent_id) = queue.pop_front() {
+            for session in &self.sessions {
+                if session.target_id == target_id
+                    && session.parent.as_deref() == Some(parent_id.as_str())
+                    && visited.insert(session.id.clone())
+                {
+                    if !session.dead && session.kind == AgentKind::Agy {
+                        out.push(session);
+                    }
+                    queue.push_back(session.id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Display label of the root ancestor of `session` on `target_id`.
+    fn root_ancestor_label(&self, target_id: &str, session: &AgentSession) -> String {
+        let mut current = session;
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(current.id.as_str());
+        while let Some(parent_id) = current.parent.as_deref() {
+            let Some(parent) = self
+                .sessions
+                .iter()
+                .find(|s| s.target_id == target_id && s.id == parent_id)
+            else {
+                return parent_id.to_string();
+            };
+            if !seen.insert(parent.id.as_str()) {
+                break;
+            }
+            current = parent;
+        }
+        current.display_label().to_string()
+    }
+
+    fn is_subagent(&self, target_id: &str, session_id: &str) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.target_id == target_id && s.id == session_id && s.parent.is_some())
+    }
+
     /// Open the profiles panel for the highlighted session's machine. Over a
-    /// running Agy session, Enter moves that session; otherwise it chooses the
-    /// profile new sessions start in.
+    /// running root Agy session, Enter moves that session and all its live Agy
+    /// subagents together; subagents cannot be switched independently.
     fn open_profiles(&mut self) {
         let selected = self.selected_session().cloned();
         let target = match selected.as_ref() {
@@ -5414,19 +5467,39 @@ impl App {
             self.status_message = "Enable a machine to manage its profiles".into();
             return;
         };
+        if let Some(session) = selected.as_ref()
+            && session.kind == AgentKind::Agy
+            && !session.dead
+            && is_daemon_session_id(&session.id)
+            && session.target_id == target.id
+            && session.parent.is_some()
+        {
+            let root = self.root_ancestor_label(&target.id, session);
+            self.set_error(format!(
+                "Cannot switch subagent '{}' alone — switch its main agent '{}' instead (subagents follow automatically)",
+                session.display_label(),
+                root
+            ));
+            return;
+        }
         let session = selected
             .filter(|session| {
                 session.kind == AgentKind::Agy
                     && !session.dead
                     && is_daemon_session_id(&session.id)
                     && session.target_id == target.id
+                    && session.parent.is_none()
             })
-            .map(|session| ProfileSwitch {
-                label: session.display_label().to_string(),
-                session_id: session.id,
-                path: session.path,
-                thread: session.thread,
-                profile: session.profile,
+            .map(|session| {
+                let subagent_count = self.live_agy_descendants(&target.id, &session.id).len();
+                ProfileSwitch {
+                    label: session.display_label().to_string(),
+                    session_id: session.id,
+                    path: session.path,
+                    thread: session.thread,
+                    profile: session.profile,
+                    subagent_count,
+                }
             });
         let profiles = self.profiles.get(&target.id).cloned().unwrap_or_default();
         let selected = session
@@ -5490,12 +5563,23 @@ impl App {
         self.profiles.insert(target_id.clone(), profiles.clone());
         match self.modal.as_mut() {
             Some(Modal::Profiles(form)) if form.target.id == target_id => {
+                let was_empty = form.profiles.is_empty();
                 form.loading = false;
                 form.error = None;
                 if let ProfileOperation::Create(name) = &operation
                     && let Some(index) = profiles.iter().position(|profile| profile.name == *name)
                 {
                     form.selected = index;
+                } else if was_empty {
+                    form.selected = form
+                        .session
+                        .as_ref()
+                        .map(|switch| {
+                            crate::profiles::display(switch.profile.as_deref()).to_string()
+                        })
+                        .and_then(|name| profiles.iter().position(|profile| profile.name == name))
+                        .or_else(|| profiles.iter().position(|profile| profile.active))
+                        .unwrap_or(0);
                 }
                 form.selected = form.selected.min(profiles.len().saturating_sub(1));
                 form.profiles = profiles;
@@ -5525,23 +5609,36 @@ impl App {
         }
     }
 
-    /// Move a running Agy session into another profile: it is put down alone
-    /// and comes straight back on its own number, its conversation copied into
-    /// the new home by the daemon.
+    /// Move a running root Agy session — and all live Agy subagents in its
+    /// subtree — into another profile: each session is put down alone and comes
+    /// straight back on its own number with its conversation copied into the
+    /// new home by the daemon.
     fn switch_session_profile(&mut self, target: Target, switch: ProfileSwitch, profile: String) {
-        if crate::profiles::normalize(Some(&profile))
-            == crate::profiles::normalize(switch.profile.as_deref())
-        {
+        if self.is_subagent(&target.id, &switch.session_id) {
+            self.set_error(format!(
+                "Cannot switch subagent '{}' alone — switch its main agent instead",
+                switch.label
+            ));
+            return;
+        }
+        let target_norm = crate::profiles::normalize(Some(&profile));
+        let root_in_target = crate::profiles::normalize(switch.profile.as_deref()) == target_norm;
+        let stragglers = self
+            .live_agy_descendants(&target.id, &switch.session_id)
+            .into_iter()
+            .filter(|child| crate::profiles::normalize(child.profile.as_deref()) != target_norm)
+            .count();
+        if root_in_target && stragglers == 0 {
             self.status_message = format!("{} is already in profile {profile}", switch.label);
             return;
         }
-        let Some(thread) = switch.thread.clone() else {
+        if !root_in_target && switch.thread.is_none() {
             self.set_error(format!(
                 "{} has not recorded its conversation yet; send it a message first",
                 switch.label
             ));
             return;
-        };
+        }
         let command = self.config.command_for(&target.id, AgentKind::Agy).clone();
         let environment = self.config.environment_for(&target.id).unwrap_or_default();
         let request = LaunchRequest {
@@ -5551,7 +5648,7 @@ impl App {
             // Empty keeps the name on the record.
             label: String::new(),
             temporary: false,
-            resume_id: Some(thread),
+            resume_id: switch.thread,
             revive: Some(switch.session_id),
             initial_prompt: None,
             parent: None,
@@ -5569,7 +5666,20 @@ impl App {
             .is_ok()
         {
             self.busy_operations += 1;
-            self.status_message = format!("Moving {} to profile {profile}...", switch.label);
+            let plural = if stragglers == 1 { "" } else { "s" };
+            self.status_message = if root_in_target && stragglers > 0 {
+                format!(
+                    "Syncing {stragglers} subagent{plural} of {} to profile {profile}...",
+                    switch.label
+                )
+            } else if stragglers > 0 {
+                format!(
+                    "Moving {} (+{stragglers} subagent{plural}) to profile {profile}...",
+                    switch.label
+                )
+            } else {
+                format!("Moving {} to profile {profile}...", switch.label)
+            };
         }
     }
 
@@ -13021,7 +13131,8 @@ impl App {
                 // old archive to toggle, so the arrows are free for this.
                 KeyCode::Left | KeyCode::Right
                     if launch.kind == AgentKind::Agy
-                        && is_daemon_session_id(&source_session_id) =>
+                        && is_daemon_session_id(&source_session_id)
+                        && !self.is_subagent(&launch.target.id, &source_session_id) =>
                 {
                     let forward = key.code == KeyCode::Right;
                     // Always a named profile here: the record's own is the
@@ -15852,6 +15963,121 @@ mod tests {
             other => panic!("expected a profile switch, got {other:?}"),
         }
         assert!(app.modal.is_none());
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn profiles_panel_blocks_subagent_switch_and_counts_subagents_for_root() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<Request>();
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+        let worker = Worker {
+            requests: request_tx,
+            events: event_rx,
+            bridges: crate::bridge::BridgePool::default(),
+        };
+        let scratch = std::env::temp_dir().join(format!(
+            "muxloom-subagent-profile-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = App::new(
+            Config::default(),
+            PathBuf::from("unused-config.toml"),
+            State::default(),
+            scratch.join("state.json"),
+            vec![Target::local()],
+            worker,
+        );
+        let mk =
+            |id: &str, label: &str, parent: Option<&str>, profile: Option<&str>| AgentSession {
+                id: id.into(),
+                target_id: "local".into(),
+                kind: AgentKind::Agy,
+                path: "/work/lean4kernel".into(),
+                label: label.into(),
+                created_at: 1,
+                archived_at: None,
+                dead: false,
+                pid: Some(10),
+                working: false,
+                needs_attention: false,
+                attention_reason: None,
+                recap: None,
+                title: None,
+                thread: Some(format!("conv-{id}")),
+                parent: parent.map(str::to_string),
+                used_at: None,
+                profile: profile.map(str::to_string),
+            };
+        app.sessions
+            .push(mk("muxloomd-agy-root", "lean4kernel", None, Some("work")));
+        app.sessions.push(mk(
+            "muxloomd-agy-sub1",
+            "prover-1",
+            Some("muxloomd-agy-root"),
+            None,
+        ));
+        app.sessions.push(mk(
+            "muxloomd-agy-sub2",
+            "prover-2",
+            Some("muxloomd-agy-root"),
+            None,
+        ));
+        app.focus = Focus::Agents;
+
+        // Pressing `u` on a subagent is refused and names the root agent.
+        app.selected_session_id = Some("muxloomd-agy-sub1".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert!(app.modal.is_none(), "subagent must not open switch modal");
+        assert!(
+            app.status_message.contains("lean4kernel"),
+            "error should name main agent: {:?}",
+            app.status_message
+        );
+
+        // Pressing `u` on the root agent reports both subagents and allows
+        // selecting `work` even though root is already in `work` (to sync the 2 stragglers!).
+        app.selected_session_id = Some("muxloomd-agy-root".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        let _ = receive_request(&request_rx);
+        app.handle_worker_event(Event::Profiles {
+            target_id: "local".into(),
+            operation: ProfileOperation::List,
+            result: Ok(vec![
+                crate::profiles::ProfileInfo {
+                    name: "default".into(),
+                    active: true,
+                    signed_in: true,
+                    usage: None,
+                },
+                crate::profiles::ProfileInfo {
+                    name: "work".into(),
+                    active: false,
+                    signed_in: true,
+                    usage: None,
+                },
+            ]),
+        });
+        let Some(Modal::Profiles(form)) = &app.modal else {
+            panic!("expected profiles modal for root session");
+        };
+        assert_eq!(form.session.as_ref().unwrap().subagent_count, 2);
+        assert_eq!(
+            form.selected, 1,
+            "root's current profile `work` highlighted"
+        );
+        // Pressing Enter on `work` still dispatches SwitchProfile to sync the 2 straggler subagents!
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match receive_request(&request_rx) {
+            Request::SwitchProfile { request, .. } => {
+                assert_eq!(request.revive.as_deref(), Some("muxloomd-agy-root"));
+                assert_eq!(request.profile.as_deref(), Some("work"));
+            }
+            other => panic!("expected SwitchProfile to sync stragglers, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(scratch);
     }
 

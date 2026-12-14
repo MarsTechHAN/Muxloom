@@ -731,9 +731,18 @@ impl WebBackend {
                 .cloned()
                 .context("session not found")?
         };
-        let Some(thread_id) = session.thread.clone() else {
+        if session.parent.is_some() {
+            bail!(
+                "cannot switch subagent '{}' independently — switch its main agent instead \
+                 (subagents follow automatically)",
+                session.display_label()
+            );
+        }
+        let target_norm = crate::profiles::normalize(Some(&profile));
+        let root_in_target = crate::profiles::normalize(session.profile.as_deref()) == target_norm;
+        if !root_in_target && session.thread.is_none() {
             bail!("session has not recorded its conversation yet; send a message first");
-        };
+        }
         let (command, environment) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -747,7 +756,7 @@ impl WebBackend {
             path: session.path,
             label: String::new(),
             temporary: false,
-            resume_id: Some(thread_id),
+            resume_id: session.thread,
             revive: Some(session_id),
             initial_prompt: None,
             parent: None,

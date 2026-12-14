@@ -860,11 +860,35 @@
     } catch (_) {}
   }
 
+  function liveAgySubagentCount(targetId, rootId) {
+    const sessions = state.snapshot?.sessions || [];
+    const visited = new Set([rootId]);
+    const queue = [rootId];
+    let count = 0;
+    while (queue.length) {
+      const pid = queue.shift();
+      for (const s of sessions) {
+        if (s.target_id === targetId && s.parent === pid && !visited.has(s.id)) {
+          visited.add(s.id);
+          if (!s.dead && s.kind === 'agy') count += 1;
+          queue.push(s.id);
+        }
+      }
+    }
+    return count;
+  }
+
   async function openProfilesModal(target, session = null) {
+    if (session && session.parent) {
+      showToast('Subagents follow their main agent — switch the main agent instead');
+      return;
+    }
+    const subagentCount = session ? liveAgySubagentCount(target, session.id) : 0;
     state.modal = {
       type: 'profiles',
       target,
       session,
+      subagentCount,
       profiles: [],
       canLoadBalance: false,
       autoActive: false,
@@ -1195,7 +1219,7 @@
             <span style="overflow:hidden;text-overflow:ellipsis">${escapeHtml(s.label)}</span>
             <span id="term-conn-badge" class="tag">${state.wsStatus}</span>
           </div>
-          ${s.kind === 'agy' && !s.dead ? `<button class="icon-btn" id="term-profiles" title="Agy Profiles">👤</button>` : ''}
+          ${s.kind === 'agy' && !s.dead && !s.parent ? `<button class="icon-btn" id="term-profiles" title="Agy Profiles">👤</button>` : ''}
           <button class="icon-btn" id="term-files" title="Browse folder">◫</button>
           <button class="icon-btn" id="term-font-dn" title="Smaller font">A-</button>
           <button class="icon-btn" id="term-font-up" title="Larger font">A+</button>
@@ -1425,7 +1449,12 @@
         <div style="display:flex;flex-direction:column;gap:8px">
           <button class="btn btn-primary" id="menu-open">Open Terminal</button>
           <button class="btn" id="menu-rename">Rename</button>
-          ${s.kind === 'agy' && !s.dead ? `<button class="btn" id="menu-profiles">Switch Agy Profile</button>` : ''}
+          ${s.kind === 'agy' && !s.dead && !s.parent ? (() => {
+            const sub = liveAgySubagentCount(s.target_id, s.id);
+            const extra = sub > 0 ? ` (+${sub} subagent${sub === 1 ? '' : 's'})` : '';
+            return `<button class="btn" id="menu-profiles">Switch Agy Profile${extra}</button>`;
+          })() : ''}
+          ${s.kind === 'agy' && !s.dead && s.parent ? `<div style="font-size:12px;color:var(--muted);padding:4px 2px">Profile follows main agent (switch the main agent to move this subagent).</div>` : ''}
           <button class="btn" id="menu-files">Browse Folder</button>
           <button class="btn btn-danger" id="menu-archive">${s.kind === 'terminal' || s.temporary || s.dead ? 'Remove Permanently' : 'Archive Session'}</button>
         </div>
@@ -1518,7 +1547,7 @@
           <div class="modal-title">Agy Profiles (${escapeHtml(m.target)})</div>
           <button class="icon-btn" data-close-modal>✕</button>
         </div>
-        ${m.session ? `<p style="font-size:13px;color:var(--muted);margin:0 0 10px">Move <strong>${escapeHtml(m.session.label)}</strong> to another profile (its conversation travels with it).</p>` : ''}
+        ${m.session ? `<p style="font-size:13px;color:var(--muted);margin:0 0 10px">Move <strong>${escapeHtml(m.session.label)}</strong>${m.subagentCount > 0 ? ` (+${m.subagentCount} subagent${m.subagentCount === 1 ? '' : 's'})` : ''} to another profile (${m.subagentCount > 0 ? 'all conversations move together' : 'its conversation travels with it'}).</p>` : ''}
         ${m.loading ? '<div class="empty-state">Loading profiles & quota…</div>' : `
           <div class="folder-group">
             ${!m.session && m.canLoadBalance ? `
@@ -2085,7 +2114,8 @@
       document.querySelectorAll('[data-prof-switch]').forEach((b) => {
         b.onclick = async () => {
           try {
-            showToast(`Moving session to ${b.dataset.profSwitch}…`);
+            const extra = m.subagentCount > 0 ? ` (+${m.subagentCount} subagent${m.subagentCount === 1 ? '' : 's'})` : '';
+            showToast(`Moving ${m.session.label}${extra} to ${b.dataset.profSwitch}…`);
             const res = await client.rpc('profiles.switch', {
               target: m.target,
               session_id: m.session.id,
