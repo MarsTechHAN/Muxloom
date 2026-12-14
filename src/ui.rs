@@ -655,6 +655,12 @@ fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
     } else if let Some(form) = app.file_manager.as_ref() {
         if form.preview_path.is_some() {
+            if form
+                .preview_selection
+                .is_some_and(|selection| selection.anchor != selection.cursor)
+            {
+                groups.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
+            }
             groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
             groups.push(vec![
                 (" ↑ ", key_style, key(KeyCode::Up)),
@@ -683,8 +689,14 @@ fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         } else {
             app.focus
         };
+        let has_terminal_selection = app
+            .terminal_selection
+            .is_some_and(|selection| selection.anchor != selection.cursor);
         match active_focus {
             Focus::Recap if app.interactive => {
+                if has_terminal_selection {
+                    groups.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
+                }
                 groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
                 groups.push(vec![
                     (" ↑ ", key_style, key(KeyCode::Up)),
@@ -693,6 +705,7 @@ fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 groups.push(vec![(" ⏎ ", primary_style, key(KeyCode::Enter))]);
                 groups.push(vec![(" Tab ", key_style, key(KeyCode::Tab))]);
                 groups.push(vec![(" ^C ", danger_style, ctrl('c'))]);
+                groups.push(vec![(" Paste ", nav_style, PhoneAction::Paste)]);
                 groups.push(vec![
                     (" ← ", key_style, key(KeyCode::Left)),
                     (" → ", key_style, key(KeyCode::Right)),
@@ -708,6 +721,9 @@ fn draw_phone_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 )]);
             }
             Focus::Recap => {
+                if has_terminal_selection {
+                    groups.push(vec![(" Copy ", ok_style, PhoneAction::Copy)]);
+                }
                 groups.push(vec![(" Esc ", esc_style, key(KeyCode::Esc))]);
                 groups.push(vec![
                     (" ↑ ", key_style, key(KeyCode::Up)),

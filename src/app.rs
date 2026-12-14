@@ -1836,6 +1836,8 @@ pub struct PhoneButton {
 pub enum PhoneAction {
     Focus(Focus),
     Key(KeyCode, KeyModifiers),
+    Copy,
+    Paste,
 }
 
 /// The pane a press landed in. A gesture keeps steering that pane until the
@@ -1876,6 +1878,9 @@ struct PointerGesture {
     selecting: bool,
     /// Set once the swipe changed panes, so one long swipe moves one pane.
     switched: bool,
+    /// Set once the gesture emitted vertical scroll steps, so a vertical scroll
+    /// that drifts slightly sideways does not jump to another pane mid-scroll.
+    scrolled: bool,
 }
 
 impl PointerGesture {
@@ -1890,6 +1895,7 @@ impl PointerGesture {
             first_move_at: None,
             selecting: false,
             switched: false,
+            scrolled: false,
         }
     }
 
@@ -3948,6 +3954,7 @@ impl App {
             ProbeVerdict::MobileLikely => {
                 if !self.pointer_hovered {
                     self.phone_detected = true;
+                    self.touch_detected = true;
                 }
             }
             ProbeVerdict::DesktopConfirmed => {
@@ -3990,6 +3997,24 @@ impl App {
             }
             PhoneAction::Focus(Focus::Machines) => Action::Continue,
             PhoneAction::Key(code, modifiers) => self.handle_key(KeyEvent::new(code, modifiers)),
+            PhoneAction::Copy => {
+                if let Some(form) = self.file_manager.as_ref()
+                    && form.preview_selection.is_some()
+                {
+                    if self.copy_preview_selection()
+                        && let Some(form) = self.file_manager.as_mut()
+                    {
+                        form.preview_selection = None;
+                    }
+                } else if self.copy_terminal_selection() {
+                    self.terminal_selection = None;
+                }
+                Action::Continue
+            }
+            PhoneAction::Paste => {
+                self.clipboard_paste = true;
+                Action::Continue
+            }
         }
     }
 
@@ -4073,6 +4098,7 @@ impl App {
         let Some(gesture) = self.pointer.as_mut() else {
             return (0, false);
         };
+        let was_swiped = gesture.swiped;
         let jump = mouse.row.abs_diff(gesture.last_row);
         let touch_like = jump >= TOUCH_JUMP_ROWS;
         if mouse.row.abs_diff(gesture.origin_row) > TAP_SLOP
@@ -4081,12 +4107,24 @@ impl App {
             gesture.swiped = true;
             gesture.first_move_at.get_or_insert_with(Instant::now);
         }
-        let up = mouse.row > gesture.last_row;
+        if !gesture.swiped {
+            // Stay quiet inside the tap tolerance so a slight finger wobble on
+            // a tap or long-press never emits a stray scroll before lifting or
+            // entering selection.
+            return (0, false);
+        }
+        let base_row = if was_swiped {
+            gesture.last_row
+        } else {
+            gesture.origin_row
+        };
+        let steps = mouse.row.abs_diff(base_row).min(MAX_SWIPE_STEPS);
+        let up = mouse.row > base_row;
         gesture.last_row = mouse.row;
         if touch_like {
             self.note_touch_pointer();
         }
-        (jump.min(MAX_SWIPE_STEPS), up)
+        (steps, up)
     }
 
     fn advance_gesture(&mut self, mouse: MouseEvent) {
@@ -4095,6 +4133,12 @@ impl App {
         };
         if before.pane == GesturePane::Modal {
             self.pointer = None;
+            return;
+        }
+        if before.switched {
+            // Once a horizontal swipe has switched panes, ignore the tail of
+            // that same finger drag so it never scrolls the pane that just
+            // appeared under it.
             return;
         }
         let was_touch = self.touch_detected;
@@ -4159,6 +4203,12 @@ impl App {
         }
         if self.swipe_switched_pane(mouse) {
             return;
+        }
+        if steps == 0 {
+            return;
+        }
+        if let Some(gesture) = self.pointer.as_mut() {
+            gesture.scrolled = true;
         }
         let (column, row) = before.origin();
         for _ in 0..steps {
@@ -4264,7 +4314,7 @@ impl App {
             || self
                 .layout_debug_signature
                 .is_some_and(|(_, _, _, _, _, compact)| compact);
-        if gesture.switched || !single_pane {
+        if gesture.switched || gesture.scrolled || !single_pane {
             return false;
         }
         let sideways = mouse.column.abs_diff(gesture.origin_column);
@@ -4308,7 +4358,7 @@ impl App {
             self.scroll_at(column, row, up);
             return;
         }
-        if !self.forward_terminal_mouse(event) {
+        if !self.forward_terminal_mouse_with_scroll(event, 1, true) {
             self.scroll_at(column, row, up);
         }
     }
@@ -13858,8 +13908,23 @@ impl App {
         }
     }
 
-    fn forward_terminal_mouse(&mut self, mut mouse: MouseEvent) -> bool {
-        if !self.interactive || self.history_offset > 0 {
+    fn forward_terminal_mouse(&mut self, mouse: MouseEvent) -> bool {
+        self.forward_terminal_mouse_with_scroll(mouse, 3, false)
+    }
+
+    fn forward_terminal_mouse_with_scroll(
+        &mut self,
+        mut mouse: MouseEvent,
+        alt_scroll_lines: usize,
+        allow_uninteractive_wheel: bool,
+    ) -> bool {
+        let is_wheel = matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        if (!self.interactive && !(allow_uninteractive_wheel && is_wheel))
+            || self.history_offset > 0
+        {
             return false;
         }
         let Some(area) = self
@@ -13892,10 +13957,8 @@ impl App {
             match terminal.write_mouse(mouse, column, row) {
                 Ok(true) => true,
                 Ok(false)
-                    if matches!(
-                        mouse.kind,
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    ) && terminal.screen().alternate_screen()
+                    if is_wheel
+                        && terminal.screen().alternate_screen()
                         && terminal.alternate_scroll_mode() =>
                 {
                     let code = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
@@ -13904,7 +13967,7 @@ impl App {
                         KeyCode::Down
                     };
                     let mut ok = true;
-                    for _ in 0..3 {
+                    for _ in 0..alt_scroll_lines.max(1) {
                         if let Err(error) =
                             terminal.write_key(KeyEvent::new(code, KeyModifiers::NONE))
                         {
@@ -13996,7 +14059,11 @@ impl App {
             .terminal_selection
             .is_some_and(|selection| selection.anchor != selection.cursor)
         {
-            self.status_message = "Selected; right-click to copy, again to paste".into();
+            self.status_message = if self.phone_mode() {
+                "Selected; tap Copy (or right-click)".into()
+            } else {
+                "Selected; right-click to copy, again to paste".into()
+            };
             return;
         }
         if self.status_message == "Selecting terminal text..." {
@@ -17823,6 +17890,93 @@ mod tests {
         app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 32, 11));
         app.handle_mouse(pointer(MouseEventKind::Up(MouseButton::Left), 32, 11));
         assert_eq!(app.focus, Focus::Agents);
+    }
+
+    #[test]
+    fn mobile_likely_enables_touch_scrolling_and_tap_wobble_does_not_scroll() {
+        let mut app = touch_test_app();
+        app.touch_hint = None;
+        app.touch_detected = false;
+        app.phone_detected = false;
+        app.history_offset = 0;
+
+        app.apply_terminal_probe(TerminalProbe {
+            xtversion: None,
+            da2: Some("0;276;0".into()),
+            ssh: true,
+            has_pixels: false,
+        });
+        assert!(app.phone_mode());
+        assert!(
+            app.touch_gestures_active(),
+            "MobileLikely must enable touch scrolling, not just phone chrome"
+        );
+
+        // A 1-row wobble within TAP_SLOP must not emit a stray scroll step.
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 3, 2));
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 3, 3));
+        app.handle_mouse(pointer(MouseEventKind::Up(MouseButton::Left), 3, 3));
+        assert_eq!(app.history_offset, 0, "wobbly tap must not scroll");
+
+        // A slow 1-row-at-a-time finger drag past TAP_SLOP scrolls instead of
+        // selecting text.
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 3, 1));
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 3, 2));
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 3, 3));
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 3, 4));
+        app.handle_mouse(pointer(MouseEventKind::Up(MouseButton::Left), 3, 4));
+        assert_eq!(app.history_offset, 3);
+        assert!(app.terminal_selection.is_none());
+    }
+
+    #[test]
+    fn sideways_pane_swipe_tail_does_not_scroll_and_phone_copy_paste_work() {
+        let mut app = touch_test_app();
+        app.config.touch = "on".into();
+        app.focus = Focus::Recap;
+        app.history_offset = 0;
+        app.pane_layout = PaneLayout {
+            recap: Some(Rect::new(0, 1, 44, 20)),
+            ..PaneLayout::default()
+        };
+        app.layout_debug_signature = Some((44, 24, 0, 0, true, true));
+
+        // Swipe right to switch pane, then continue dragging vertically: the
+        // tail must not scroll the pane.
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 5, 6));
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 25, 7));
+        assert_eq!(app.focus, Focus::Agents);
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 28, 12));
+        app.handle_mouse(pointer(MouseEventKind::Up(MouseButton::Left), 28, 12));
+        assert_eq!(app.history_offset, 0);
+
+        // Long-press selection can be copied via the phone Copy button, and
+        // Paste requests clipboard paste.
+        let mut app = touch_test_app();
+        app.config.touch = "on".into();
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 1, 1));
+        let held = app.pointer.as_mut().expect("press tracked");
+        held.pressed_at = Instant::now() - LONG_PRESS - Duration::from_millis(50);
+        app.handle_mouse(pointer(MouseEventKind::Drag(MouseButton::Left), 3, 1));
+        app.handle_mouse(pointer(MouseEventKind::Up(MouseButton::Left), 3, 1));
+        assert!(app.terminal_selection.is_some());
+
+        app.phone_buttons = vec![
+            PhoneButton {
+                area: Rect::new(1, 18, 6, 1),
+                action: PhoneAction::Copy,
+            },
+            PhoneButton {
+                area: Rect::new(8, 18, 7, 1),
+                action: PhoneAction::Paste,
+            },
+        ];
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 2, 18));
+        assert_eq!(app.take_clipboard_request().as_deref(), Some("one"));
+        assert!(app.terminal_selection.is_none());
+
+        app.handle_mouse(pointer(MouseEventKind::Down(MouseButton::Left), 9, 18));
+        assert!(app.take_clipboard_paste_request());
     }
 
     #[test]
