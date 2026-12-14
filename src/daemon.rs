@@ -121,7 +121,7 @@ mod platform {
     use anyhow::{Context, Result, anyhow, bail};
 
     use crate::{
-        activity::{ActivityTracker, CursorRow, Status, agent_status_on_screen, terminal_status},
+        activity::{ActivityTracker, CursorRow, Status, terminal_status},
         channel::{CHANNELS_CAPABILITY, ChannelSet},
         daemon_protocol::{
             DATA_CHUNK_SIZE, DaemonHistoryMatch, DaemonHistorySearchHit, DaemonRequest,
@@ -139,8 +139,8 @@ mod platform {
         recap::extract_recap,
         relay::{RELAY_CAPABILITY, RelayQueue},
         runtime::{
-            DAEMON_SESSION_PREFIX, TEMPORARY_SESSION_MARKER, WAITING_FOR_INPUT, composer,
-            composer_text, dialog_question, dialog_shown, is_temporary_session_id,
+            DAEMON_SESSION_PREFIX, TEMPORARY_SESSION_MARKER, classify_agent_status, composer,
+            composer_text, is_temporary_session_id,
         },
         talk::{
             DIRECT_CAPABILITY, TALK_CAPABILITY, TalkAddress, TalkAuthor, TalkBatch, TalkDeliver,
@@ -7503,26 +7503,8 @@ mod platform {
                         let busy = snapshot.pid.is_some_and(has_child_process);
                         terminal_status(&activity, busy, &self.cursor_row())
                     } else {
-                        let dialog = dialog_question(&visible_screen);
-                        let status = agent_status_on_screen(
-                            &activity,
-                            dialog.is_some() || dialog_shown(&visible_screen),
-                            kind == AgentKind::Claude,
-                        );
-                        let reason = (status == Status::Waiting).then(|| {
-                            // The runtime's own notification names the
-                            // question best; the dialog's prose is next; the
-                            // state alone is the floor.
-                            let last_input = self.last_input.load(Ordering::Relaxed);
-                            activity
-                                .notice
-                                .as_ref()
-                                .filter(|notice| notice.at > last_input)
-                                .map(|notice| notice.text.clone())
-                                .or(dialog)
-                                .unwrap_or_else(|| WAITING_FOR_INPUT.to_string())
-                        });
-                        (status, reason)
+                        let last_input = self.last_input.load(Ordering::Relaxed);
+                        classify_agent_status(kind, &activity, &visible_screen, Some(last_input))
                     };
                     snapshot.working = status == Status::Working;
                     snapshot.needs_attention = status == Status::Waiting;

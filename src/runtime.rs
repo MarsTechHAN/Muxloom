@@ -17,7 +17,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::{
-    activity::{Status, title_has_spinner},
+    activity::{
+        Activity, SPINNER_HELD_QUIET_MS, Status, agent_status_on_screen, title_has_spinner,
+    },
     bridge::{BridgeOptions, BridgePool},
     config::{CommandConfig, Config},
     daemon_protocol::DaemonSession,
@@ -4395,7 +4397,358 @@ const OPENCODE_PLACEHOLDERS: [&str; 3] = ["Send a message", "Ask anything", "Typ
 
 /// The empty-state strings Antigravity CLI (`agy`) shows in its composer box.
 #[cfg_attr(not(unix), allow(dead_code))]
-const AGY_PLACEHOLDERS: [&str; 3] = ["Ask anything", "Send a message", "Type a message"];
+const AGY_PLACEHOLDERS: [&str; 7] = [
+    "Ask anything",
+    "Send a message",
+    "Type a message",
+    "Auto mode:",
+    "Accept-edits mode:",
+    "Plan mode:",
+    "Press shift+tab to cycle",
+];
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_agy_placeholder(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty()
+        || AGY_PLACEHOLDERS
+            .iter()
+            .any(|placeholder| trimmed.starts_with(placeholder))
+        || trimmed.ends_with("(shift+tab to cycle)")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgyFooter {
+    Working,
+    Idle,
+    Other,
+}
+
+fn non_empty_tail_rows(screen: &str) -> Vec<&str> {
+    let mut rows: Vec<&str> = screen.lines().collect();
+    while rows.last().is_some_and(|row| row.trim().is_empty()) {
+        rows.pop();
+    }
+    rows
+}
+
+fn is_agy_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if is_rule(trimmed) {
+        return true;
+    }
+    let leading = trimmed.chars().take_while(|c| *c == '─').count();
+    leading >= RULE_MIN_LEN && trimmed.ends_with('─')
+}
+
+fn agy_has_idle_composer(rows: &[&str]) -> bool {
+    let Some(last) = rows.last() else {
+        return false;
+    };
+    if !last
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("? for shortcuts")
+    {
+        return false;
+    }
+    let tail = &rows[rows.len().saturating_sub(COMPOSER_TAIL_LINES)..];
+    if let Some(bottom) = tail.iter().rposition(|line| is_agy_rule(line))
+        && tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
+        && let Some(top) = tail[..bottom].iter().rposition(|line| is_agy_rule(line))
+    {
+        let box_len = bottom.saturating_sub(top + 1);
+        return box_len > 0 && box_len <= CLAUDE_BOX_LINES;
+    }
+    false
+}
+
+fn is_braille_spinner_line(line: &str) -> bool {
+    let mut chars = line.trim_start().chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, '\u{2800}'..='\u{28ff}') {
+        return false;
+    }
+    let rest = chars.as_str();
+    rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
+}
+
+fn agy_footer_state(screen: &str) -> AgyFooter {
+    let rows = non_empty_tail_rows(screen);
+    if rows.is_empty() {
+        return AgyFooter::Other;
+    }
+    let footer_tail = &rows[rows.len().saturating_sub(4)..];
+    if footer_tail.iter().any(|line| {
+        line.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("esc to cancel")
+    }) {
+        return AgyFooter::Working;
+    }
+    if rows.last().is_some_and(|line| {
+        line.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("? for shortcuts")
+    }) {
+        return AgyFooter::Idle;
+    }
+    let recent = &rows[rows.len().saturating_sub(8)..];
+    if recent.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("(esc to cancel)") || lower.contains("(enter/esc to cancel)")
+    }) {
+        return AgyFooter::Working;
+    }
+    let composer_tail = &rows[rows.len().saturating_sub(COMPOSER_TAIL_LINES)..];
+    if let Some(bottom) = composer_tail.iter().rposition(|line| is_agy_rule(line))
+        && composer_tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
+        && let Some(top) = composer_tail[..bottom]
+            .iter()
+            .rposition(|line| is_agy_rule(line))
+    {
+        let above_start = top.saturating_sub(2);
+        if composer_tail[above_start..top]
+            .iter()
+            .any(|line| is_braille_spinner_line(line))
+        {
+            return AgyFooter::Working;
+        }
+    }
+    AgyFooter::Other
+}
+
+fn agy_numbered_selector_line(line: &str) -> bool {
+    let value = line.trim_start();
+    let Some(rest) = value
+        .strip_prefix('>')
+        .or_else(|| value.strip_prefix('▸'))
+        .or_else(|| value.strip_prefix('▶'))
+        .or_else(|| value.strip_prefix('❯'))
+        .or_else(|| value.strip_prefix('›'))
+    else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && matches!(rest.chars().nth(digits), Some('.') | Some(')') | Some(':'))
+}
+
+fn agy_numbered_option_line(line: &str) -> bool {
+    let value = line
+        .trim_start()
+        .trim_start_matches(['❯', '›', '>', '▸', '▶'])
+        .trim_start();
+    let digits = value.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && matches!(value.chars().nth(digits), Some('.') | Some(')') | Some(':'))
+}
+
+fn agy_checkbox_selector_line(line: &str) -> bool {
+    let value = line.trim_start();
+    let Some(rest) = value
+        .strip_prefix('>')
+        .or_else(|| value.strip_prefix('❯'))
+        .or_else(|| value.strip_prefix('›'))
+        .or_else(|| value.strip_prefix('▸'))
+        .or_else(|| value.strip_prefix('▶'))
+    else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.starts_with("[ ]") || rest.starts_with("[x]") || rest.starts_with("[X]")
+}
+
+fn agy_checkbox_option_line(line: &str) -> bool {
+    let value = line
+        .trim_start()
+        .trim_start_matches(['❯', '›', '>', '▸', '▶'])
+        .trim_start();
+    value.starts_with("[ ]") || value.starts_with("[x]") || value.starts_with("[X]")
+}
+
+fn agy_explicit_prompt_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    const HEADERS: [&str; 5] = [
+        "Grant requested permission?",
+        "Run this command?",
+        "Do you want to proceed?",
+        "Confirm banked quota reset?",
+        "Discard changes?",
+    ];
+    HEADERS.iter().any(|header| trimmed.contains(header))
+        || trimmed.ends_with("? [y/N]:")
+        || trimmed.ends_with("? [y/N]")
+        || trimmed.ends_with("? [Y/n]:")
+        || trimmed.ends_with("? [Y/n]")
+}
+
+fn agy_permission_option_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    const OPTIONS: [&str; 8] = [
+        "Yes, allow access",
+        "Yes, allow tool call",
+        "Yes, accept this change",
+        "Yes, allow creation",
+        "Yes, and always allow",
+        "No, deny permission",
+        "No, deny access",
+        "No, deny creation",
+    ];
+    OPTIONS.iter().any(|option| trimmed.contains(option))
+}
+
+fn agy_dialog_question(screen: &str) -> (bool, Option<String>) {
+    let rows = non_empty_tail_rows(screen);
+    if rows.is_empty() || agy_has_idle_composer(&rows) {
+        return (false, None);
+    }
+    let tail = &rows[rows.len().saturating_sub(DIALOG_TAIL_LINES)..];
+
+    // 1. Standard `❯ 1.` / `› 1.` selector dialog.
+    if let Some(question) = question_line(tail) {
+        return (true, Some(question));
+    }
+    if tail.iter().any(|line| selector_line(line)) {
+        return (true, None);
+    }
+
+    // 2. Agy numbered option block (`> 1. ...` / `▸ 1. ...`) with at least one
+    //    sibling numbered option so a single user prompt like `> 1. fix bug` in
+    //    the composer is never misread as a dialog.
+    if let Some(marked) = tail
+        .iter()
+        .rposition(|line| agy_numbered_selector_line(line))
+    {
+        let option_count = tail
+            .iter()
+            .filter(|line| agy_numbered_option_line(line))
+            .count();
+        if option_count >= 2 {
+            let depth = option_depth(tail[marked]);
+            let question = tail[..marked]
+                .iter()
+                .rev()
+                .filter(|line| {
+                    !(line.trim().is_empty()
+                        || agy_numbered_option_line(line)
+                        || indent(line) >= depth)
+                })
+                .find_map(|line| dialog_prose(line));
+            return (true, question);
+        }
+    }
+
+    // 3. Agy checkbox multi-select dialog (`> [ ] ...` with >= 2 checkbox options).
+    if let Some(marked) = tail
+        .iter()
+        .rposition(|line| agy_checkbox_selector_line(line))
+    {
+        let option_count = tail
+            .iter()
+            .filter(|line| agy_checkbox_option_line(line))
+            .count();
+        if option_count >= 2 {
+            let question = tail[..marked]
+                .iter()
+                .rev()
+                .filter(|line| !(line.trim().is_empty() || agy_checkbox_option_line(line)))
+                .find_map(|line| dialog_prose(line));
+            return (true, question);
+        }
+    }
+
+    // 4. Explicit Agy permission / confirmation prompts near the bottom.
+    let recent = &tail[tail.len().saturating_sub(12)..];
+    if let Some(header) = recent
+        .iter()
+        .rev()
+        .find(|line| agy_explicit_prompt_line(line))
+    {
+        return (true, dialog_prose(header));
+    }
+    if let Some(opt_idx) = recent
+        .iter()
+        .rposition(|line| agy_permission_option_line(line))
+    {
+        let question = recent[..opt_idx]
+            .iter()
+            .rev()
+            .filter(|line| !(line.trim().is_empty() || agy_permission_option_line(line)))
+            .find_map(|line| dialog_prose(line))
+            .or_else(|| Some("Permission requested".to_string()));
+        return (true, question);
+    }
+
+    (false, None)
+}
+
+fn is_agy_completion_notice(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.contains("is ready for input")
+        || lower.contains("ready for input")
+        || lower.contains("turn finished")
+}
+
+/// Unified agent status classifier shared by the daemon snapshot and the live
+/// attached terminal in the dashboard so both always agree.
+///
+/// `last_input` is `Some(epoch_ms)` on the daemon (compared against
+/// `notice.at`) or `None` on the dashboard (which reads `activity.asked`).
+pub(crate) fn classify_agent_status(
+    kind: AgentKind,
+    activity: &Activity,
+    screen: &str,
+    last_input: Option<u64>,
+) -> (Status, Option<String>) {
+    let live_notice = activity.notice.as_ref().filter(|notice| match last_input {
+        Some(input_at) => notice.at > input_at,
+        None => activity.asked,
+    });
+
+    if kind == AgentKind::Agy {
+        let (has_dialog, dialog_q) = agy_dialog_question(screen);
+        let attention_notice =
+            live_notice.filter(|notice| notice.at != 0 && !is_agy_completion_notice(&notice.text));
+        if has_dialog || attention_notice.is_some() {
+            let reason = attention_notice
+                .map(|notice| notice.text.clone())
+                .or(dialog_q)
+                .unwrap_or_else(|| WAITING_FOR_INPUT.to_string());
+            return (Status::Waiting, Some(reason));
+        }
+        return match agy_footer_state(screen) {
+            AgyFooter::Working => {
+                if activity.quiet_ms < SPINNER_HELD_QUIET_MS {
+                    (Status::Working, None)
+                } else {
+                    (Status::Idle, None)
+                }
+            }
+            AgyFooter::Idle => (Status::Idle, None),
+            AgyFooter::Other => {
+                let status = agent_status_on_screen(activity, false, false);
+                let reason = (status == Status::Waiting).then(|| WAITING_FOR_INPUT.to_string());
+                (status, reason)
+            }
+        };
+    }
+
+    let dialog = dialog_question(screen);
+    let status = agent_status_on_screen(
+        activity,
+        dialog.is_some() || dialog_shown(screen),
+        kind == AgentKind::Claude,
+    );
+    let reason = (status == Status::Waiting).then(|| {
+        live_notice
+            .map(|notice| notice.text.clone())
+            .or(dialog)
+            .unwrap_or_else(|| WAITING_FOR_INPUT.to_string())
+    });
+    (status, reason)
+}
 
 /// Read a session's prompt box off its screen.
 ///
@@ -4460,9 +4813,9 @@ pub(crate) fn composer_text(kind: AgentKind, screen: &str) -> Option<String> {
 
 #[cfg(unix)]
 fn agy_composer_text(tail: &[&str]) -> Option<String> {
-    if let Some(bottom) = tail.iter().rposition(|line| is_rule(line))
+    if let Some(bottom) = tail.iter().rposition(|line| is_agy_rule(line))
         && tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
-        && let Some(top) = tail[..bottom].iter().rposition(|line| is_rule(line))
+        && let Some(top) = tail[..bottom].iter().rposition(|line| is_agy_rule(line))
     {
         let rows = &tail[top + 1..bottom];
         if !rows.is_empty() && rows.len() <= CLAUDE_BOX_LINES {
@@ -4484,11 +4837,7 @@ fn agy_composer_text(tail: &[&str]) -> Option<String> {
                 }
                 draft.push_str(line);
             }
-            return if draft.is_empty()
-                || AGY_PLACEHOLDERS
-                    .iter()
-                    .any(|placeholder| draft.starts_with(placeholder))
-            {
+            return if is_agy_placeholder(&draft) {
                 Some(String::new())
             } else {
                 Some(draft)
@@ -4500,11 +4849,7 @@ fn agy_composer_text(tail: &[&str]) -> Option<String> {
         .trim_start()
         .trim_start_matches(|character| PROMPT_GLYPHS.contains(&character))
         .trim();
-    if typed.is_empty()
-        || AGY_PLACEHOLDERS
-            .iter()
-            .any(|placeholder| typed.starts_with(placeholder))
-    {
+    if is_agy_placeholder(typed) {
         Some(String::new())
     } else {
         Some(typed.to_string())
@@ -4513,9 +4858,9 @@ fn agy_composer_text(tail: &[&str]) -> Option<String> {
 
 /// Read Antigravity CLI (`agy`)'s prompt box off its screen.
 fn agy_composer(tail: &[&str]) -> Composer {
-    if let Some(bottom) = tail.iter().rposition(|line| is_rule(line))
+    if let Some(bottom) = tail.iter().rposition(|line| is_agy_rule(line))
         && tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
-        && let Some(top) = tail[..bottom].iter().rposition(|line| is_rule(line))
+        && let Some(top) = tail[..bottom].iter().rposition(|line| is_agy_rule(line))
     {
         let rows = &tail[top + 1..bottom];
         if !rows.is_empty() && rows.len() <= CLAUDE_BOX_LINES {
@@ -4535,11 +4880,7 @@ fn agy_composer(tail: &[&str]) -> Composer {
                 .collect::<Vec<_>>()
                 .join("\n");
             let typed = typed.trim();
-            return if typed.is_empty()
-                || AGY_PLACEHOLDERS
-                    .iter()
-                    .any(|placeholder| typed.starts_with(placeholder))
-            {
+            return if is_agy_placeholder(typed) {
                 Composer::Ready
             } else {
                 Composer::Occupied
@@ -4553,11 +4894,7 @@ fn agy_composer(tail: &[&str]) -> Composer {
         .trim_start()
         .trim_start_matches(|character| PROMPT_GLYPHS.contains(&character))
         .trim();
-    if typed.is_empty()
-        || AGY_PLACEHOLDERS
-            .iter()
-            .any(|placeholder| typed.starts_with(placeholder))
-    {
+    if is_agy_placeholder(typed) {
         Composer::Ready
     } else {
         Composer::Occupied
@@ -8831,6 +9168,174 @@ mod tests {
             .status_note()
             .as_deref(),
             Some("1 subagent failed to resume (worker-1: boom)")
+        );
+    }
+
+    #[test]
+    fn agy_status_distinguishes_working_idle_and_required_input_accurately() {
+        let base_activity = |painting: bool, quiet_ms: u64| Activity {
+            painting,
+            spinner: false,
+            blinking: false,
+            cursor_hidden: false,
+            cursor_shown_once: true,
+            title: None,
+            quiet_ms,
+            notice: None,
+            asked: false,
+            bell_at: None,
+        };
+
+        let rule = "─".repeat(60);
+        let working_screen = format!(
+            "⣾  Reading file...\n{rule}\n>\n{rule} ctx 69% ──\nesc to cancel                    auto · Orchestrator · Gemini 4 Neon"
+        );
+        // Active turn stays Working even when PTY is quiet for 30s (LLM thinking / silent tool).
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 30_000),
+                &working_screen,
+                Some(0),
+            ),
+            (Status::Working, None)
+        );
+        // Active turn with braille spinner above composer rule (no footer yet).
+        let spinner_only = format!("⣟  Running command...\n{rule}\n>\n{rule} ctx 69% ──");
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 5_000),
+                &spinner_only,
+                Some(0),
+            ),
+            (Status::Working, None)
+        );
+        // Stale adopted replay (quiet_ms == u64::MAX) or wedged past SPINNER_HELD_QUIET_MS reads as Idle.
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, u64::MAX),
+                &working_screen,
+                Some(0),
+            ),
+            (Status::Idle, None)
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, SPINNER_HELD_QUIET_MS),
+                &working_screen,
+                Some(0),
+            ),
+            (Status::Idle, None)
+        );
+
+        // Idle prompt with `? for shortcuts` reads as Idle even during a final burst / resume repaint,
+        // and its mode placeholder reads as Composer::Ready.
+        let idle_screen = format!(
+            "All checks passed.\n{rule}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n{rule} ctx 46% ──\n? for shortcuts                  auto · Orchestrator · Gemini 4 Neon"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(true, 100),
+                &idle_screen,
+                Some(0),
+            ),
+            (Status::Idle, None)
+        );
+        assert_eq!(
+            composer(AgentKind::Agy, &idle_screen),
+            Some(Composer::Ready)
+        );
+
+        // Permission dialog with ASCII `> 1.` selector outranks painting/working even with cursor visible.
+        let perm_dialog = format!(
+            "{rule}\nRun this command?\n  rm -rf /tmp/build\n> 1. Yes, allow access\n  2. No, deny access\nEsc to cancel"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(true, 100),
+                &perm_dialog,
+                Some(0),
+            ),
+            (Status::Waiting, Some("Run this command?".into()))
+        );
+
+        // ask_question single-select (`> 1.` / `2.`) and multi-select (`> [ ]` / `[x]`).
+        let ask_single = format!(
+            "{rule}\nWhich deployment target should I update?\n> 1. (Recommended) Staging\n  2. Production"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 2_000),
+                &ask_single,
+                Some(0),
+            ),
+            (
+                Status::Waiting,
+                Some("Which deployment target should I update?".into())
+            )
+        );
+        let ask_multi = format!(
+            "{rule}\nSelect environments to migrate\n> [ ] Staging\n  [x] Canary\n  [ ] Production"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 2_000),
+                &ask_multi,
+                Some(0),
+            ),
+            (
+                Status::Waiting,
+                Some("Select environments to migrate".into())
+            )
+        );
+
+        // False-positive guard 1: old permission prompt in transcript above an idle composer stays Idle.
+        let stale_transcript = format!(
+            "Run this command?\n> 1. Yes, allow access\n  2. No, deny access\nDone.\n{rule}\n> Plan mode: research & plan only (shift+tab to cycle)\n{rule} ctx 52% ──\n? for shortcuts                  plan · Gemini 4 Neon"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 5_000),
+                &stale_transcript,
+                Some(0),
+            ),
+            (Status::Idle, None)
+        );
+        assert_eq!(
+            composer(AgentKind::Agy, &stale_transcript),
+            Some(Composer::Ready)
+        );
+
+        // False-positive guard 2: user typing `> 1. fix bug` alone in composer (no sibling options) stays Idle.
+        let user_numbered = format!("{rule}\n> 1. fix the bug\n{rule} ctx 40% ──\n? for shortcuts");
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 2_000),
+                &user_numbered,
+                Some(0),
+            ),
+            (Status::Idle, None)
+        );
+
+        // OSC 9 completion notice (`is ready for input`) must NOT trigger Waiting.
+        let mut ready_activity = base_activity(false, 1_000);
+        ready_activity.notice = Some(crate::activity::Notice {
+            at: 5_000,
+            text: "Agy is ready for input".into(),
+        });
+        ready_activity.asked = true;
+        assert_eq!(
+            classify_agent_status(AgentKind::Agy, &ready_activity, &idle_screen, Some(1_000)),
+            (Status::Idle, None)
         );
     }
 }

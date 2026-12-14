@@ -15,7 +15,7 @@ use ratatui::{layout::Rect, widgets::ListState};
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
-    activity::{Activity, Status, agent_status_on_screen},
+    activity::{Activity, Status},
     channel::ChannelKind,
     config::{CommandConfig, Config, State},
     debug,
@@ -27,8 +27,8 @@ use crate::{
     },
     port_forward::{PortForwardManager, PortForwardState, PortForwardSummary},
     runtime::{
-        ProfileOperation, Runtime, WAITING_FOR_INPUT, dialog_question, dialog_shown,
-        is_daemon_session_id, is_temporary_session_id,
+        ProfileOperation, Runtime, classify_agent_status, is_daemon_session_id,
+        is_temporary_session_id,
     },
     ssh_config,
     talk::{TalkAuthor, TalkDraft, TalkKind, TalkMessage, TalkPage, TalkScope, TalkVoice},
@@ -6442,21 +6442,7 @@ impl App {
         let Some(activity) = activity else {
             return;
         };
-        let dialog = dialog_question(screen);
-        let status = agent_status_on_screen(
-            &activity,
-            dialog.is_some() || dialog_shown(screen),
-            kind == AgentKind::Claude,
-        );
-        let attention = (status == Status::Waiting).then(|| {
-            activity
-                .notice
-                .as_ref()
-                .filter(|_| activity.asked)
-                .map(|notice| notice.text.clone())
-                .or(dialog)
-                .unwrap_or_else(|| WAITING_FOR_INPUT.to_string())
-        });
+        let (status, attention) = classify_agent_status(kind, &activity, screen, None);
         let working = status == Status::Working;
         let session = &mut self.sessions[index];
         let changed = session.working != working
