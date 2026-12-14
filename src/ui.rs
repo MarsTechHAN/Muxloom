@@ -1746,7 +1746,13 @@ fn draw_terminal_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let show_cursor = app.interactive && offset == 0;
         let selection = app.terminal_selection;
         if let Some(terminal) = app.terminal.as_mut() {
-            render_vt_screen(frame, terminal.screen(), inner, show_cursor);
+            render_vt_screen(
+                frame,
+                terminal.screen(),
+                Some(terminal.inline()),
+                inner,
+                show_cursor,
+            );
         }
         highlight_terminal_selection(frame, inner, selection);
         return;
@@ -1754,7 +1760,13 @@ fn draw_terminal_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if (app.history_offset == 0 || (app.history_loading && app.history.text.is_empty()))
         && let Some(terminal) = app.terminal.as_ref()
     {
-        render_vt_screen(frame, terminal.screen(), inner, app.interactive);
+        render_vt_screen(
+            frame,
+            terminal.screen(),
+            Some(terminal.inline()),
+            inner,
+            app.interactive,
+        );
         highlight_terminal_selection(frame, inner, app.terminal_selection);
         return;
     }
@@ -1879,15 +1891,27 @@ fn highlight_terminal_selection(
     }
 }
 
-fn render_vt_screen(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, show_cursor: bool) {
+fn render_vt_screen(
+    frame: &mut Frame<'_>,
+    screen: &vt100::Screen,
+    extras: Option<&crate::terminal_session::InlineScrollback>,
+    area: Rect,
+    show_cursor: bool,
+) {
     let (rows, cols) = screen.size();
+    let scrollback = screen.scrollback();
     // A pane shorter than the grid shows the rows that end at the cursor.
     let top = crate::terminal_session::view_top(screen, area.height);
     let cursor = if show_cursor && !screen.hide_cursor() {
         let (row, col) = screen.cursor_position();
+        let visual_col = if col >= cols && cols > 0 {
+            cols - 1
+        } else {
+            col
+        };
         row.checked_sub(top)
-            .filter(|row| *row < area.height && col < area.width)
-            .map(|row| (area.x + col, area.y + row))
+            .filter(|row| *row < area.height && visual_col < area.width)
+            .map(|row| (area.x + visual_col, area.y + row))
     } else {
         None
     };
@@ -1903,14 +1927,24 @@ fn render_vt_screen(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, s
                 let Some(source) = screen.cell(top + row, col) else {
                     continue;
                 };
+                let extra = extras.map_or(0, |ex| ex.extra_attrs(scrollback, top + row, col));
                 if source.is_wide_continuation() {
                     buffer[(area.x + col, area.y + row)]
                         .set_symbol(" ")
-                        .set_style(vt_style(source));
+                        .set_style(vt_style(source, extra));
                     continue;
                 }
-                let style = vt_style(source);
-                let contents = source.contents();
+                let style = vt_style(source, extra);
+                let override_grapheme =
+                    extras.and_then(|ex| ex.grapheme_override(scrollback, top + row, col));
+                let owned_contents;
+                let contents: &str = match override_grapheme {
+                    Some(g) => g,
+                    None => {
+                        owned_contents = source.contents();
+                        owned_contents.as_str()
+                    }
+                };
                 let next_blank = col + 1 < area.width
                     && screen.cell(top + row, col + 1).is_none_or(|next| {
                         let c = next.contents();
@@ -1924,16 +1958,23 @@ fn render_vt_screen(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, s
                     " "
                 } else {
                     // When vt100 (unicode-width 0.1) placed a width-2 emoji or
-                    // VS16 sequence (e.g. ⚠️, ⚙️, ✨) into a 1-cell slot and
-                    // left the next cell blank, allow room=2 so the full glyph
-                    // renders cleanly across both cells instead of being
-                    // stripped or replaced by a dot.
+                    // VS16/ZWJ sequence (e.g. ⚠️, ⚙️, ✨, 🧑‍💻, 👍🏽) into a
+                    // 1-cell slot and left the next cell blank, allow room=2 so
+                    // the full glyph renders cleanly across both cells instead
+                    // of being stripped or replaced by a dot.
                     let can_span_next = !source.is_wide() && col + 1 < area.width && next_blank;
-                    let chosen = cell_symbol(
-                        &contents,
-                        source.is_wide()
-                            || (can_span_next && UnicodeWidthStr::width(contents.as_str()) == 2),
-                    );
+                    let chosen = if override_grapheme.is_some()
+                        && (source.is_wide() || can_span_next)
+                        && UnicodeWidthStr::width(contents) <= 2
+                    {
+                        contents
+                    } else {
+                        cell_symbol(
+                            contents,
+                            source.is_wide()
+                                || (can_span_next && UnicodeWidthStr::width(contents) == 2),
+                        )
+                    };
                     let measured = UnicodeWidthStr::width(chosen);
                     if measured == 0 {
                         // A width-0 glyph advances the outer terminal cursor by
@@ -1988,16 +2029,17 @@ fn cell_symbol(contents: &str, wide: bool) -> &str {
         .map_or(contents, |(end, _)| &contents[..end])
 }
 
-/// Dim and strikethrough are missing here on purpose: vt100 0.15 tracks them
-/// internally but `Cell` exposes no accessor for either, so a live screen
-/// cannot render what `ansi_history_text` shows for the same bytes in deep
-/// history. Add them here once the crate grows the accessors.
-fn vt_style(cell: &vt100::Cell) -> Style {
+/// Live-screen style combining `vt100`'s attributes with the `EXTRA_DIM` and
+/// `EXTRA_STRIKE` flags tracked by `InlineScrollback`.
+fn vt_style(cell: &vt100::Cell, extra: u8) -> Style {
     let mut style = Style::default()
         .fg(vt_color(cell.fgcolor()))
         .bg(vt_color(cell.bgcolor()));
     if cell.bold() {
         style = style.add_modifier(Modifier::BOLD);
+    }
+    if (extra & crate::terminal_session::EXTRA_DIM) != 0 {
+        style = style.add_modifier(Modifier::DIM);
     }
     if cell.italic() {
         style = style.add_modifier(Modifier::ITALIC);
@@ -2007,6 +2049,9 @@ fn vt_style(cell: &vt100::Cell) -> Style {
     }
     if cell.inverse() {
         style = style.add_modifier(Modifier::REVERSED);
+    }
+    if (extra & crate::terminal_session::EXTRA_STRIKE) != 0 {
+        style = style.add_modifier(Modifier::CROSSED_OUT);
     }
     style
 }
@@ -2121,17 +2166,55 @@ fn is_string_escape(intro: char) -> bool {
 }
 
 fn apply_sgr(style: &mut Style, parameters: &str) {
-    let values: Vec<u16> = if parameters.is_empty() {
-        vec![0]
-    } else {
-        parameters
-            .split(';')
-            .map(|value| value.parse().unwrap_or(0))
-            .collect()
-    };
+    if parameters.is_empty() {
+        *style = Style::default();
+        return;
+    }
+    let items: Vec<&str> = parameters.split(';').collect();
     let mut index = 0;
-    while index < values.len() {
-        let value = values[index];
+    while index < items.len() {
+        let item = items[index];
+        if item.contains(':') {
+            let parts: Vec<&str> = item.split(':').collect();
+            match parts.as_slice() {
+                ["38" | "48", "2", _, r, g, b] | ["38" | "48", "2", r, g, b] => {
+                    if let (Ok(r), Ok(g), Ok(b)) =
+                        (r.parse::<u16>(), g.parse::<u16>(), b.parse::<u16>())
+                    {
+                        let color =
+                            Color::Rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
+                        *style = if parts[0] == "38" {
+                            style.fg(color)
+                        } else {
+                            style.bg(color)
+                        };
+                    }
+                }
+                ["38" | "48", "5", idx] => {
+                    if let Ok(idx) = idx.parse::<u16>() {
+                        let color = Color::Indexed(idx.min(255) as u8);
+                        *style = if parts[0] == "38" {
+                            style.fg(color)
+                        } else {
+                            style.bg(color)
+                        };
+                    }
+                }
+                ["4", "0"] => *style = style.remove_modifier(Modifier::UNDERLINED),
+                ["4", "1" | "2" | "3" | "4" | "5"] => {
+                    *style = style.add_modifier(Modifier::UNDERLINED)
+                }
+                ["58", ..] => {}
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        let value: u16 = if item.is_empty() {
+            0
+        } else {
+            item.parse().unwrap_or(u16::MAX)
+        };
         match value {
             0 => *style = Style::default(),
             1 => *style = style.add_modifier(Modifier::BOLD),
@@ -2151,33 +2234,42 @@ fn apply_sgr(style: &mut Style, parameters: &str) {
             100..=107 => *style = style.bg(ansi_basic_color(value - 100, true)),
             38 | 48 => {
                 let foreground = value == 38;
-                if values.get(index + 1) == Some(&5)
-                    && let Some(color) = values.get(index + 2)
+                if items.get(index + 1) == Some(&"5")
+                    && let Some(color) = items.get(index + 2).and_then(|s| s.parse::<u16>().ok())
                 {
-                    let color = Color::Indexed((*color).min(255) as u8);
+                    let color = Color::Indexed(color.min(255) as u8);
                     *style = if foreground {
                         style.fg(color)
                     } else {
                         style.bg(color)
                     };
                     index += 2;
-                } else if values.get(index + 1) == Some(&2)
+                } else if items.get(index + 1) == Some(&"2")
                     && let (Some(red), Some(green), Some(blue)) = (
-                        values.get(index + 2),
-                        values.get(index + 3),
-                        values.get(index + 4),
+                        items.get(index + 2).and_then(|s| s.parse::<u16>().ok()),
+                        items.get(index + 3).and_then(|s| s.parse::<u16>().ok()),
+                        items.get(index + 4).and_then(|s| s.parse::<u16>().ok()),
                     )
                 {
                     let color = Color::Rgb(
-                        (*red).min(255) as u8,
-                        (*green).min(255) as u8,
-                        (*blue).min(255) as u8,
+                        red.min(255) as u8,
+                        green.min(255) as u8,
+                        blue.min(255) as u8,
                     );
                     *style = if foreground {
                         style.fg(color)
                     } else {
                         style.bg(color)
                     };
+                    index += 4;
+                }
+            }
+            58 => {
+                // Skip underline-color payload so its numeric parameters are
+                // never misread as reset/inverse/foreground codes.
+                if items.get(index + 1) == Some(&"5") && index + 2 < items.len() {
+                    index += 2;
+                } else if items.get(index + 1) == Some(&"2") && index + 4 < items.len() {
                     index += 4;
                 }
             }
@@ -8025,7 +8117,7 @@ mod tests {
         let backend = TestBackend::new(12, 3);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| render_vt_screen(frame, parser.screen(), frame.area(), false))
+            .draw(|frame| render_vt_screen(frame, parser.screen(), None, frame.area(), false))
             .unwrap();
 
         // What reached the terminal, through the painter's own diff.
@@ -8056,7 +8148,7 @@ mod tests {
         let backend = TestBackend::new(8, 4);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| render_vt_screen(frame, parser.screen(), frame.area(), false))
+            .draw(|frame| render_vt_screen(frame, parser.screen(), None, frame.area(), false))
             .unwrap();
         let buffer = terminal.backend().buffer();
         // Every cell on every row must stay in-bounds and never place a
@@ -8087,12 +8179,60 @@ mod tests {
         let backend2 = TestBackend::new(10, 2);
         let mut term2 = Terminal::new(backend2).unwrap();
         term2
-            .draw(|frame| render_vt_screen(frame, p2.screen(), frame.area(), false))
+            .draw(|frame| render_vt_screen(frame, p2.screen(), Some(&inline), frame.area(), false))
             .unwrap();
         let buf2 = term2.backend().buffer();
         assert_eq!(buf2[(0, 0)].symbol(), "⚠️");
         assert_eq!(buf2[(2, 0)].symbol(), "o");
         assert_eq!(buf2[(3, 0)].symbol(), "k");
+    }
+
+    #[test]
+    fn render_vt_screen_applies_dim_strikethrough_zwj_and_colon_history_sgr() {
+        let mut parser = vt100::Parser::new(3, 20, 0);
+        let mut inline = crate::terminal_session::InlineScrollback::default();
+        inline.process(
+            &mut parser,
+            "\x1b[2mdim\x1b[22;9mcut\x1b[29m 🧑‍💻👍🏽ok".as_bytes(),
+        );
+        let backend = TestBackend::new(20, 3);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|frame| {
+            render_vt_screen(frame, parser.screen(), Some(&inline), frame.area(), false)
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        assert!(buf[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(!buf[(3, 0)].modifier.contains(Modifier::DIM));
+        assert!(buf[(3, 0)].modifier.contains(Modifier::CROSSED_OUT));
+        assert!(!buf[(6, 0)].modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(buf[(7, 0)].symbol(), "🧑‍💻");
+        assert_eq!(buf[(9, 0)].symbol(), "👍🏽");
+        assert_eq!(buf[(11, 0)].symbol(), "o");
+        assert_eq!(buf[(12, 0)].symbol(), "k");
+
+        // Deep history `apply_sgr` also handles colon truecolor and skips
+        // semicolon underline-color payloads without resetting or inverting.
+        let history = ansi_history_text("\x1b[1;38:2::10:20:30;58;2;255;0;0;58;5;7mhi\x1b[0m");
+        let span = &history.lines[0].spans[0];
+        assert_eq!(span.content, "hi");
+        assert_eq!(span.style.fg, Some(Color::Rgb(10, 20, 30)));
+        assert!(span.style.add_modifier.contains(Modifier::BOLD));
+        assert!(!span.style.add_modifier.contains(Modifier::REVERSED));
+
+        // Cursor at pending-wrap (col == cols == area.width) stays visible at
+        // the last column instead of disappearing.
+        let mut p_wrap = vt100::Parser::new(2, 5, 0);
+        p_wrap.process(b"12345");
+        let mut term_wrap = Terminal::new(TestBackend::new(5, 2)).unwrap();
+        let completed = term_wrap
+            .draw(|frame| render_vt_screen(frame, p_wrap.screen(), None, frame.area(), true))
+            .unwrap();
+        assert_eq!(completed.area, Rect::new(0, 0, 5, 2));
+        assert_eq!(
+            term_wrap.get_cursor_position().unwrap(),
+            ratatui::layout::Position::new(4, 0)
+        );
     }
 
     #[test]

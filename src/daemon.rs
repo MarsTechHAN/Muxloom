@@ -149,8 +149,8 @@ mod platform {
             render_delivery,
         },
         terminal_session::{
-            Anchor, InlineScrollback, REPLAY_COLUMNS_LIMIT, page_has_content, render_history_page,
-            resize_parser, widest_column,
+            Anchor, InlineScrollback, REPLAY_COLUMNS_LIMIT, format_screen_state, page_has_content,
+            render_history_page, resize_parser, widest_column,
         },
     };
 
@@ -7686,11 +7686,13 @@ mod platform {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 self.screen_seq.fetch_add(1, Ordering::AcqRel);
-                resize_parser(&mut screen, rows, columns);
-                self.inline
+                let scrolled = resize_parser(&mut screen, rows, columns);
+                let mut inline = self
+                    .inline
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .reset();
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                inline.on_resize(screen.screen().alternate_screen(), rows, columns, scrolled);
+                inline.reset();
             }
             let mut payload = [0u8; 4];
             payload[..2].copy_from_slice(&columns.to_be_bytes());
@@ -7870,7 +7872,7 @@ mod platform {
                 out.extend_from_slice(primary);
             }
             out.extend_from_slice(&Self::screen_preamble(view));
-            out.extend_from_slice(&view.state_formatted());
+            out.extend_from_slice(&format_screen_state(view, inline));
             if let Some(region) = inline.region_sequence() {
                 out.extend_from_slice(b"\x1b7");
                 out.extend_from_slice(region.as_bytes());
