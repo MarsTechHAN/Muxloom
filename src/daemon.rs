@@ -11705,8 +11705,16 @@ mod platform {
                 "/tmp".into(),
                 "one".into(),
                 false,
-                "/bin/cat".into(),
-                vec!["--resume".into(), "native-uuid-42".into()],
+                // A program that stays up whatever it is handed: `cat` reads
+                // `--resume` as a bad option and exits at once, and a first
+                // session already dead holds no conversation to refuse over.
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    "sleep 30".into(),
+                    "--resume".into(),
+                    "native-uuid-42".into(),
+                ],
                 vec![],
                 100,
                 80,
@@ -11725,8 +11733,16 @@ mod platform {
                 "/tmp/".into(),
                 "two".into(),
                 false,
-                "/bin/cat".into(),
-                vec!["--resume".into(), "native-uuid-42".into()],
+                // A program that stays up whatever it is handed: `cat` reads
+                // `--resume` as a bad option and exits at once, and a first
+                // session already dead holds no conversation to refuse over.
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    "sleep 30".into(),
+                    "--resume".into(),
+                    "native-uuid-42".into(),
+                ],
                 vec![],
                 200,
                 80,

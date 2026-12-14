@@ -7843,6 +7843,9 @@ mod tests {
         assert!(launch_arguments(&wrapper, AgentKind::Agy, false, None, None).is_empty());
     }
 
+    // `composer_text` belongs to the daemon's screen reading, which is unix
+    // only; on Windows the test has nothing to call.
+    #[cfg(unix)]
     #[test]
     fn agy_composer_reads_empty_placeholder_and_draft() {
         let ready = "────────────────────────\n❯ Ask anything, @ to mention, / for actions\n────────────────────────";
