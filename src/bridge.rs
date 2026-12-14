@@ -1127,7 +1127,20 @@ impl BridgeConnection {
     /// Name a session on its own record, which is the one every reader of it
     /// asks: other dashboards, chat cards, and the session's own signature.
     pub fn set_label(&self, session_id: String, label: String) -> Result<()> {
-        self.expect_ack(DaemonRequest::SetLabel { session_id, label })
+        self.set_label_with_role(session_id, label, None)
+    }
+
+    pub fn set_label_with_role(
+        &self,
+        session_id: String,
+        label: String,
+        role: Option<String>,
+    ) -> Result<()> {
+        self.expect_ack(DaemonRequest::SetLabel {
+            session_id,
+            label,
+            role,
+        })
     }
 
     pub fn send_input(&self, session_id: String, bytes: Vec<u8>) -> Result<()> {
@@ -1253,12 +1266,23 @@ impl BridgeConnection {
         deliver: TalkDeliver,
         reply_expected: bool,
     ) -> Result<(TalkMessage, String, Option<String>)> {
+        self.talk_deliver_with_submit(draft, deliver, reply_expected, true)
+    }
+
+    pub fn talk_deliver_with_submit(
+        &self,
+        draft: TalkDraft,
+        deliver: TalkDeliver,
+        reply_expected: bool,
+        submit: bool,
+    ) -> Result<(TalkMessage, String, Option<String>)> {
         self.require_capability(DIRECT_CAPABILITY)?;
         match self
             .request(DaemonRequest::TalkDeliver {
                 draft,
                 deliver,
                 reply_expected,
+                submit,
             })?
             .response
         {
@@ -3455,6 +3479,17 @@ impl BridgePool {
             .set_label(session_id, label)
     }
 
+    pub fn set_label_with_role(
+        &self,
+        target: &Target,
+        session_id: String,
+        label: String,
+        role: Option<String>,
+    ) -> Result<()> {
+        self.connection_for_target(target)?
+            .set_label_with_role(session_id, label, role)
+    }
+
     pub fn send_input(&self, target: &Target, session_id: String, bytes: Vec<u8>) -> Result<()> {
         self.connection_for_target(target)?
             .send_input(session_id, bytes)
@@ -3506,6 +3541,18 @@ impl BridgePool {
     ) -> Result<(TalkMessage, String, Option<String>)> {
         self.connection_for_target(target)?
             .talk_deliver(draft, deliver, reply_expected)
+    }
+
+    pub fn talk_deliver_with_submit(
+        &self,
+        target: &Target,
+        draft: TalkDraft,
+        deliver: TalkDeliver,
+        reply_expected: bool,
+        submit: bool,
+    ) -> Result<(TalkMessage, String, Option<String>)> {
+        self.connection_for_target(target)?
+            .talk_deliver_with_submit(draft, deliver, reply_expected, submit)
     }
 
     pub fn talk_append(&self, target: &Target, batch: TalkBatch, sender: &str) -> Result<usize> {

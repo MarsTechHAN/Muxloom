@@ -144,8 +144,9 @@ mod platform {
         },
         talk::{
             DIRECT_CAPABILITY, TALK_CAPABILITY, TalkAddress, TalkAuthor, TalkBatch, TalkDeliver,
-            TalkDraft, TalkKind, TalkMessage, TalkPage, TalkQueued, TalkScope, TalkStore,
-            TalkUndelivered, TalkVoice, folded, paste_bytes, render_bounce, render_delivery,
+            TalkDraft, TalkFilter, TalkKind, TalkMessage, TalkPage, TalkQueued, TalkScope,
+            TalkStore, TalkUndelivered, TalkVoice, folded, paste_bytes, render_bounce,
+            render_delivery,
         },
         terminal_session::{
             Anchor, InlineScrollback, REPLAY_COLUMNS_LIMIT, page_has_content, render_history_page,
@@ -1053,6 +1054,7 @@ mod platform {
         mut draft: TalkDraft,
         deliver: TalkDeliver,
         reply_expected: bool,
+        submit: bool,
     ) -> Result<(TalkMessage, String, Option<String>)> {
         let to = draft
             .to
@@ -1079,12 +1081,20 @@ mod platform {
         let talk = state.talk()?;
         let here = talk.origin();
         let message = talk.post(draft)?;
+        if deliver == TalkDeliver::Inbox {
+            return Ok((message, "inbox".into(), None));
+        }
         let body = render_delivery(&message, reply_expected, &here);
         // Whether this can go in is a question about the prompt box, not about
         // whether a turn is running: an empty box takes a paste whole and the
         // agent reads it when the turn it is in the middle of ends. What cannot
         // take one is a box holding a sentence nobody has sent, and a screen
         // with no box on it at all.
+        //
+        // For Agy, mid-turn auto deliveries queue in the outbox so Agy's
+        // PreInvocation/Stop hooks can inject them into the trajectory without
+        // colliding with its BubbleTea composer redraws (`deliver: "now"` /
+        // `immediate: true` still types immediately).
         let composer = snapshot.composer.unwrap_or(Composer::Ready);
         let queued = TalkQueued {
             message_id: message.id.clone(),
@@ -1109,29 +1119,34 @@ mod platform {
             session_label: Some(snapshot.label.trim())
                 .filter(|label| !label.is_empty())
                 .map(str::to_string),
+            submit,
         };
+        let agy_mid_turn =
+            kind == AgentKind::Agy && snapshot.working && deliver == TalkDeliver::Auto;
         let draft_age = (composer == Composer::Occupied)
             .then(|| draft_age_ms(&session, &kind, queued.queued_at))
             .flatten();
         if deliver == TalkDeliver::Now
-            || queued.due(
-                composer,
-                snapshot.working,
-                snapshot.needs_attention,
-                queued.queued_at,
-            )
-            || stale_draft_due(
-                &queued,
-                composer,
-                snapshot.working,
-                snapshot.needs_attention,
-                draft_age,
-            )
+            || (!agy_mid_turn
+                && (queued.due(
+                    composer,
+                    snapshot.working,
+                    snapshot.needs_attention,
+                    queued.queued_at,
+                ) || stale_draft_due(
+                    &queued,
+                    composer,
+                    snapshot.working,
+                    snapshot.needs_attention,
+                    draft_age,
+                )))
         {
-            return Ok(match type_message(&session, kind, &queued.body) {
-                Ok(()) => (message, "delivered".into(), None),
-                Err(error) => (message, "failed".into(), Some(format!("{error:#}"))),
-            });
+            return Ok(
+                match type_message(&session, kind, &queued.body, queued.submit) {
+                    Ok(()) => (message, "delivered".into(), None),
+                    Err(error) => (message, "failed".into(), Some(format!("{error:#}"))),
+                },
+            );
         }
         {
             let mut outbox = state
@@ -1196,6 +1211,7 @@ mod platform {
             // that is a session or a dashboard, never a chat.
             channel: None,
             session_label: None,
+            submit: true,
         };
         {
             let mut outbox = state
@@ -1260,19 +1276,42 @@ mod platform {
     /// their submit to. Anything else (a `\n`, an escape sequence) would type
     /// the draft in and leave it sitting in the box, which is what the
     /// "message never got through" reports were.
-    fn message_bytes(kind: AgentKind, body: &str) -> Vec<u8> {
+    /// Settle pause between the end of a bracketed paste (`\x1b[201~`) and the
+    /// submitting carriage return (`\r`). Ink (Claude Code), BubbleTea v2
+    /// (`agy`), and Ratatui (Codex) can absorb a `\r` that arrives in the same
+    /// `read()` chunk as `\x1b[201~`, leaving the message sitting unsubmitted
+    /// in the input box.
+    const PASTE_SUBMIT_SETTLE: Duration = Duration::from_millis(60);
+
+    fn message_bytes(kind: AgentKind, body: &str, submit: bool) -> Vec<u8> {
         if kind.brackets_paste() {
-            paste_bytes(body, true)
+            paste_bytes(body, submit)
         } else {
             let mut folded = folded(body).into_bytes();
-            folded.push(b'\r');
+            if submit {
+                folded.push(b'\r');
+            }
             folded
         }
     }
 
-    /// Type a rendered message into a session as one submission.
-    fn type_message(session: &ManagedSession, kind: AgentKind, body: &str) -> Result<()> {
-        session.write_input(&message_bytes(kind, body))
+    /// Type a rendered message into a session as one submission. When
+    /// `submit` is true on a bracketed-paste runtime, paste and Enter are sent
+    /// in two writes separated by a short settle pause so the composer commits
+    /// the paste before receiving Enter.
+    fn type_message(
+        session: &ManagedSession,
+        kind: AgentKind,
+        body: &str,
+        submit: bool,
+    ) -> Result<()> {
+        if kind.brackets_paste() && submit {
+            session.write_input(&paste_bytes(body, false))?;
+            thread::sleep(PASTE_SUBMIT_SETTLE);
+            session.write_input(b"\r")
+        } else {
+            session.write_input(&message_bytes(kind, body, submit))
+        }
     }
 
     /// How long this session's composer-box text has gone without changing,
@@ -1399,7 +1438,12 @@ mod platform {
                     return false;
                 };
                 let composer = snapshot.composer.unwrap_or(Composer::Ready);
-                if queued.due(composer, snapshot.working, snapshot.needs_attention, now) {
+                let agy_mid_turn = kind == AgentKind::Agy
+                    && snapshot.working
+                    && queued.deliver == TalkDeliver::Auto;
+                if !agy_mid_turn
+                    && queued.due(composer, snapshot.working, snapshot.needs_attention, now)
+                {
                     due.push((Arc::clone(session), kind, queued.clone()));
                     return false;
                 }
@@ -1409,13 +1453,15 @@ mod platform {
                 let draft_age = (composer == Composer::Occupied)
                     .then(|| draft_age_ms(session, &kind, now))
                     .flatten();
-                if stale_draft_due(
-                    queued,
-                    composer,
-                    snapshot.working,
-                    snapshot.needs_attention,
-                    draft_age,
-                ) {
+                if !agy_mid_turn
+                    && stale_draft_due(
+                        queued,
+                        composer,
+                        snapshot.working,
+                        snapshot.needs_attention,
+                        draft_age,
+                    )
+                {
                     due.push((Arc::clone(session), kind, queued.clone()));
                     return false;
                 }
@@ -1432,7 +1478,7 @@ mod platform {
         // Outside the lock: writing to a session reaches its keeper, and the
         // queue must never be held across that.
         for (session, kind, queued) in due {
-            if let Err(error) = type_message(&session, kind, &queued.body) {
+            if let Err(error) = type_message(&session, kind, &queued.body, queued.submit) {
                 lost.push((queued, TalkUndelivered::Failed(format!("{error:#}"))));
             }
         }
@@ -1985,6 +2031,9 @@ mod platform {
                 resumed_to: None,
                 used_at: None,
                 profile: None,
+                task_root: None,
+                role: None,
+                parent_machine: None,
             };
             if let Err(error) = persist_session_metadata(&metadata_path, &metadata) {
                 eprintln!("muxloomd could not record recovered session {id}: {error:#}");
@@ -3425,9 +3474,10 @@ mod platform {
                 draft,
                 deliver,
                 reply_expected,
+                submit,
             } => {
                 let (message, delivery, reason) =
-                    deliver_direct(state, draft, deliver, reply_expected)?;
+                    deliver_direct(state, draft, deliver, reply_expected, submit)?;
                 write_response(
                     writer,
                     request_id,
@@ -3435,6 +3485,79 @@ mod platform {
                         message: Box::new(message),
                         delivery,
                         reason,
+                    },
+                )
+            }
+            DaemonRequest::DrainSessionInbox { session_id } => {
+                let mut envelopes = Vec::new();
+                {
+                    let mut outbox = state
+                        .outbox
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let before = outbox.len();
+                    outbox.retain(|queued| {
+                        if queued.session_id == session_id {
+                            envelopes.push(queued.body.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if outbox.len() != before {
+                        state.save_outbox(&outbox);
+                    }
+                }
+                let unread = envelopes.len();
+                write_response(
+                    writer,
+                    request_id,
+                    &DaemonResponse::SessionInbox { envelopes, unread },
+                )
+            }
+            DaemonRequest::PeekSessionInbox {
+                session_id,
+                since_ts,
+            } => {
+                let queued_count = {
+                    let outbox = state
+                        .outbox
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    outbox
+                        .iter()
+                        .filter(|queued| queued.session_id == session_id)
+                        .count()
+                };
+                let direct_count = state
+                    .talk()
+                    .map(|talk| {
+                        let page = talk.read(&TalkFilter {
+                            scope: Some("direct".into()),
+                            session_id: Some(session_id.clone()),
+                            limit: 32,
+                            ..TalkFilter::default()
+                        });
+                        page.messages
+                            .iter()
+                            .filter(|msg| {
+                                msg.ts > since_ts
+                                    && msg
+                                        .to
+                                        .as_ref()
+                                        .is_some_and(|to| to.session_id == session_id)
+                                    && msg.author.voice.session_id.as_deref()
+                                        != Some(session_id.as_str())
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                write_response(
+                    writer,
+                    request_id,
+                    &DaemonResponse::SessionInbox {
+                        envelopes: Vec::new(),
+                        unread: queued_count.max(direct_count),
                     },
                 )
             }
@@ -3867,19 +3990,34 @@ mod platform {
                 close_fleet_below(state, &session_id, Closing::Delete);
                 write_response(writer, request_id, &DaemonResponse::Ack)
             }
-            DaemonRequest::SetLabel { session_id, label } => {
+            DaemonRequest::SetLabel {
+                session_id,
+                label,
+                role,
+            } => {
                 let label = label
                     .trim()
                     .chars()
                     .filter(|character| !character.is_control())
                     .collect::<String>();
+                let clean_role = role.map(|value| {
+                    value
+                        .trim()
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .collect::<String>()
+                });
                 match daemon_session(state, &session_id) {
                     Ok(session) => {
-                        session
+                        let mut guard = session
                             .metadata
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .label = label.clone();
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.label = label.clone();
+                        if let Some(role) = clean_role {
+                            guard.role = (!role.is_empty()).then_some(role);
+                        }
+                        drop(guard);
                         session.persist_metadata()?;
                     }
                     Err(_) => {
@@ -3890,6 +4028,9 @@ mod platform {
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             metadata.label = label.clone();
+                            if let Some(role) = clean_role {
+                                metadata.role = (!role.is_empty()).then_some(role);
+                            }
                             metadata.clone()
                         };
                         session.persist(&metadata)?;
@@ -4778,10 +4919,31 @@ mod platform {
         // the board. Worked out once, here, because parentage is fixed at
         // launch: the chain a session hangs off cannot change under it later,
         // and nothing downstream should have to walk it again.
-        keeper_environment.push((
-            "MUXLOOM_TASK_ROOT".into(),
-            task_root(state, &session_id, parent.as_deref()),
-        ));
+        let computed_task_root = task_root(state, &session_id, parent.as_deref());
+        let env_role = keeper_environment
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "MUXLOOM_SESSION_ROLE")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| carried.and_then(|record| record.role.clone()));
+        let env_parent_machine = keeper_environment
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "MUXLOOM_SESSION_PARENT_MACHINE")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| carried.and_then(|record| record.parent_machine.clone()));
+        keeper_environment.push(("MUXLOOM_TASK_ROOT".into(), computed_task_root.clone()));
+        if let Some(role) = &env_role {
+            keeper_environment.push(("MUXLOOM_SESSION_ROLE".into(), role.clone()));
+        }
+        if let Some(parent_machine) = &env_parent_machine {
+            keeper_environment.push((
+                "MUXLOOM_SESSION_PARENT_MACHINE".into(),
+                parent_machine.clone(),
+            ));
+        }
         keeper_environment.push(("MUXLOOM_SESSION_KIND".into(), kind.clone()));
         if !label.trim().is_empty() {
             keeper_environment.push(("MUXLOOM_SESSION_LABEL".into(), label.clone()));
@@ -4913,6 +5075,9 @@ mod platform {
             // put down.
             used_at: Some(now_secs()),
             profile: profile_home.and_then(|(profile, _)| profile),
+            task_root: Some(computed_task_root),
+            role: env_role,
+            parent_machine: env_parent_machine,
         };
         // The record precedes the keeper so a crash between the two leaves a
         // session that can be retired, never a keeper nothing knows about.
@@ -6357,6 +6522,9 @@ mod platform {
             resumed_to: None,
             used_at: None,
             profile: None,
+            task_root: None,
+            role: None,
+            parent_machine: None,
         }
     }
 
@@ -7423,6 +7591,7 @@ mod platform {
             Some(ParentAlert {
                 session_id: snapshot.id.clone(),
                 parent_session_id,
+                parent_machine: snapshot.parent_machine.clone(),
                 kind: snapshot.kind.clone(),
                 label: snapshot.label.clone(),
                 attention_reason: snapshot.attention_reason.clone(),
@@ -16659,6 +16828,9 @@ mod platform {
                     resumed_to: None,
                     used_at: None,
                     profile: None,
+                    task_root: None,
+                    role: None,
+                    parent_machine: None,
                 },
             )
             .unwrap();
@@ -16720,6 +16892,9 @@ mod platform {
                 powers: None,
                 used_at: None,
                 profile: None,
+                task_root: None,
+                role: None,
+                parent_machine: None,
             }
         }
 
@@ -17454,26 +17629,28 @@ mod platform {
             // binds its submit to, not a newline or an escape sequence that
             // leaves the draft sitting in the box.
             let body = "line one\n\nline two";
-            let oc = message_bytes(AgentKind::OpenCode, body);
+            let oc = message_bytes(AgentKind::OpenCode, body, true);
             assert_eq!(oc, "line one \u{23ce} line two\r".as_bytes().to_vec());
             assert!(
                 !oc.starts_with(b"\x1b[200~"),
                 "opencode must not use bracketed paste"
             );
-            let pi = message_bytes(AgentKind::Pi, body);
+            let pi = message_bytes(AgentKind::Pi, body, true);
             assert_eq!(pi, oc);
-            let codex = message_bytes(AgentKind::Codex, body);
+            let codex = message_bytes(AgentKind::Codex, body, true);
             assert!(
                 codex.starts_with(b"\x1b[200~"),
                 "codex uses bracketed paste"
             );
             assert_eq!(*codex.last().unwrap(), b'\r');
-            let claude = message_bytes(AgentKind::Claude, body);
+            let claude = message_bytes(AgentKind::Claude, body, true);
             assert!(
                 claude.starts_with(b"\x1b[200~"),
                 "claude uses bracketed paste"
             );
             assert_eq!(*claude.last().unwrap(), b'\r');
+            let staged = message_bytes(AgentKind::Claude, body, false);
+            assert!(staged.ends_with(b"\x1b[201~"), "submit=false omits enter");
         }
 
         /// Launch an alt-screen child that draws a marker row, then idles.
@@ -17738,6 +17915,7 @@ mod platform {
                 text: "hello".into(),
                 channel: None,
                 session_label: None,
+                submit: true,
             }
         }
 
@@ -19348,6 +19526,7 @@ mod platform {
                 DaemonRequest::SetLabel {
                     session_id: session_id.into(),
                     label: "  now the head name\u{7}  ".into(),
+                    role: None,
                 },
             )
             .unwrap();
@@ -19373,6 +19552,7 @@ mod platform {
                     DaemonRequest::SetLabel {
                         session_id: "muxloomd-terminal-nobody".into(),
                         label: "x".into(),
+                        role: None,
                     },
                 )
                 .is_err()
@@ -19418,6 +19598,9 @@ mod platform {
                     powers: None,
                     used_at: None,
                     profile: None,
+                    task_root: None,
+                    role: None,
+                    parent_machine: None,
                 },
             )
             .unwrap();
@@ -19433,6 +19616,7 @@ mod platform {
                 DaemonRequest::SetLabel {
                     session_id: session_id.into(),
                     label: "  renamed afterwards  ".into(),
+                    role: None,
                 },
             )
             .unwrap();

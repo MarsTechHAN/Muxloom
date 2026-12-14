@@ -1926,7 +1926,8 @@ fn drain_parent_alerts(runtime: &Runtime, targets: &[Target], config: &Config) {
     let everywhere: Vec<&Target> = std::iter::once(&local)
         .chain(targets.iter().filter(|target| target.id != local.id))
         .collect();
-    for target in everywhere {
+    for target in &everywhere {
+        let target = *target;
         let alerts = match pool.drain_alerts(target) {
             Ok(alerts) => alerts,
             // A machine too old to watch answers empty, not an error; anything
@@ -1973,9 +1974,21 @@ fn drain_parent_alerts(runtime: &Runtime, targets: &[Target], config: &Config) {
                 reply_to: None,
                 text: parent_alert_text(&alert, crate::model::machine_read_as(&target.id)),
             };
+            // Route to the parent's own machine when the child was launched
+            // across machines; fall back to `target` for same-machine children.
+            let parent_target = alert
+                .parent_machine
+                .as_deref()
+                .and_then(|machine| {
+                    everywhere.iter().copied().find(|candidate| {
+                        candidate.id == machine
+                            || crate::model::machine_read_as(&candidate.id) == machine
+                    })
+                })
+                .unwrap_or(target);
             // `Auto`, not `Now`: an alert is an announcement, and a parent
             // mid-turn reads it at the end of the turn like any other direct.
-            match pool.talk_deliver(target, draft, TalkDeliver::Auto, false) {
+            match pool.talk_deliver(parent_target, draft, TalkDeliver::Auto, false) {
                 Ok((_, delivery, _)) => debug::log(
                     "alert",
                     format!(
@@ -2447,6 +2460,7 @@ mod tests {
         ParentAlert {
             session_id: "muxloomd-codex-1-2-3".into(),
             parent_session_id: "muxloomd-opencode-9-9-9".into(),
+            parent_machine: None,
             kind: "codex".into(),
             label: "formatter".into(),
             attention_reason: Some("command approval".into()),

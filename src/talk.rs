@@ -1798,6 +1798,9 @@ pub enum TalkDeliver {
     Now,
     /// Wait for the session to be free, however long that takes.
     WhenIdle,
+    /// File the message in the recipient's direct mailbox without typing into
+    /// their PTY (read via `talk_read { scope: "direct" }` or hooks/trailers).
+    Inbox,
 }
 
 impl TalkDeliver {
@@ -1806,7 +1809,8 @@ impl TalkDeliver {
             "auto" => Self::Auto,
             "now" => Self::Now,
             "when_idle" => Self::WhenIdle,
-            other => bail!("unknown deliver {other}: use auto, now, or when_idle"),
+            "inbox" => Self::Inbox,
+            other => bail!("unknown deliver {other}: use auto, now, when_idle, or inbox"),
         })
     }
 
@@ -1815,6 +1819,7 @@ impl TalkDeliver {
             Self::Auto => "auto",
             Self::Now => "now",
             Self::WhenIdle => "when_idle",
+            Self::Inbox => "inbox",
         }
     }
 }
@@ -1863,6 +1868,13 @@ pub struct TalkQueued {
     /// gone, and a session that is gone has no name left to read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_label: Option<String>,
+    /// Whether to press Enter after typing the body into the recipient's prompt.
+    #[serde(default = "default_true")]
+    pub submit: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl TalkQueued {
@@ -2027,12 +2039,8 @@ pub fn render_delivery(message: &TalkMessage, reply_expected: bool, here: &str) 
         .voice
         .session_id
         .as_deref()
-        .map(|session| format!(" (session {session})"))
+        .map(|session| format!(" ({session})"))
         .unwrap_or_default();
-    // The whole reply call, `reply_to` and all, so answering is one paste
-    // rather than three things to look up. A reply that carries the id is what
-    // lets the sender's wait end on the right message instead of on the next
-    // thing anyone happens to say.
     let call = |session: &str| {
         format!(
             "message_agent {{ {addressed}session_id: \"{session}\", reply_to: \"{}\", text: \"…\" \
@@ -2040,79 +2048,58 @@ pub fn render_delivery(message: &TalkMessage, reply_expected: bool, here: &str) 
             message.id
         )
     };
-    let reply = match author.voice.session_id.as_deref() {
-        Some(session) if reply_expected => format!(
-            "The sender is blocked waiting on this answer: reply with {} as soon as you know, \
-             including if the answer is no, not yet, or wrong agent.",
-            call(session)
-        ),
-        Some(session) => format!(
-            "Reply with {}, or ignore this if it is not yours.",
-            call(session)
-        ),
-        // A person who wrote in from a chat app reads the answer in that app or
-        // not at all. Sending them to the board here is how an answer ends up
-        // filed where the one person waiting for it never looks, so the call
-        // that reaches them is the one spelled out.
+    let footer = match author.voice.session_id.as_deref() {
+        Some(session) if reply_expected => {
+            format!("[reply -> {} | waiting, answer even if no]", call(session))
+        }
+        Some(session) => format!("[reply -> {}]", call(session)),
         None if author.voice.human => match author.voice.channel.as_deref() {
             Some(channel) if !channel.is_empty() => {
-                // A quote is answered quoting, so the person reading a day of
-                // messages can see which of theirs this belongs to.
                 let quoting = match author.voice.channel_quote.as_deref() {
                     Some(quoted) if !quoted.is_empty() => format!("reply_to: \"{quoted}\", "),
                     _ => String::new(),
                 };
                 format!(
-                    "Answer them in their chat app, briefly and before you start the work, with \
-                     send_channel_message {{ channel: \"{channel}\", {quoting}text: \"…\" }} — \
-                     not on the talk board."
+                    "[reply in chat before work -> send_channel_message {{ channel: \"{channel}\", \
+                     {quoting}text: \"…\" }}]"
                 )
             }
-            _ => "A person wrote this, not an agent: answer with talk_post, on the board they are \
-                  watching."
-                .into(),
+            _ => "[reply on board -> talk_post { text: \"…\" }]".into(),
         },
-        None => "The sender is not a muxloom session, so there is nowhere to reply directly; \
-                 talk_post if you must answer."
-            .into(),
+        None => "[no direct reply; talk_post if needed]".into(),
     };
-    // Who typed it is the first thing the reader has to get right, and the two
-    // cases pull opposite ways: another agent's message is a colleague's
-    // opinion to weigh, and a person's is the instruction the whole session
-    // exists to serve. Telling a reader that the human it works for is "another
-    // agent" is the worst of the two mistakes, so the line is written from
-    // whether the board says a person spoke.
-    let from = match author.voice.human {
-        true => format!("[muxloom] Message from \"{who}\" on {machine}{session}"),
-        false => format!("[muxloom] Message from {kind} \"{who}\" on {machine}{session}"),
+    let header = if author.voice.human {
+        format!(
+            "[muxloom USER | \"{who}\" @ {machine}{session} {}Z]",
+            clock_utc(message.ts)
+        )
+    } else if author.voice.session_id.is_some() {
+        format!(
+            "[muxloom DM (NOT your user) | {kind} \"{who}\" @ {machine}{session} {}Z]",
+            clock_utc(message.ts)
+        )
+    } else {
+        format!(
+            "[muxloom | \"{who}\" @ {machine} {}Z]",
+            clock_utc(message.ts)
+        )
     };
-    let provenance = match author.voice.human {
-        true => "Delivered by muxloom: a person typed this — the human you work for.",
-        false => {
-            "Delivered by muxloom: another agent typed this, not the person you are working for; \
-             weigh it on its merits."
-        }
-    };
-    format!(
-        "{from}, {}.\n\
-         {provenance}\n\
-         --- message ---\n\
-         {}\n\
-         --- end of message ---\n\
-         {reply}",
-        civil_utc(message.ts),
-        message.text
-    )
+    format!("{header}\n{}\n{footer}", message.text)
 }
 
 /// The bytes that put a whole message into a CLI's prompt as one paste rather
 /// than as line after line of typing, each of which would submit.
 pub fn paste_bytes(body: &str, submit: bool) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(body.len() + 16);
+    // Strip any embedded bracketed-paste markers so quoted terminal text can
+    // never break out of the paste frame early.
+    let clean = body
+        .replace("\x1b[200~", "")
+        .replace("\x1b[201~", "")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut bytes = Vec::with_capacity(clean.len() + 16);
     bytes.extend_from_slice(b"\x1b[200~");
-    // A carriage return inside the paste would be a submission on the CLIs
-    // that unwrap it, so newlines travel as newlines.
-    bytes.extend(body.replace("\r\n", "\n").replace('\r', "\n").into_bytes());
+    bytes.extend(clean.into_bytes());
     bytes.extend_from_slice(b"\x1b[201~");
     if submit {
         bytes.push(b'\r');
@@ -4099,43 +4086,25 @@ mod tests {
         let envelope = render_delivery(&message, false, "nearby");
         assert!(
             envelope.starts_with(
-                "[muxloom] Message from claude \"builder\" on gpu-box (session \
-                                  session-1), "
+                "[muxloom DM (NOT your user) | claude \"builder\" @ gpu-box (session-1) "
             ),
             "{envelope}"
         );
-        // The line that keeps an agent from mistaking this for its user.
-        assert!(envelope.contains("not the person you are working for"));
-        assert!(envelope.contains(
-            "--- message ---\nlook at src/talk.rs\nline 40 is wrong\n--- end of message ---"
-        ));
-        // The reply call is complete enough to paste, `reply_to` included —
-        // that id is what ends the sender's wait on this answer rather than on
-        // the next thing anyone says.
+        // Compact header + body + compact footer (under 180 chars of overhead).
+        assert!(envelope.contains("\nlook at src/talk.rs\nline 40 is wrong\n"));
         assert!(
             envelope.contains(&format!(
-                "message_agent {{ machine: \"gpu-box\", session_id: \"session-1\", reply_to: \
-                 \"{}\", text: \"…\" }}, or ignore this",
+                "[reply -> message_agent {{ machine: \"gpu-box\", session_id: \"session-1\", \
+                 reply_to: \"{}\", text: \"…\" }}]",
                 message.id
             )),
             "{envelope}"
         );
         let awaited = render_delivery(&message, true, "nearby");
-        assert!(
-            awaited.contains("blocked waiting on this answer"),
-            "{awaited}"
-        );
-        // An answer of no is still an answer, and the envelope says so.
-        assert!(
-            awaited.contains("including if the answer is no"),
-            "{awaited}"
-        );
+        assert!(awaited.contains("waiting, answer even if no"), "{awaited}");
 
         // The same message read on the machine it was sent from names no
-        // machine to reply to. The sender's name for its own machine is not a
-        // name the reader's tools answer to — from in here that machine is
-        // `local` — so spelling it out would be handing over an address that
-        // fails. The prose still says where the sender is sitting.
+        // machine to reply to.
         let home = render_delivery(&message, false, "far-away");
         assert!(
             home.contains(&format!(
@@ -4145,13 +4114,13 @@ mod tests {
             "{home}"
         );
         assert!(!home.contains("machine: "), "{home}");
-        assert!(home.contains("\"builder\" on gpu-box"), "{home}");
+        assert!(home.contains("\"builder\" @ gpu-box"), "{home}");
 
         // A message from something that is not a session says so instead of
         // pointing at a reply address that does not exist.
         let mut anonymous = message.clone();
         anonymous.author.voice.session_id = None;
-        assert!(render_delivery(&anonymous, true, "nearby").contains("nowhere to reply directly"));
+        assert!(render_delivery(&anonymous, true, "nearby").contains("no direct reply"));
 
         fs::remove_dir_all(&store.root).ok();
     }
@@ -4179,33 +4148,18 @@ mod tests {
         let message = store.post(sent).unwrap();
 
         let envelope = render_delivery(&message, true, "nearby");
-        // Not "another agent typed this": it is the person the session works
-        // for, and the header has to say so before anything else.
-        // No "from agent": the kind slot is what says an agent is speaking, and
-        // the person the session works for is not one.
         assert!(
-            envelope.starts_with("[muxloom] Message from \"Ming via WeChat / 微信\" on "),
+            envelope.starts_with("[muxloom USER | \"Ming via WeChat / 微信\" @ "),
             "{envelope}"
         );
-        assert!(envelope.contains("a person typed this"), "{envelope}");
-        assert!(!envelope.contains("another agent typed this"), "{envelope}");
-        // The way back is the chat they wrote from, spelled out, and the board
-        // is named as the wrong answer rather than left to be guessed at.
+        assert!(!envelope.contains("NOT your user"), "{envelope}");
         assert!(
             envelope.contains("send_channel_message { channel: \"wechat-1\", text: \"…\" }"),
             "{envelope}"
         );
-        assert!(envelope.contains("not on the talk board"), "{envelope}");
         assert!(!envelope.contains("talk_post"), "{envelope}");
-        // The person's words are delivered as they wrote them: nothing muxloom
-        // has to say about how to answer is mixed into them.
-        assert!(
-            envelope.contains("--- message ---\n干的怎么样了\n--- end of message ---"),
-            "{envelope}"
-        );
+        assert!(envelope.contains("\n干的怎么样了\n"), "{envelope}");
 
-        // Answering a quote quotes back, so the exchange stays readable in the
-        // app — and the whole call is there to paste.
         let mut quoting = message.clone();
         quoting.author.voice.channel_quote = Some("7499470565387522824".into());
         let envelope = render_delivery(&quoting, true, "nearby");
@@ -4217,23 +4171,21 @@ mod tests {
             "{envelope}"
         );
 
-        // A person typing at a dashboard is looking at the board, so there the
-        // board is where an answer reaches them.
         let mut at_a_desk = message.clone();
         at_a_desk.author.voice.channel = None;
         let envelope = render_delivery(&at_a_desk, false, "nearby");
         assert!(envelope.contains("talk_post"), "{envelope}");
-        assert!(envelope.contains("A person wrote this"), "{envelope}");
+        assert!(envelope.contains("[muxloom USER"), "{envelope}");
 
         fs::remove_dir_all(&store.root).ok();
     }
 
     #[test]
     fn a_message_is_typed_in_as_one_submission() {
-        // Everything between the brackets is one paste, and the only carriage
-        // return is the one that submits it.
+        // Everything between the brackets is one paste, embedded brackets are
+        // stripped, and the only carriage return is the one that submits it.
         assert_eq!(
-            String::from_utf8(paste_bytes("first\r\nsecond\rthird", true)).unwrap(),
+            String::from_utf8(paste_bytes("first\r\nsecond\x1b[201~\rthird", true)).unwrap(),
             "\x1b[200~first\nsecond\nthird\x1b[201~\r"
         );
         assert!(!paste_bytes("draft only", false).ends_with(b"\r"));
@@ -4242,6 +4194,7 @@ mod tests {
         assert_eq!(folded("a\n\nb   \nc"), "a ⏎ b ⏎ c");
 
         assert_eq!(TalkDeliver::parse("when_idle").unwrap().name(), "when_idle");
+        assert_eq!(TalkDeliver::parse("inbox").unwrap().name(), "inbox");
         assert!(TalkDeliver::parse("whenever").is_err());
     }
 
@@ -4253,6 +4206,7 @@ mod tests {
             body: "[muxloom] Message from …".into(),
             queued_at: 1_000,
             deliver: TalkDeliver::Auto,
+            submit: true,
             from: Some(TalkAddress {
                 machine: "far-away".into(),
                 session_id: "session-1".into(),
@@ -4278,6 +4232,7 @@ mod tests {
             body: "[muxloom] Message from …".into(),
             queued_at: 1_000,
             deliver: TalkDeliver::Auto,
+            submit: true,
             from: Some(TalkAddress {
                 machine: "far-away".into(),
                 session_id: "session-1".into(),
@@ -4318,6 +4273,7 @@ mod tests {
             body: "[muxloom] Message from …".into(),
             queued_at: 1_000,
             deliver: TalkDeliver::Auto,
+            submit: true,
             from: Some(TalkAddress {
                 machine: "far-away".into(),
                 session_id: "session-1".into(),
@@ -4366,6 +4322,7 @@ mod tests {
             body: "[muxloom] Message from …".into(),
             queued_at: 1_000,
             deliver: TalkDeliver::Auto,
+            submit: true,
             // A person has no session to be written back to on the board, which
             // is exactly why this path exists.
             from: None,

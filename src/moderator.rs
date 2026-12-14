@@ -223,12 +223,13 @@ fn briefing(moderator: &Moderator) -> String {
             that session's prompt in an envelope naming you, so the agent knows\n\
             it is hearing from a colleague and not from its user. Say what you\n\
             want and what you already know; one message, not a stream.\n\
-         4. `talk_read { scope: \"direct\", wait_seconds: 120 }` to hear back,\n\
+         4. `talk_read { scope: \"direct\", wait_seconds: 45 }` to hear back,\n\
             and `wait_for { session_id, until: \"idle\" }` to watch a session\n\
             rather than poll it.\n\
-         5. `launch_session { kind, path, label }` when nobody suitable exists.\n\
-            Give it a name you will recognise later, and tell it who else is on\n\
-            the same problem — agents do not discover each other on their own.\n\
+         5. `launch_session { kind, path, label, role }` when nobody suitable\n\
+            exists. Give it a name and role so peers recognise it, and use\n\
+            `list_sessions { scope: \"folder\" }` or `scope: \"tree\"` to see\n\
+            active relationships.\n\
          6. `talk_post { text, kind: \"note\" }` for what you worked out. Your\n\
             context ends with this conversation; the note does not.\n\
          \n\

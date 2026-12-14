@@ -450,11 +450,14 @@ pub enum DaemonRequest {
     Delete {
         session_id: String,
     },
-    /// Set the head name (the dashboard row's label) for a session. Additive:
-    /// older daemons simply never receive this and ignore it.
+    /// Set the head name (the dashboard row's label) — and optionally the
+    /// collaboration role — for a session. Additive: older daemons simply never
+    /// receive this and ignore it.
     SetLabel {
         session_id: String,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
     },
     RunShell {
         script: String,
@@ -531,6 +534,10 @@ pub enum DaemonRequest {
         /// Whether the envelope should say the sender is waiting on an answer.
         #[serde(default)]
         reply_expected: bool,
+        /// Whether to press Enter after pasting/typing the message. Defaults to
+        /// `true`; `false` stages the text in the composer without submitting.
+        #[serde(default = "default_true")]
+        submit: bool,
     },
     /// Ask whichever controller is watching this machine to run one tool
     /// somewhere this daemon cannot reach. Refused on the spot if no
@@ -608,6 +615,23 @@ pub enum DaemonRequest {
     /// will hear about the same session again on the daemon's reminder
     /// schedule, because the child is still sitting on its question.
     DrainAlerts,
+    /// Atomically drain queued direct-message envelopes waiting in the daemon's
+    /// outbox for `session_id`, so an agent hook (`PreInvocation` / `Stop`) can
+    /// inject them into the trajectory without touching the PTY input box.
+    DrainSessionInbox {
+        session_id: String,
+    },
+    /// Read-only check of how many direct messages for `session_id` are unread
+    /// (newer than `since_ts` in the talk store) or still queued in the outbox.
+    PeekSessionInbox {
+        session_id: String,
+        #[serde(default)]
+        since_ts: u64,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// What a [`Trigger`] does when its pattern reaches a session's screen.
@@ -848,6 +872,13 @@ pub enum DaemonResponse {
         #[serde(default)]
         alerts: Vec<ParentAlert>,
     },
+    /// Answers `DrainSessionInbox` or `PeekSessionInbox`.
+    SessionInbox {
+        #[serde(default)]
+        envelopes: Vec<String>,
+        #[serde(default)]
+        unread: usize,
+    },
     Error {
         message: String,
     },
@@ -954,6 +985,19 @@ pub struct DaemonSession {
     /// profiles wrote.
     #[serde(default)]
     pub profile: Option<String>,
+    /// Root session id of this task tree (same value stamped into
+    /// `MUXLOOM_TASK_ROOT`), so agents can discover their whole team without
+    /// walking parent links manually.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_root: Option<String>,
+    /// Short collaboration role (e.g. "reviewer", "implementer", "tester")
+    /// declared at launch or via `set_head_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Machine id where `parent` lives when this session was started by an
+    /// agent on another machine, so attention alerts route back to the parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_machine: Option<String>,
 }
 
 /// One attention edge the daemon saw but has not told anyone about yet: a
@@ -964,9 +1008,12 @@ pub struct DaemonSession {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ParentAlert {
     pub session_id: String,
-    /// The session to tell. Always one this daemon also runs: a child is
-    /// launched on its parent's machine.
+    /// The session to tell.
     pub parent_session_id: String,
+    /// Machine where `parent_session_id` lives, when launched from another
+    /// machine. Absent means the same machine as `session_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_machine: Option<String>,
     pub kind: String,
     pub label: String,
     pub attention_reason: Option<String>,

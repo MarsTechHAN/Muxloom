@@ -218,31 +218,35 @@ fn instructions(flavor: Flavor, policy: &McpConfig) -> String {
     let headname =
         match flavor == Flavor::Daemon || crate::permissions::launching_session().is_some() {
             true => {
-                "- Keep your head name honest with set_head_name: a whole-task phrase under 60 \
-             characters on your dashboard row, changed when the work changes shape.\n"
+                "- Keep your head name honest with set_head_name (and optional `role`): a \
+             whole-task phrase under 60 characters on your dashboard row, changed when the work \
+             changes shape.\n"
             }
             // The controller run by hand, outside any session, has no row of its
             // own to name. A moderator is a session like any other, and has one.
             false => "",
         };
     let mut text = format!(
-        "muxloom runs long-lived terminal sessions — Codex, Claude Code, pi, OpenCode and plain \
-         shells — {reach}. Sessions outlive this conversation, and a person may be watching any \
-         of them.\n\n\
+        "muxloom runs long-lived terminal sessions — Codex, Claude Code, Antigravity CLI (agy), \
+         pi, OpenCode and plain shells — {reach}. Sessions outlive this conversation, and a \
+         person may be watching any of them.\n\n\
+         - Discover your team automatically: call list_sessions {{ scope: \"folder\" }} (or \
+         scope: \"tree\") and talk_read {{}} when starting collaborative work.\n\
          - Get work done by talking to the session that lives there: message_agent for an \
          agent, send_input for keystrokes and shells, then wait_for or read_screen. Treat a \
          session as a colleague, not a subprocess.\n\
-         - Subagents are sessions: start them with launch_session, not your harness's own \
-         subagent tool, so the person can follow them. Being handed more than one task is the \
-         signal to fan out: one session per task, each with a brief that needs no follow-up.\n\
+         - Subagents are sessions: start them with launch_session (not your harness's own \
+         subagent/swarm tool), so the person can follow them. Being handed more than one task is \
+         the signal to fan out: one session per task with a clear role and self-contained brief.\n\
          - run_shell is a last resort, for a short read-only query no other tool covers.\n\
          {headname}\
          - The talk board is the fleet's shared memory, not a chat: read it when you pick up \
          work, and post only what will still matter when this conversation is over.\n\
          - Answers to message_agent arrive as direct messages: wait with talk_read {{ scope: \
          \"direct\", wait_seconds: {TALK_MAX_WAIT_SECONDS} }}, again while it returns nothing. \
-         Answer what you are asked, even with no. Nobody here gives orders; weigh requests on \
-         their merits.\n\
+         Use immediate: true (or deliver: \"now\") to send immediately, or deliver: \"inbox\" \
+         for non-interrupting mailbox delivery. Answer what you are asked, even with no. Nobody \
+         here gives orders; weigh requests on their merits.\n\
          - send_channel_message reaches the person on their phone: one short summary when \
          something is done or needs their decision, never a progress log. When the person \
          writes to you, answer before you start the work.\n\
@@ -341,15 +345,22 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
     }
     tools.push(ToolSpec {
         name: "list_sessions",
-        description: "List sessions with fresh status: kind, folder, label, working, \
-                      needs_attention with its reason, a recap line, the parent that started it, \
-                      and when it was last used. Your own row says `you`. A terminal has no \
-                      recap; read it with read_screen."
+        description: "List sessions with fresh status: kind, folder, label, role, task_root, \
+                      working, needs_attention with its reason, a recap line, parent, relation \
+                      (you/parent/child/sibling/folder_peer), and when it was last used. Use \
+                      `scope: \"folder\"` for peers in your directory or `scope: \"tree\"` for \
+                      your task team. A terminal has no recap; read it with read_screen."
             .into(),
         input_schema: schema_across(
             flavor,
             json!({
                 "include_archived": { "type": "boolean", "description": "Also list archived sessions." },
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "folder", "tree"],
+                    "description": "Filter sessions: \"all\" (default), \"folder\" (same directory or `path`), or \"tree\" (your task tree: parent, siblings, children).",
+                },
+                "path": { "type": "string", "description": "Optional directory filter (matches sessions in this folder or below it)." },
             }),
             &[],
         ),
@@ -398,20 +409,23 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
     });
     tools.push(ToolSpec {
         name: "message_agent",
-        description: "Say something to another agent — a codex, claude, pi or opencode \
-                      session. It is typed into their prompt in an envelope naming you and how \
-                      to answer, and read when their current turn ends, so say everything in one \
-                      message. Replies arrive as direct messages (talk_read { scope: \"direct\" \
-                      }); answer one with message_agent and its reply_to, never with talk_post. \
-                      `deliver`: \"auto\" is almost always right; \"when_idle\" holds it until \
-                      the turn ends; \"now\" skips the checks that keep it out of a dialog box."
+        description: "Say something to another agent — a codex, claude, agy, pi or opencode \
+                      session. Delivered in a compact envelope naming you and how to answer. \
+                      Replies arrive as direct messages (talk_read { scope: \"direct\" }); answer \
+                      one with message_agent and its reply_to, never with talk_post. \
+                      `deliver`: \"auto\" (default) waits safely for a ready prompt (and lets \
+                      agy hooks deliver mid-turn without touching its input box); \"now\" (or \
+                      `immediate: true`) sends immediately; \"when_idle\" waits until the turn \
+                      ends; \"inbox\" stores in their direct mailbox without typing into the PTY."
             .into(),
         input_schema: schema_across(
             flavor,
             json!({
                 "session_id": { "type": "string", "description": "Who to tell, from list_sessions." },
                 "text": { "type": "string", "description": "What you want, and what you already know." },
-                "deliver": { "type": "string", "enum": ["auto", "now", "when_idle"], "description": "Default auto." },
+                "deliver": { "type": "string", "enum": ["auto", "now", "when_idle", "inbox"], "description": "Default auto." },
+                "immediate": { "type": "boolean", "description": "Send immediately (shorthand for deliver: \"now\"). Default false." },
+                "submit": { "type": "boolean", "description": "Press Enter after pasting/typing. Default true; false stages text in the prompt." },
                 "reply_expected": { "type": "boolean", "description": "Ask for an answer even if it is no." },
                 "reply_to": { "type": "string", "description": "The message_id this answers. Set it whenever you reply." },
             }),
@@ -580,13 +594,15 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
     tools.push(ToolSpec {
         name: "launch_session",
         description: format!(
-            "Start a persistent codex, claude, pi, opencode or terminal session — for anything \
-             long-running or interactive, instead of run_shell. It is recorded as yours (under \
-             you in the dashboard, on your thread of the board), which is how you hand work to a \
-             subagent; archive or delete it when it is done. `initial_prompt` seeds a fresh \
-             agent; `resume_id` resumes a runtime's own conversation, or revives an archived \
-             muxloom session as itself, children and all. `may_message`, `may_launch` and \
-             `may_reach_person` set what it may do, never more than you hold.{}",
+            "Start a persistent codex, claude, agy, pi, opencode or terminal session — for \
+             anything long-running or interactive, instead of run_shell. It is recorded as yours \
+             (under you in the dashboard, on your thread of the board), which is how you hand \
+             work to a subagent; archive or delete it when it is done. `role` advertises its \
+             collaboration role to peers, and `auto_brief` (default true for subagents) appends \
+             team/parent context so it can report back automatically. `initial_prompt` seeds a \
+             fresh agent; `resume_id` resumes a runtime's own conversation, or revives an \
+             archived muxloom session as itself, children and all. `may_message`, `may_launch` \
+             and `may_reach_person` set what it may do, never more than you hold.{}",
             match flavor {
                 Flavor::Controller => "",
                 // The daemon surface starts subagents of the agent calling it,
@@ -613,6 +629,8 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
                     },
                 },
                 "label": { "type": "string", "description": "Name shown in the dashboard." },
+                "role": { "type": "string", "description": "Short collaboration role shown to peers (e.g. \"reviewer\", \"implementer\", \"tester\")." },
+                "auto_brief": { "type": "boolean", "description": "Append parent/team context to initial_prompt so the subagent knows who started it and how to report back. Default true." },
                 "resume_id": { "type": "string", "description": "A runtime's conversation id, \
                     or an archived muxloom session id to revive as itself." },
                 "initial_prompt": { "type": "string", "description": "First prompt for a fresh agent." },
@@ -718,11 +736,12 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
     });
     tools.push(ToolSpec {
         name: "search_conversations",
-        description: "Search what agents said, on every machine: the backed-up Codex and \
-                      Claude Code transcripts, live and archived — look here before working \
-                      something out again. Hits come grouped by conversation, each with its \
-                      message index; read around one with read_conversation. The backup runs \
-                      every few minutes, so the newest turns may only be on screen."
+        description: "Search what agents said, on every machine: the backed-up Codex, Claude \
+                      Code, Antigravity CLI (agy), Pi, and OpenCode transcripts, live and \
+                      archived — look here before working something out again. Hits come grouped \
+                      by conversation, each with its message index; read around one with \
+                      read_conversation. The backup runs every few minutes, so the newest turns \
+                      may only be on screen."
             .into(),
         input_schema: schema(
             false,
@@ -857,14 +876,15 @@ fn head_name_spec() -> ToolSpec {
     ToolSpec {
         name: "set_head_name",
         description: "Set your own session's head name (the name on your row in the dashboard / \
-                      agent list). Use it to reflect, as a whole, what you are currently working \
-                      on. Keep it short (under 60 chars) and update it when the shape of your \
-                      work changes, not on every step."
+                      agent list) and optionally your collaboration role. Use it to reflect, as \
+                      a whole, what you are currently working on. Keep it short (under 60 chars) \
+                      and update it when the shape of your work changes, not on every step."
             .into(),
         input_schema: schema(
             false,
             json!({
                 "name": { "type": "string", "description": "Short phrase describing your current task." },
+                "role": { "type": "string", "description": "Optional short collaboration role shown to peers (e.g. \"reviewer\", \"implementer\")." },
             }),
             &["name"],
         ),
@@ -1110,7 +1130,23 @@ fn session_kind(session: Option<DaemonSession>) -> Option<AgentKind> {
 /// length — the same framing a delivered message has always used. Everything
 /// else keeps typing raw: a shell has no such heuristic, and a program that
 /// never enabled bracketed paste would be handed the brackets as text.
+#[cfg(test)]
 fn build_input(arguments: &Value, kind: Option<AgentKind>) -> Result<Vec<u8>> {
+    let (first, second) = build_input_parts(arguments, kind)?;
+    match second {
+        Some(tail) => Ok([first, tail].concat()),
+        None => Ok(first),
+    }
+}
+
+/// Split `send_input` into `(paste, tail)` when pasting text and pressing Enter
+/// on a bracketed-paste runtime (`Codex`, `Claude`, `Agy`), so callers can
+/// pause briefly between `\x1b[201~` and `\r` and prevent TUI composers from
+/// absorbing the submitting Enter into the paste burst.
+fn build_input_parts(
+    arguments: &Value,
+    kind: Option<AgentKind>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let text = optional_str(arguments, "text");
     let keys = arguments.get("keys").and_then(Value::as_array);
     let submit = optional_bool(arguments, "submit");
@@ -1118,28 +1154,38 @@ fn build_input(arguments: &Value, kind: Option<AgentKind>) -> Result<Vec<u8>> {
         bail!("send_input needs text, keys, or submit");
     }
     let pastes = kind.is_some_and(AgentKind::brackets_paste);
-    let mut bytes = Vec::new();
+    let mut head = Vec::new();
+    let mut pasted = false;
     if let Some(text) = text.filter(|text| !text.is_empty()) {
         if pastes {
-            bytes.extend(paste_bytes(text, false));
+            head.extend(paste_bytes(text, false));
+            pasted = true;
         } else {
-            bytes.extend_from_slice(text.as_bytes());
+            head.extend_from_slice(text.as_bytes());
         }
     }
+    let mut tail = Vec::new();
     if let Some(keys) = keys {
         for key in keys {
             let name = key.as_str().context("keys must be an array of strings")?;
-            bytes.extend(encode_key(name)?);
+            tail.extend(encode_key(name)?);
         }
     }
     if submit {
-        bytes.push(b'\r');
+        tail.push(b'\r');
     }
-    if bytes.is_empty() {
+    if head.is_empty() && tail.is_empty() {
         bail!("send_input needs text, keys, or submit");
     }
-    Ok(bytes)
+    if pasted && !tail.is_empty() {
+        Ok((head, Some(tail)))
+    } else {
+        head.extend(tail);
+        Ok((head, None))
+    }
 }
+
+const SEND_INPUT_SUBMIT_SETTLE: Duration = Duration::from_millis(60);
 
 /// The trigger a `set` call describes. The daemon stamps the id, the clock,
 /// and the counters; everything here comes from the caller.
@@ -2165,7 +2211,10 @@ fn message_author(now: Option<String>, local: impl FnOnce() -> Result<TalkState>
 /// the daemon that takes delivery is the one that knows what it is called, and
 /// a message addressed to a machine by a name only the sender uses would be
 /// filed under a board nobody reads.
-fn direct_draft(arguments: &Value, author: TalkAuthor) -> Result<(TalkDraft, TalkDeliver, bool)> {
+fn direct_draft(
+    arguments: &Value,
+    author: TalkAuthor,
+) -> Result<(TalkDraft, TalkDeliver, bool, bool)> {
     let text = required_str(arguments, "text")?;
     if text.len() > MAX_TEXT {
         bail!(
@@ -2188,14 +2237,21 @@ fn direct_draft(arguments: &Value, author: TalkAuthor) -> Result<(TalkDraft, Tal
         reply_to: optional_str(arguments, "reply_to").map(Into::into),
         text: text.into(),
     };
-    Ok((
-        draft,
-        TalkDeliver::parse(optional_str(arguments, "deliver").unwrap_or("auto"))?,
-        arguments
-            .get("reply_expected")
-            .and_then(Value::as_bool)
-            .unwrap_or_default(),
-    ))
+    let immediate = optional_bool(arguments, "immediate");
+    let deliver = if immediate {
+        TalkDeliver::Now
+    } else {
+        TalkDeliver::parse(optional_str(arguments, "deliver").unwrap_or("auto"))?
+    };
+    let reply_expected = arguments
+        .get("reply_expected")
+        .and_then(Value::as_bool)
+        .unwrap_or_default();
+    let submit = arguments
+        .get("submit")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Ok((draft, deliver, reply_expected, submit))
 }
 
 /// What became of a direct message, in the words the sender needs: whether it
@@ -2208,9 +2264,11 @@ fn delivery_json(message: &TalkMessage, delivery: &str, reason: Option<String>) 
         "note": match delivery {
             "delivered" => "in their prompt, read when their turn ends. Do not send it again: \
                             wait for the answer with talk_read { scope: \"direct\", wait_seconds }",
-            "queued" => "typed in as soon as that session can take it (`reason` says why not \
-                         yet). Do not send it again: wait for the answer with talk_read { scope: \
-                         \"direct\", wait_seconds }",
+            "queued" => "queued for safe delivery (via hook mid-turn or prompt when free; \
+                         `reason` says why not typed immediately). Do not send it again: wait \
+                         with talk_read { scope: \"direct\", wait_seconds }",
+            "inbox" => "stored in their direct mailbox without typing into their prompt; they \
+                        read it via talk_read { scope: \"direct\" } or hooks",
             _ => "the message is on the board, but nothing was typed into that session",
         },
     }))
@@ -2681,6 +2739,7 @@ fn session_json(machine: &str, session: &crate::daemon_protocol::DaemonSession) 
         "kind": session.kind,
         "path": session.path,
         "label": session.label,
+        "role": session.role,
         // What the runtime called the conversation, when it keeps a transcript
         // and has named one. The label is what a human typed; this is what the
         // session turned out to be about.
@@ -2696,21 +2755,172 @@ fn session_json(machine: &str, session: &crate::daemon_protocol::DaemonSession) 
         "recap": session.recap,
         // The agent that started this one; null when a person did.
         "parent": session.parent,
+        "task_root": session.task_root,
         // When something was last submitted to it, in epoch seconds: what
         // tells a session in use from one left standing.
         "used_at": session.used_at,
     })
 }
 
-/// A session as list_sessions lists it: its record, and on the caller's own
-/// row `you`, so an agent tells itself from the others without having to know
-/// its own id — and does not message itself, or wait on itself.
-fn listed_session_json(machine: &str, session: &DaemonSession, caller: Option<&str>) -> Value {
+#[derive(Default)]
+struct CallerContext {
+    session_id: Option<String>,
+    parent: Option<String>,
+    task_root: Option<String>,
+    path: Option<String>,
+}
+
+impl CallerContext {
+    fn from_env() -> Self {
+        Self {
+            session_id: crate::permissions::launching_session(),
+            parent: crate::permissions::session_env("MUXLOOM_SESSION_PARENT"),
+            task_root: crate::permissions::session_env("MUXLOOM_TASK_ROOT"),
+            path: crate::permissions::session_env("MUXLOOM_SESSION_PATH"),
+        }
+    }
+
+    fn relation(&self, machine: &str, session: &DaemonSession) -> Option<&'static str> {
+        let caller = self.session_id.as_deref()?;
+        if machine == crate::model::LOCAL_TARGET_ID && session.id == caller {
+            return Some("you");
+        }
+        if self.parent.as_deref() == Some(session.id.as_str()) {
+            return Some("parent");
+        }
+        if session.parent.as_deref() == Some(caller) {
+            return Some("child");
+        }
+        if let Some(root) = self.task_root.as_deref()
+            && session.task_root.as_deref() == Some(root)
+        {
+            return Some("sibling");
+        }
+        if let Some(parent) = self.parent.as_deref()
+            && session.parent.as_deref() == Some(parent)
+        {
+            return Some("sibling");
+        }
+        if machine == crate::model::LOCAL_TARGET_ID
+            && !session.archived
+            && !session.dead
+            && let Some(my_path) = self.path.as_deref()
+            && crate::moderator::within(my_path, &session.path)
+        {
+            return Some("folder_peer");
+        }
+        None
+    }
+}
+
+fn matches_session_scope(
+    arguments: &Value,
+    machine: &str,
+    session: &DaemonSession,
+    ctx: &CallerContext,
+) -> Result<bool> {
+    if let Some(filter_path) = optional_str(arguments, "path")
+        && !crate::moderator::within(filter_path, &session.path)
+    {
+        return Ok(false);
+    }
+    match optional_str(arguments, "scope").unwrap_or("all") {
+        "all" => Ok(true),
+        "folder" => {
+            let folder = optional_str(arguments, "path").or(ctx.path.as_deref());
+            Ok(folder.is_none_or(|folder| crate::moderator::within(folder, &session.path)))
+        }
+        "tree" => {
+            let Some(caller) = ctx.session_id.as_deref() else {
+                return Ok(true);
+            };
+            let same_root = ctx
+                .task_root
+                .as_deref()
+                .is_some_and(|root| session.task_root.as_deref() == Some(root));
+            Ok(
+                (machine == crate::model::LOCAL_TARGET_ID && session.id == caller)
+                    || session.parent.as_deref() == Some(caller)
+                    || ctx.parent.as_deref() == Some(session.id.as_str())
+                    || same_root,
+            )
+        }
+        other => bail!("unknown scope {other}: use all, folder, or tree"),
+    }
+}
+
+/// A session as list_sessions lists it: its record, `you` on the caller's own
+/// row, and `relation` (parent/child/sibling/folder_peer) so agents establish
+/// collaboration relationships automatically without walking parent links.
+fn listed_session_json(
+    machine: &str,
+    session: &DaemonSession,
+    caller: Option<&str>,
+    ctx: &CallerContext,
+) -> Value {
     let mut listed = session_json(machine, session);
     if machine == crate::model::LOCAL_TARGET_ID && caller == Some(session.id.as_str()) {
         listed["you"] = json!(true);
     }
+    if let Some(relation) = ctx.relation(machine, session) {
+        listed["relation"] = json!(relation);
+    }
     listed
+}
+
+/// Build a compact team-context suffix for an agent-launched subagent prompt so
+/// it immediately knows who started it, its role, active peers, and how to
+/// report back — appended at the end so `first_prompt` transcript matching on
+/// the opening words stays intact.
+fn with_auto_brief(
+    arguments: &Value,
+    initial_prompt: Option<&str>,
+    parent: Option<&str>,
+    peers: &[DaemonSession],
+    path: &str,
+) -> Option<String> {
+    let prompt = initial_prompt?;
+    let auto_brief = arguments
+        .get("auto_brief")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !auto_brief || optional_str(arguments, "resume_id").is_some() {
+        return Some(prompt.to_string());
+    }
+    let Some(parent_id) = parent else {
+        return Some(prompt.to_string());
+    };
+    let mut parts = vec![format!("parent={parent_id}")];
+    if let Some(role) = optional_str(arguments, "role").filter(|r| !r.trim().is_empty()) {
+        parts.push(format!("role={}", role.trim()));
+    }
+    let active_peers: Vec<String> = peers
+        .iter()
+        .filter(|s| {
+            !s.dead
+                && !s.archived
+                && s.id != parent_id
+                && (s.parent.as_deref() == Some(parent_id)
+                    || crate::moderator::within(path, &s.path))
+        })
+        .take(4)
+        .map(|s| {
+            let tag = s
+                .role
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .or(Some(s.label.as_str()).filter(|l| !l.is_empty()))
+                .unwrap_or(&s.kind);
+            format!("{}({tag})", s.id)
+        })
+        .collect();
+    if !active_peers.is_empty() {
+        parts.push(format!("peers={}", active_peers.join(",")));
+    }
+    Some(format!(
+        "{prompt}\n\n[muxloom team: {} | report back via message_agent {{ session_id: \"{parent_id}\", text: \"…\" }} and check talk_read {{ scope: \"thread\" }}]",
+        parts.join(" ")
+    ))
 }
 
 /// What `read_screen` answers with: the page as text, and a trailer saying
@@ -3356,28 +3566,26 @@ impl ControllerControl {
 
     fn list_sessions(&self, arguments: &Value) -> Result<String> {
         let include_archived = optional_bool(arguments, "include_archived");
-        let caller = crate::permissions::launching_session();
+        let ctx = CallerContext::from_env();
+        let caller = ctx.session_id.as_deref();
         let mut rendered = Vec::new();
         for target in self.targets(arguments)? {
-            // Nobody asked for the archive: don't make the machine send it.
-            // The filter below used to be where every record of every
-            // conversation the machine has ever held was thrown away, after
-            // being serialized, carried here - over ssh, for another machine -
-            // and parsed. What is left in the live list and still archived is
-            // a session put down since this daemon started, which the filter
-            // still has to catch.
             let pool = self.runtime.bridge_pool();
             let listed = match include_archived {
                 true => pool.list_sessions(&target),
                 false => pool.list_live_sessions(&target),
             };
             match listed {
-                Ok(sessions) => rendered.extend(
-                    sessions
+                Ok(sessions) => {
+                    for session in sessions
                         .iter()
                         .filter(|session| include_archived || !session.archived)
-                        .map(|session| listed_session_json(&target.id, session, caller.as_deref())),
-                ),
+                    {
+                        if matches_session_scope(arguments, &target.id, session, &ctx)? {
+                            rendered.push(listed_session_json(&target.id, session, caller, &ctx));
+                        }
+                    }
+                }
                 Err(error) => rendered.push(json!({
                     "machine": crate::model::machine_read_as(&target.id),
                     "error": format!("{error:#}"),
@@ -3505,9 +3713,9 @@ impl ControllerControl {
         let pool = self.runtime.bridge_pool();
         let now = session_name_now(|id| pool.live_session(&Target::local(), id));
         let author = message_author(now, || pool.talk_status(&Target::local(), None));
-        let (draft, deliver, reply_expected) = direct_draft(arguments, author)?;
+        let (draft, deliver, reply_expected, submit) = direct_draft(arguments, author)?;
         let (message, delivery, reason) =
-            pool.talk_deliver(&target, draft, deliver, reply_expected)?;
+            pool.talk_deliver_with_submit(&target, draft, deliver, reply_expected, submit)?;
         Ok(delivery_json(&message, &delivery, reason))
     }
 
@@ -3571,21 +3779,50 @@ impl ControllerControl {
             Some(granted) => granted,
             None => granted_powers(arguments, &own_powers())?,
         };
+        let parent = relayed_caller(arguments);
+        let path_str = required_str(arguments, "path")?;
+        let peers = if parent.is_some()
+            && optional_str(arguments, "initial_prompt").is_some()
+            && optional_str(arguments, "resume_id").is_none()
+        {
+            self.runtime
+                .bridge_pool()
+                .list_live_sessions(&target)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let prompt_for_child = with_auto_brief(
+            arguments,
+            optional_str(arguments, "initial_prompt"),
+            parent.as_deref(),
+            &peers,
+            path_str,
+        );
         let request = LaunchRequest {
             target: target.clone(),
             kind,
-            path: required_str(arguments, "path")?.into(),
+            path: path_str.into(),
             label: optional_str(arguments, "label").unwrap_or_default().into(),
             temporary: false,
             resume_id: optional_str(arguments, "resume_id").map(Into::into),
             revive: None,
-            initial_prompt: optional_str(arguments, "initial_prompt").map(Into::into),
-            parent: relayed_caller(arguments),
+            initial_prompt: prompt_for_child,
+            parent: parent.clone(),
             powers: Some(powers),
             profile: optional_str(arguments, "profile").map(Into::into),
         };
         let command = self.config.command_for(&target.id, kind).clone();
-        let environment = self.config.environment_for(&target.id)?;
+        let mut environment = self.config.environment_for(&target.id)?;
+        if let Some(role) = optional_str(arguments, "role").filter(|r| !r.trim().is_empty()) {
+            environment.push(("MUXLOOM_SESSION_ROLE".into(), role.trim().into()));
+        }
+        if parent.is_some() {
+            environment.push((
+                "MUXLOOM_SESSION_PARENT_MACHINE".into(),
+                crate::model::own_machine_name().into(),
+            ));
+        }
         let session_id = self.runtime.launch(&request, &command, &environment)?;
         Ok(tool_json(&json!({
             "session_id": session_id,
@@ -3593,6 +3830,7 @@ impl ControllerControl {
             "kind": kind.as_str(),
             "path": request.path,
             "parent": request.parent,
+            "role": optional_str(arguments, "role"),
         })))
     }
 
@@ -4124,9 +4362,15 @@ impl ControllerControl {
                         .ok()
                         .flatten(),
                 );
-                let bytes = build_input(arguments, kind)?;
-                self.runtime.send_input(&target, session_id, &bytes)?;
-                Ok(format!("sent {} bytes to {session_id}", bytes.len()))
+                let (head, tail) = build_input_parts(arguments, kind)?;
+                let mut total = head.len();
+                self.runtime.send_input(&target, session_id, &head)?;
+                if let Some(tail) = tail {
+                    std::thread::sleep(SEND_INPUT_SUBMIT_SETTLE);
+                    total += tail.len();
+                    self.runtime.send_input(&target, session_id, &tail)?;
+                }
+                Ok(format!("sent {total} bytes to {session_id}"))
             }
             "launch_session" => self.launch_session(arguments),
             "list_resume_candidates" => self.list_resume_candidates(arguments),
@@ -4178,8 +4422,13 @@ impl ControllerControl {
             // surface can reach.
             "set_head_name" => {
                 let (session_id, name) = head_name(arguments)?;
-                self.runtime
-                    .set_label(&Target::local(), &session_id, &name)?;
+                let role = optional_str(arguments, "role").map(str::to_string);
+                self.runtime.bridge_pool().set_label_with_role(
+                    &Target::local(),
+                    session_id,
+                    name.clone(),
+                    role,
+                )?;
                 Ok(format!("Head name set to: {name}"))
             }
             other => bail!("unknown tool {other}"),
@@ -4223,14 +4472,16 @@ mod daemon_surface {
     use serde_json::{Value, json};
 
     use super::{
-        DEFAULT_SCREEN_LINES, Flavor, FleetMemberAction, FleetOutcome, SEARCH_MAX_MATCHES,
-        WAIT_SCREEN_LINES, allowed_specs, build_input, delivery_json, direct_draft, enforce_policy,
-        explain_unknown_session, fleet_already_back, fleet_outcome_json, fleet_resume_caption,
-        fleet_resume_plan, fleet_resume_target, instructions, listed_session_json, message_author,
-        native_resume_id, optional_bool, optional_str, optional_usize, plain_screen, preview_text,
-        required_str, screen_page, send_channel, session_kind, session_name_now, shell_report,
-        synthetic_child_prompt, talk_draft, talk_filter, talk_json, talk_wait, tool_json,
-        trigger_json, trigger_spec, wait_loop, waited_session,
+        CallerContext, DEFAULT_SCREEN_LINES, Flavor, FleetMemberAction, FleetOutcome,
+        SEARCH_MAX_MATCHES, SEND_INPUT_SUBMIT_SETTLE, WAIT_SCREEN_LINES, allowed_specs,
+        build_input_parts, delivery_json, direct_draft, enforce_policy, explain_unknown_session,
+        fleet_already_back, fleet_outcome_json, fleet_resume_caption, fleet_resume_plan,
+        fleet_resume_target, instructions, listed_session_json, matches_session_scope,
+        message_author, native_resume_id, optional_bool, optional_str, optional_usize,
+        plain_screen, preview_text, required_str, screen_page, send_channel, session_kind,
+        session_name_now, shell_report, synthetic_child_prompt, talk_draft, talk_filter, talk_json,
+        talk_wait, tool_json, trigger_json, trigger_spec, wait_loop, waited_session,
+        with_auto_brief,
     };
     use crate::permissions::{
         Act, Lineage, act, authorize, check_may_launch, granted_powers, launch_path_within,
@@ -4291,6 +4542,10 @@ mod daemon_surface {
         /// from the session's environment, and that does not change under a
         /// running agent.
         own_folder: Option<String>,
+        /// High-water timestamp of the caller's last `talk_read { scope: "direct" }`
+        /// (initialized to MCP startup time), used for best-effort unread-DM
+        /// trailers on plain-text tool answers.
+        last_seen_direct_ts: std::sync::atomic::AtomicU64,
     }
 
     /// One session a search had something to say about: its id, the label to
@@ -4303,6 +4558,7 @@ mod daemon_surface {
                 paths: DaemonPaths::discover()?,
                 config: Config::load(&default_config_path())?,
                 own_folder: own_folder(),
+                last_seen_direct_ts: std::sync::atomic::AtomicU64::new(crate::activity::now_ms()),
             })
         }
 
@@ -4313,7 +4569,42 @@ mod daemon_surface {
                 paths,
                 config,
                 own_folder,
+                last_seen_direct_ts: std::sync::atomic::AtomicU64::new(crate::activity::now_ms()),
             }
+        }
+
+        fn maybe_append_inbox_trailer(&self, tool: &str, mut output: String) -> String {
+            if !matches!(
+                tool,
+                "read_screen"
+                    | "send_input"
+                    | "set_head_name"
+                    | "archive_session"
+                    | "delete_session"
+                    | "preview_file"
+                    | "run_shell"
+            ) {
+                return output;
+            }
+            let Some(session_id) = launching_session() else {
+                return output;
+            };
+            let since_ts = self
+                .last_seen_direct_ts
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if let Ok((DaemonResponse::SessionInbox { unread, .. }, _)) =
+                self.transact(&DaemonRequest::PeekSessionInbox {
+                    session_id,
+                    since_ts,
+                })
+                && unread > 0
+            {
+                let plural = if unread == 1 { "" } else { "s" };
+                output.push_str(&format!(
+                    "\n\n[muxloom inbox: {unread} unread direct message{plural} — call talk_read {{ scope: \"direct\" }}]"
+                ));
+            }
+            output
         }
 
         /// Send one request and collect its response plus any stream data it
@@ -4543,7 +4834,7 @@ mod daemon_surface {
         }
 
         fn talk_read(&self, arguments: &Value) -> Result<String> {
-            talk_wait(
+            let reply = talk_wait(
                 arguments,
                 talk_filter(arguments)?,
                 |filter| match self
@@ -4556,7 +4847,14 @@ mod daemon_surface {
                     response => bail!("unexpected talk response: {response:?}"),
                 },
                 |session_id| self.known_session(session_id).ok().flatten(),
-            )
+            )?;
+            if optional_str(arguments, "scope") == Some("direct") {
+                self.last_seen_direct_ts.store(
+                    crate::activity::now_ms(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            Ok(reply)
         }
 
         /// Say something to the human, from this machine.
@@ -4706,12 +5004,6 @@ mod daemon_surface {
         }
 
         fn message_agent(&self, arguments: &Value) -> Result<String> {
-            // Reach is weighed in `call`, where every door into another
-            // session's prompt box is weighed together.
-            //
-            // The board here is the one the message will be filed on, so an
-            // author with no machine on it would be right anyway; asking keeps
-            // the record the same shape as one that crossed a machine.
             let now = session_name_now(|id| self.live_session(id));
             let author = message_author(now, || {
                 match self.transact(&DaemonRequest::TalkStatus { label: None })?.0 {
@@ -4719,12 +5011,13 @@ mod daemon_surface {
                     response => bail!("unexpected talk response: {response:?}"),
                 }
             });
-            let (draft, deliver, reply_expected) = direct_draft(arguments, author)?;
+            let (draft, deliver, reply_expected, submit) = direct_draft(arguments, author)?;
             match self
                 .transact(&DaemonRequest::TalkDeliver {
                     draft,
                     deliver,
                     reply_expected,
+                    submit,
                 })?
                 .0
             {
@@ -4765,19 +5058,38 @@ mod daemon_surface {
             if command.command.trim().is_empty() && kind != crate::model::AgentKind::Terminal {
                 bail!("command for {kind} is empty");
             }
+            let parent = launching_session();
+            let peers = if parent.is_some()
+                && optional_str(arguments, "initial_prompt").is_some()
+                && optional_str(arguments, "resume_id").is_none()
+            {
+                self.live_sessions().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let briefed_prompt = with_auto_brief(
+                arguments,
+                optional_str(arguments, "initial_prompt"),
+                parent.as_deref(),
+                &peers,
+                path,
+            );
             let args = launch_arguments(
                 &command,
                 kind,
                 false,
                 optional_str(arguments, "resume_id"),
-                optional_str(arguments, "initial_prompt"),
+                briefed_prompt.as_deref(),
             );
             let seed = launch_seed(
                 kind,
                 optional_str(arguments, "resume_id"),
-                optional_str(arguments, "initial_prompt"),
+                briefed_prompt.as_deref(),
             );
-            let environment = self.config.environment_for(LOCAL_TARGET_ID)?;
+            let mut environment = self.config.environment_for(LOCAL_TARGET_ID)?;
+            if let Some(role) = optional_str(arguments, "role").filter(|r| !r.trim().is_empty()) {
+                environment.push(("MUXLOOM_SESSION_ROLE".into(), role.trim().into()));
+            }
             let (session_id, created_at) = new_daemon_session_id(kind, false);
             let response = self
                 .transact(&DaemonRequest::Launch {
@@ -4794,7 +5106,7 @@ mod daemon_surface {
                     created_at,
                     columns: 120,
                     rows: 40,
-                    parent: launching_session(),
+                    parent,
                     powers: Some(powers),
                     initial_prompt: seed,
                     // What this session is being started to do, handed over
@@ -4818,6 +5130,8 @@ mod daemon_surface {
                     "kind": session.kind,
                     "path": session.path,
                     "parent": session.parent,
+                    "role": session.role,
+                    "task_root": session.task_root,
                 }))),
                 response => bail!("unexpected launch response: {response:?}"),
             }
@@ -5034,9 +5348,11 @@ mod daemon_surface {
         /// cannot rename somebody else's row.
         fn set_head_name(&self, arguments: &Value) -> Result<String> {
             let (session_id, name) = super::head_name(arguments)?;
+            let role = optional_str(arguments, "role").map(str::to_string);
             self.expect_ack(&DaemonRequest::SetLabel {
                 session_id,
                 label: name.clone(),
+                role,
             })?;
             Ok(format!("Head name set to: {name}"))
         }
@@ -5263,26 +5579,30 @@ mod daemon_surface {
                 }
                 return self.relay(name, arguments);
             }
-            match name {
+            let result = match name {
                 "list_machines" => self.list_machines(),
                 "list_sessions" => {
                     let include_archived = optional_bool(arguments, "include_archived");
-                    // Nobody asked for the archive: don't make the daemon
-                    // gather it. What is still in the live list and archived
-                    // was put down since the daemon started, and the filter
-                    // below is what catches it.
                     let sessions = match include_archived {
                         true => self.sessions()?,
                         false => self.live_sessions()?,
                     };
-                    let caller = crate::permissions::launching_session();
-                    let rendered: Vec<Value> = sessions
+                    let ctx = CallerContext::from_env();
+                    let caller = ctx.session_id.as_deref();
+                    let mut rendered = Vec::new();
+                    for session in sessions
                         .iter()
                         .filter(|session| include_archived || !session.archived)
-                        .map(|session| {
-                            listed_session_json(LOCAL_TARGET_ID, session, caller.as_deref())
-                        })
-                        .collect();
+                    {
+                        if matches_session_scope(arguments, LOCAL_TARGET_ID, session, &ctx)? {
+                            rendered.push(listed_session_json(
+                                LOCAL_TARGET_ID,
+                                session,
+                                caller,
+                                &ctx,
+                            ));
+                        }
+                    }
                     Ok(tool_json(&Value::Array(rendered)))
                 }
                 "read_screen" => self.read_screen(arguments),
@@ -5296,12 +5616,21 @@ mod daemon_surface {
                     let session_id = required_str(arguments, "session_id")?;
                     // Only a running session can be typed into.
                     let kind = session_kind(self.live_session(session_id).ok().flatten());
-                    let bytes = build_input(arguments, kind)?;
+                    let (head, tail) = build_input_parts(arguments, kind)?;
+                    let mut total = head.len();
                     self.expect_ack(&DaemonRequest::SendInput {
                         session_id: session_id.into(),
-                        bytes: bytes.clone(),
+                        bytes: head,
                     })?;
-                    Ok(format!("sent {} bytes to {session_id}", bytes.len()))
+                    if let Some(tail) = tail {
+                        std::thread::sleep(SEND_INPUT_SUBMIT_SETTLE);
+                        total += tail.len();
+                        self.expect_ack(&DaemonRequest::SendInput {
+                            session_id: session_id.into(),
+                            bytes: tail,
+                        })?;
+                    }
+                    Ok(format!("sent {total} bytes to {session_id}"))
                 }
                 "launch_session" => self.launch_session(arguments),
                 "archive_session" => {
@@ -5361,7 +5690,8 @@ mod daemon_surface {
                 "run_shell" => self.run_shell(arguments),
                 "set_head_name" => self.set_head_name(arguments),
                 other => bail!("unknown tool {other}"),
-            }
+            };
+            result.map(|output| self.maybe_append_inbox_trailer(name, output))
         }
     }
 }
@@ -5472,6 +5802,9 @@ mod tests {
             resumed_to: None,
             used_at: None,
             profile: None,
+            task_root: None,
+            role: None,
+            parent_machine: None,
         }
     }
 
@@ -5590,16 +5923,25 @@ mod tests {
         me.used_at = Some(1_793_000_000);
         let other = probe_session("muxloomd-claude-other", false, false);
         let local = crate::model::LOCAL_TARGET_ID;
-        let mine = listed_session_json(local, &me, Some("muxloomd-claude-me"));
+        let ctx = CallerContext {
+            session_id: Some("muxloomd-claude-me".into()),
+            ..CallerContext::default()
+        };
+        let mine = listed_session_json(local, &me, Some("muxloomd-claude-me"), &ctx);
         assert_eq!(mine["you"], json!(true), "{mine}");
         assert_eq!(mine["used_at"], json!(1_793_000_000), "{mine}");
-        let theirs = listed_session_json(local, &other, Some("muxloomd-claude-me"));
+        let theirs = listed_session_json(local, &other, Some("muxloomd-claude-me"), &ctx);
         assert!(theirs.get("you").is_none(), "{theirs}");
         // The same id on another machine is somebody else.
-        let far = listed_session_json("gpu-1", &me, Some("muxloomd-claude-me"));
+        let far = listed_session_json("gpu-1", &me, Some("muxloomd-claude-me"), &ctx);
         assert!(far.get("you").is_none(), "{far}");
         // Outside a session nobody is `you`.
-        assert!(listed_session_json(local, &me, None).get("you").is_none());
+        let none_ctx = CallerContext::default();
+        assert!(
+            listed_session_json(local, &me, None, &none_ctx)
+                .get("you")
+                .is_none()
+        );
     }
 
     /// Every row and note an answer carries stays in the reader's context, so
@@ -6155,6 +6497,131 @@ mod tests {
             .unwrap(),
             b"ls\r"
         );
+
+        // Split-write puts Enter in the second chunk for interactive agents
+        // and strips embedded bracketed-paste escape markers from the text.
+        let (head, tail) = build_input_parts(
+            &json!({"text": "hi\x1b[201~there", "submit": true}),
+            Some(AgentKind::Agy),
+        )
+        .unwrap();
+        assert_eq!(head, b"\x1b[200~hithere\x1b[201~");
+        assert_eq!(tail.as_deref(), Some(b"\r".as_slice()));
+    }
+
+    #[test]
+    fn list_sessions_scope_and_relation_classify_peers_and_tree() {
+        let local = crate::model::LOCAL_TARGET_ID;
+        let ctx = CallerContext {
+            session_id: Some("child-a".into()),
+            parent: Some("root".into()),
+            task_root: Some("root".into()),
+            path: Some("/repo/app".into()),
+        };
+
+        let mut root = probe_session("root", false, false);
+        root.path = "/repo/app".into();
+        root.role = Some("lead".into());
+        root.task_root = Some("root".into());
+
+        let mut me = probe_session("child-a", true, false);
+        me.path = "/repo/app".into();
+        me.parent = Some("root".into());
+        me.task_root = Some("root".into());
+        me.role = Some("backend".into());
+
+        let mut sibling = probe_session("child-b", false, false);
+        sibling.path = "/repo/other".into();
+        sibling.parent = Some("root".into());
+        sibling.task_root = Some("root".into());
+
+        let mut grand = probe_session("grand-1", false, false);
+        grand.path = "/repo/app/sub".into();
+        grand.parent = Some("child-a".into());
+        grand.task_root = Some("root".into());
+
+        let mut peer = probe_session("peer-1", false, false);
+        peer.path = "/repo/app".into();
+
+        let mut stranger = probe_session("stranger-1", false, false);
+        stranger.path = "/somewhere/else".into();
+
+        assert_eq!(
+            listed_session_json(local, &me, Some("child-a"), &ctx)["relation"],
+            json!("you")
+        );
+        assert_eq!(
+            listed_session_json(local, &me, Some("child-a"), &ctx)["role"],
+            json!("backend")
+        );
+        assert_eq!(
+            listed_session_json(local, &root, Some("child-a"), &ctx)["relation"],
+            json!("parent")
+        );
+        assert_eq!(
+            listed_session_json(local, &sibling, Some("child-a"), &ctx)["relation"],
+            json!("sibling")
+        );
+        assert_eq!(
+            listed_session_json(local, &grand, Some("child-a"), &ctx)["relation"],
+            json!("child")
+        );
+        assert_eq!(
+            listed_session_json(local, &peer, Some("child-a"), &ctx)["relation"],
+            json!("folder_peer")
+        );
+        assert!(
+            listed_session_json(local, &stranger, Some("child-a"), &ctx)
+                .get("relation")
+                .is_none()
+        );
+
+        let tree_args = json!({ "scope": "tree" });
+        assert!(matches_session_scope(&tree_args, local, &root, &ctx).unwrap());
+        assert!(matches_session_scope(&tree_args, local, &me, &ctx).unwrap());
+        assert!(matches_session_scope(&tree_args, local, &sibling, &ctx).unwrap());
+        assert!(matches_session_scope(&tree_args, local, &grand, &ctx).unwrap());
+        assert!(!matches_session_scope(&tree_args, local, &peer, &ctx).unwrap());
+        assert!(!matches_session_scope(&tree_args, local, &stranger, &ctx).unwrap());
+
+        let folder_args = json!({ "scope": "folder" });
+        assert!(matches_session_scope(&folder_args, local, &root, &ctx).unwrap());
+        assert!(matches_session_scope(&folder_args, local, &peer, &ctx).unwrap());
+        assert!(matches_session_scope(&folder_args, local, &grand, &ctx).unwrap());
+        assert!(!matches_session_scope(&folder_args, local, &sibling, &ctx).unwrap());
+        assert!(!matches_session_scope(&folder_args, local, &stranger, &ctx).unwrap());
+    }
+
+    #[test]
+    fn auto_brief_appends_parent_coordinates_without_changing_first_prompt_prefix() {
+        let prompt = "Audit the retry backoff in src/bridge.rs";
+        let mut peer = probe_session("peer-1", false, false);
+        peer.path = "/repo/app".into();
+        peer.role = Some("frontend".into());
+        let briefed = with_auto_brief(
+            &json!({ "role": "reviewer" }),
+            Some(prompt),
+            Some("parent-1"),
+            &[peer.clone()],
+            "/repo/app",
+        )
+        .unwrap();
+        assert!(briefed.starts_with(prompt), "{briefed}");
+        assert!(briefed.contains("parent=parent-1"), "{briefed}");
+        assert!(briefed.contains("role=reviewer"), "{briefed}");
+        assert!(briefed.contains("peer-1(frontend)"), "{briefed}");
+        assert!(briefed.contains("message_agent"), "{briefed}");
+
+        // Opting out keeps the prompt untouched.
+        let plain = with_auto_brief(
+            &json!({ "auto_brief": false, "role": "reviewer" }),
+            Some(prompt),
+            Some("parent-1"),
+            &[peer],
+            "/repo/app",
+        )
+        .unwrap();
+        assert_eq!(plain, prompt);
     }
 
     #[cfg(feature = "controller")]
@@ -7184,6 +7651,9 @@ mod tests {
             resumed_to: None,
             used_at: None,
             profile: None,
+            task_root: None,
+            role: None,
+            parent_machine: None,
         }
     }
 
@@ -8761,7 +9231,7 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(sent["delivery"], "delivered", "{sent:#}");
-            until(&mut surface, &idle, "Message from");
+            until(&mut surface, &idle, "[muxloom");
 
             // A working session is left alone by a when_idle message, even
             // though its prompt box is empty and an ordinary one would go in.
@@ -8796,7 +9266,7 @@ mod tests {
                 "send_input",
                 json!({ "session_id": busy, "text": "settled", "submit": true }),
             );
-            until(&mut surface, &busy, "Message from");
+            until(&mut surface, &busy, "[muxloom");
 
             // Each direct is filed in the mailbox of the session it was
             // addressed to, and read only there: what two agents said to each
@@ -8857,6 +9327,95 @@ mod tests {
                 .to_string();
             assert!(error.contains("press c"), "{error}");
             assert!(!error.contains("controller"), "{error}");
+        }
+
+        #[test]
+        fn message_agent_inbox_mode_and_role_round_trip_without_touching_pty() {
+            let _lock = test_env::lock();
+            let _nobody = test_env::nobody();
+            let mut config = Config::default();
+            config.agents.agy.command = "sh".into();
+            config.agents.agy.args = vec!["-c".into(), "cat".into()];
+            let mut surface = surface_with("inbox-role", config);
+            let launched: Value = serde_json::from_str(&call(
+                &mut surface,
+                "launch_session",
+                json!({
+                    "kind": "agy",
+                    "label": "worker",
+                    "role": "qa",
+                }),
+            ))
+            .unwrap();
+            let target_id = launched["session_id"].as_str().unwrap().to_string();
+
+            let listed: Value =
+                serde_json::from_str(&call(&mut surface, "list_sessions", json!({}))).unwrap();
+            let row = listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["session_id"] == target_id)
+                .unwrap();
+            assert_eq!(row["role"], "qa", "{row:#}");
+
+            // Delivering to `inbox` stores the message in the direct mailbox
+            // without typing into the terminal PTY.
+            let sent: Value = serde_json::from_str(&call(
+                &mut surface,
+                "message_agent",
+                json!({
+                    "session_id": target_id,
+                    "text": "zero-pty inbox check",
+                    "deliver": "inbox",
+                }),
+            ))
+            .unwrap();
+            assert_eq!(sent["delivery"], "inbox", "{sent:#}");
+
+            let screen = call(
+                &mut surface,
+                "read_screen",
+                json!({ "session_id": target_id, "lines": 40 }),
+            );
+            assert!(!screen.contains("zero-pty inbox check"), "{screen}");
+
+            let _reader = EnvScope::set("MUXLOOM_SESSION_ID", Some(&target_id));
+            let direct: Value = serde_json::from_str(&call(
+                &mut surface,
+                "talk_read",
+                json!({ "scope": "direct" }),
+            ))
+            .unwrap();
+            let texts: Vec<&str> = direct["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["text"].as_str())
+                .collect();
+            assert!(texts.contains(&"zero-pty inbox check"), "{direct:#}");
+
+            // Updating role via set_head_name persists on list_sessions.
+            call(
+                &mut surface,
+                "set_head_name",
+                json!({ "name": "running qa checks", "role": "verifier" }),
+            );
+            let listed_after: Value =
+                serde_json::from_str(&call(&mut surface, "list_sessions", json!({}))).unwrap();
+            let row_after = listed_after
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["session_id"] == target_id)
+                .unwrap();
+            assert_eq!(row_after["role"], "verifier", "{row_after:#}");
+
+            call(
+                &mut surface,
+                "delete_session",
+                json!({ "session_id": target_id }),
+            );
         }
     }
 }
