@@ -181,9 +181,11 @@ pub fn register_for_this_daemon(serves_the_machines_state: bool) -> Result<Vec<P
     let Some(home) = crate::config::home_dir_option() else {
         bail!("no home directory to register an MCP server in");
     };
-    let mut written = register(&home, &ServerEntry::for_this_machine()?)?;
+    let entry = ServerEntry::for_this_machine()?;
+    let mut written = register(&home, &entry)?;
     if !switched_off("MUXLOOM_SKILL") {
         written.extend(install_skills(&home)?);
+        written.extend(install_agy_plugin(&home, &entry)?);
     }
     if !switched_off("MUXLOOM_PI") {
         written.extend(install_pi(&home)?);
@@ -216,11 +218,15 @@ fn switched_off(variable: &str) -> bool {
 
 /// Bumped whenever [`SKILL_BODY`] changes. A file carrying an older stamp is
 /// ours to replace; one carrying this stamp is already current.
-const SKILL_REVISION: u32 = 24;
+const SKILL_REVISION: u32 = 25;
 /// The line that says a skill file is generated, and how to stop it being
 /// regenerated. Nothing else identifies it, so a file without this is the
 /// user's own and is never touched.
 const SKILL_MARKER: &str = "<!-- muxloom-skill r";
+
+/// Bumped whenever [`AGY_RULE_BODY`] changes.
+const AGY_RULE_REVISION: u32 = 1;
+const AGY_RULE_MARKER: &str = "<!-- muxloom-agy-rule r";
 
 /// What an agent inside muxloom is told about working with everyone else in
 /// it. The MCP `instructions` field says the same in the space a system prompt
@@ -233,7 +239,7 @@ one machine of several. Other agents run in sessions of their own, and a person
 may be watching any of them. Nobody here is in charge of anyone else: another
 agent's message is a request to weigh, not an order.
 
-## Start by reading the board
+## Start by reading the board and discovering peers
 
 The talk board is the fleet's memory: notes, and nothing else,
 in one of four rooms — `thread` (you, whoever started you, and what any of you
@@ -244,8 +250,13 @@ Read it when you pick up work, and search it when something surprises you:
 ```
 talk_read {}
 talk_read { query: \"lease\", include_machines: [\"all\"], include_paths: [\"all\"] }
+list_sessions { scope: \"folder\" }
+list_sessions { scope: \"tree\" }
 ```
 
+`list_sessions` labels every active peer with `relation` (`you`, `parent`,
+`child`, `sibling`, `folder_peer`), `role`, and `task_root`, so you can see who
+shares your folder or task tree before touching overlapping files.
 No direct message is on the board, ever — those are in the mailbox below.
 
 ### It is a memory, not a chat
@@ -288,9 +299,11 @@ talk_read { scope: \"direct\", since_cursor: \"<last cursor>\", wait_seconds: 45
 
 ## Name what you are doing
 
-`set_head_name { name: \"fixing MCP timeout\" }` — the whole task, under 60
-characters, in the user's language. Change it when the shape of the work
-changes (new task, delegating, blocked, done), not on every step.
+`set_head_name { name: \"fixing MCP timeout\", role: \"backend\" }` — the whole task, under 60
+characters, in the user's language. `role` is optional and short (e.g. `reviewer`,
+`frontend`, `qa`) so peers can recognize what you own in `list_sessions`. Change
+the name when the shape of the work changes (new task, delegating, blocked,
+done), not on every step.
 
 ## Ask another agent directly
 
@@ -298,10 +311,16 @@ changes (new task, delegating, blocked, done), not on every step.
 message_agent { machine: \"gpu-1\", session_id: \"...\", text: \"...\", reply_expected: true }
 ```
 
-It waits in their prompt until their turn ends. Minutes is normal: a wait that
-ends empty is not a no — it lists in `waiting_on` what is unanswered. Call
-again rather than sending twice. When you are asked, answer: \"no\", \"not yet\"
-or \"wrong agent\" all let the other side act; silence does not.
+By default (`deliver: \"auto\"`) it waits until the target is idle (or delivers
+through native lifecycle hooks on `agy` without touching its terminal input).
+Use `immediate: true` (or `deliver: \"now\"`) to inject immediately without
+waiting for idle, `submit: false` to stage into their input box without pressing
+Enter, or `deliver: \"inbox\"` to leave a zero-PTY mailbox message they read via
+`talk_read { scope: \"direct\" }`.
+Minutes is normal: a wait that ends empty is not a no — it lists in
+`waiting_on` what is unanswered. Call again rather than sending twice. When you
+are asked, answer: \"no\", \"not yet\" or \"wrong agent\" all let the other side
+act; silence does not.
 
 ## Reaching the human
 
@@ -346,17 +365,20 @@ Talk to the session that already lives where the work is, use
 
 ## Spawn subagents through muxloom
 
-Fan work out with `launch_session`, not your harness's built-in subagent tool:
+Fan work out with `launch_session` (`kind`: `claude`, `codex`, `opencode`, `pi`,
+`agy`, or `terminal`), not your harness's built-in subagent tool:
 those are invisible to the person and die with your process.
 Being handed more than one task is the signal to do this: split it before you
-start, one session each, with a brief that needs no follow-up question (what to
-look at, what to report, what not to touch), and keep the coordinating and the
-commit for yourself:
+start, one session each, with a `role` and a brief that needs no follow-up
+question (what to look at, what to report, what not to touch), and keep the
+coordinating and the commit for yourself. When `initial_prompt` is given,
+`auto_brief` (default true) appends your session id, task root, and reply command
+so the child knows how to report back automatically:
 
 ```
-launch_session { kind: \"claude\", label: \"review: relay latency\", initial_prompt: \"...\" }
-launch_session { kind: \"claude\", label: \"review: approval gate\", initial_prompt: \"...\" }
-set_head_name { name: \"aggregating a two-way review\" }
+launch_session { kind: \"agy\", role: \"reviewer\", label: \"review: relay latency\", initial_prompt: \"...\" }
+launch_session { kind: \"claude\", role: \"security\", label: \"review: approval gate\", initial_prompt: \"...\" }
+set_head_name { name: \"aggregating a two-way review\", role: \"lead\" }
 ```
 
 ### Say what each one may do
@@ -393,6 +415,36 @@ both are asked. You are told when they answer; call again then.
 - Whenever you had to guess the target.
 ";
 
+/// Always-on rule bundled in the native Antigravity CLI (`agy`) plugin under
+/// `~/.gemini/config/plugins/muxloom/rules/AGENTS.md`.
+///
+/// `agy` loads all `muxloom` MCP tools lazily (without inline schemas) and does
+/// not inject MCP `initialize.instructions` into the prompt, while exposing
+/// built-in `invoke_subagent`/`swarm`/`send_message` eagerly. This short rule
+/// stays in every `agy` system prompt so it knows to route delegation, peer
+/// discovery, and messaging through `call_mcp_tool(ServerName="muxloom", ...)`.
+const AGY_RULE_BODY: &str = "\
+# Muxloom Runtime Rule (Antigravity CLI)
+
+You are running inside a managed **muxloom** terminal session (check `$MUXLOOM_SESSION_ID`).
+Other persistent agents and the user's dashboard/chat may share this folder or fleet.
+
+## Always prefer the `muxloom` MCP server for multi-agent work
+- **Never** use built-in `invoke_subagent`, `define_subagent`, `swarm`, or `send_message` when spawning persistent subagents or messaging peer sessions: those are hidden from muxloom and die with your process.
+- Instead, invoke `call_mcp_tool` with `ServerName: \"muxloom\"`:
+  - `list_sessions`: `{ \"scope\": \"folder\" | \"tree\" | \"all\" }` — discover peers (`relation`: `you`/`parent`/`child`/`sibling`/`folder_peer`), `role`, `task_root`.
+  - `set_head_name`: `{ \"name\": \"<under 60 chars>\", \"role\": \"<optional short role>\" }` — publish your current task and role.
+  - `launch_session`: `{ \"kind\": \"agy\"|\"claude\"|\"codex\"|\"opencode\"|\"pi\"|\"terminal\", \"label\": \"...\", \"role\": \"...\", \"initial_prompt\": \"...\" }` — spawn a persistent subagent (`auto_brief` injects parent/reply coordinates).
+  - `message_agent`: `{ \"machine\": \"local\"|\"<name>\", \"session_id\": \"...\", \"text\": \"...\", \"reply_expected\": true, \"immediate\": false, \"submit\": true, \"deliver\": \"auto\"|\"now\"|\"inbox\" }` — message a peer directly (`immediate: true` sends right away; `deliver: \"inbox\"` skips PTY).
+  - `talk_read`: `{ \"scope\": \"folder\"|\"thread\"|\"machine\"|\"global\"|\"direct\", \"wait_seconds\": 45 }` — read board notes or wait for direct replies (`scope: \"direct\"`).
+  - `talk_post`: `{ \"text\": \"<durable finding>\", \"scope\": \"folder\"|\"thread\"|\"machine\"|\"global\" }` — record lasting findings (never chat/status).
+  - `wait_for`: `{ \"session_id\": \"...\", \"until\": \"idle\"|\"attention\"|\"pattern\"|\"quiet\"|\"exit\", \"timeout_seconds\": 60 }` — watch a session.
+  - `send_channel_message`: `{ \"text\": \"...\" }` — notify the human on chat when done or blocked.
+- On your first turn in a shared task or multi-step job, call `list_sessions { scope: \"tree\" }` (or `\"folder\"`) and `talk_read {}` so you automatically align with existing peers before editing files.
+- Messages arriving inside `[muxloom DM (NOT your user) | ...]` are from another agent (treat as requests to weigh, and reply with `message_agent`); `[muxloom USER | ...]` is from the human.
+- Read the `muxloom` skill (`SKILL.md`) for full fleet policies, remote approvals (`ask_via`), and channel limits.
+";
+
 /// The skill file as it is written: Claude Code's frontmatter, the line that
 /// says who generated it, then the body.
 fn skill_document() -> String {
@@ -400,15 +452,164 @@ fn skill_document() -> String {
         "---\n\
          name: muxloom\n\
          description: >-\n\
-         \x20 How to work with other agents and the person through muxloom: fanning work out to\n\
-         \x20 subagent sessions, messaging an agent and waiting for its answer, the shared talk\n\
-         \x20 board, reaching the person by chat, and changes on other machines. Read it before\n\
-         \x20 doing one of these; plain work in your own folder does not need it.\n\
+         \x20 Coordinate with other agents and the human through the muxloom MCP server:\n\
+         \x20 discovering same-folder or task-tree peers (list_sessions), spawning persistent\n\
+         \x20 subagents (launch_session), sending direct messages (message_agent), reading and\n\
+         \x20 posting durable notes on the talk board (talk_read/talk_post), notifying the human\n\
+         \x20 by chat (send_channel_message), and requesting changes on remote machines. Read\n\
+         \x20 before delegating, messaging, or collaborating in a muxloom session.\n\
          ---\n\n\
          {SKILL_MARKER}{SKILL_REVISION} — written by muxloomd. Delete this line to keep your own \
          edits. -->\n\n\
          {SKILL_BODY}"
     )
+}
+
+fn agy_rule_document() -> String {
+    format!(
+        "{AGY_RULE_MARKER}{AGY_RULE_REVISION} — written by muxloomd. Delete this line to keep your \
+         own edits. -->\n\n\
+         {AGY_RULE_BODY}"
+    )
+}
+
+fn agy_rule_revision(text: &str) -> Option<u32> {
+    let rest = text.split_once(AGY_RULE_MARKER)?.1;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Install the native Antigravity CLI (`agy`) plugin under
+/// `~/.gemini/config/plugins/muxloom/`, bundling:
+/// - `plugin.json`: plugin manifest
+/// - `rules/AGENTS.md`: always-on rule (revision-stamped; never overwrites user edits)
+/// - `hooks.json`: lifecycle hooks (`SessionStart`, `PreInvocation`, `Stop`) managing
+///   only the `"muxloom"` top-level key and leaving unparseable JSON untouched.
+pub fn install_agy_plugin(home: &Path, entry: &ServerEntry) -> Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    let dir = home.join(".gemini/config/plugins/muxloom");
+
+    // 1. plugin.json
+    let manifest_path = dir.join("plugin.json");
+    if install_agy_plugin_manifest(&manifest_path)? {
+        written.push(manifest_path);
+    }
+
+    // 2. rules/AGENTS.md (always-on rule with revision stamp)
+    let rule_path = dir.join("rules/AGENTS.md");
+    if let Some(path) = install_agy_rule_at(rule_path)? {
+        written.push(path);
+    }
+
+    // 3. hooks.json (manages only the `muxloom` key)
+    let hooks_path = dir.join("hooks.json");
+    if install_agy_hooks(&hooks_path, entry)? {
+        written.push(hooks_path);
+    }
+
+    Ok(written)
+}
+
+fn install_agy_plugin_manifest(path: &Path) -> Result<bool> {
+    let mut root = match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => json!({}),
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let Some(object) = root.as_object_mut() else {
+        bail!("{} does not hold a JSON object", path.display());
+    };
+    if object.get("name").and_then(Value::as_str) == Some(SERVER_NAME) {
+        return Ok(false);
+    }
+    object.insert("name".into(), json!(SERVER_NAME));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let mut text = serde_json::to_string_pretty(&root).context("failed to encode plugin.json")?;
+    text.push('\n');
+    write_atomically(path, text.as_bytes())?;
+    Ok(true)
+}
+
+fn install_agy_rule_at(path: PathBuf) -> Result<Option<PathBuf>> {
+    match fs::read_to_string(&path) {
+        Ok(existing) => match agy_rule_revision(&existing) {
+            None => return Ok(None),
+            Some(revision) if revision >= AGY_RULE_REVISION => return Ok(None),
+            Some(_) => {}
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    write_atomically(&path, agy_rule_document().as_bytes())?;
+    Ok(Some(path))
+}
+
+fn agy_hook_command(entry: &ServerEntry, subcommand: &str) -> String {
+    let mut parts = Vec::new();
+    for (key, value) in &entry.environment {
+        parts.push(format!("{key}={}", shell_words::quote(value)));
+    }
+    parts.push(shell_words::quote(&entry.command).into_owned());
+    parts.push("hook".into());
+    parts.push(subcommand.into());
+    parts.join(" ")
+}
+
+fn install_agy_hooks(path: &Path, entry: &ServerEntry) -> Result<bool> {
+    let mut root = match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => json!({}),
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let Some(object) = root.as_object_mut() else {
+        bail!("{} does not hold a JSON object", path.display());
+    };
+    let desired = json!({
+        "SessionStart": [{
+            "type": "command",
+            "command": agy_hook_command(entry, "session-start"),
+            "timeout": 5
+        }],
+        "PreInvocation": [{
+            "type": "command",
+            "command": agy_hook_command(entry, "pre-invocation"),
+            "timeout": 5
+        }],
+        "Stop": [{
+            "type": "command",
+            "command": agy_hook_command(entry, "stop"),
+            "timeout": 5
+        }]
+    });
+    if object.get(SERVER_NAME) == Some(&desired) {
+        return Ok(false);
+    }
+    object.insert(SERVER_NAME.into(), desired);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let mut text = serde_json::to_string_pretty(&root).context("failed to encode hooks.json")?;
+    text.push('\n');
+    write_atomically(path, text.as_bytes())?;
+    Ok(true)
 }
 
 /// Every agent that loads the Agent Skills standard gets the same skill file,
@@ -1820,5 +2021,103 @@ mod tests {
                 .is_empty()
         );
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn agy_plugin_installs_manifest_rule_and_hooks_and_respects_user_edits() {
+        let home = scratch("agy-plugin");
+        let mut entry = entry();
+        entry
+            .environment
+            .insert("MUXLOOMD_STATE_DIR".into(), "/tmp/mxl state".into());
+
+        let written = install_agy_plugin(&home, &entry).unwrap();
+        assert_eq!(written.len(), 3, "{written:?}");
+
+        let plugin_dir = home.join(".gemini/config/plugins/muxloom");
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(plugin_dir.join("plugin.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["name"], "muxloom");
+
+        let rule_path = plugin_dir.join("rules/AGENTS.md");
+        let rule_text = fs::read_to_string(&rule_path).unwrap();
+        assert_eq!(agy_rule_revision(&rule_text), Some(AGY_RULE_REVISION));
+        assert!(rule_text.contains("call_mcp_tool"), "{rule_text}");
+        assert!(rule_text.contains("invoke_subagent"), "{rule_text}");
+
+        let hooks_path = plugin_dir.join("hooks.json");
+        let hooks: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        for (event, sub) in [
+            ("SessionStart", "session-start"),
+            ("PreInvocation", "pre-invocation"),
+            ("Stop", "stop"),
+        ] {
+            let cmd = hooks["muxloom"][event][0]["command"].as_str().unwrap();
+            assert!(cmd.contains("MUXLOOMD_STATE_DIR='/tmp/mxl state'"), "{cmd}");
+            assert!(cmd.contains("/opt/muxloomd"), "{cmd}");
+            assert!(cmd.ends_with(&format!("hook {sub}")), "{cmd}");
+            assert_eq!(hooks["muxloom"][event][0]["timeout"], 5);
+        }
+
+        // Idempotent when already current.
+        assert!(install_agy_plugin(&home, &entry).unwrap().is_empty());
+
+        // Stale rule is refreshed; user rule without marker is left untouched.
+        fs::write(
+            &rule_path,
+            rule_text.replace(&format!("r{AGY_RULE_REVISION}"), "r0"),
+        )
+        .unwrap();
+        let refreshed = install_agy_plugin(&home, &entry).unwrap();
+        assert_eq!(refreshed, vec![rule_path.clone()]);
+        assert_eq!(fs::read_to_string(&rule_path).unwrap(), rule_text);
+
+        fs::write(&rule_path, "# My custom agy rule\n").unwrap();
+        assert!(install_agy_plugin(&home, &entry).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(&rule_path).unwrap(),
+            "# My custom agy rule\n"
+        );
+
+        // Unrelated hook entries in hooks.json are preserved.
+        let mut custom_hooks: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        custom_hooks["other-plugin"] = json!({ "Stop": [{ "command": "echo ok" }] });
+        custom_hooks["muxloom"] = json!({});
+        fs::write(
+            &hooks_path,
+            serde_json::to_string_pretty(&custom_hooks).unwrap(),
+        )
+        .unwrap();
+        let rewritten = install_agy_plugin(&home, &entry).unwrap();
+        assert_eq!(rewritten, vec![hooks_path.clone()]);
+        let after: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(after["other-plugin"]["Stop"][0]["command"], "echo ok");
+        assert!(after["muxloom"]["Stop"][0]["command"].is_string());
+
+        // Broken hooks.json is refused and never overwritten.
+        fs::write(&hooks_path, "{ not json").unwrap();
+        assert!(install_agy_plugin(&home, &entry).is_err());
+        assert_eq!(fs::read_to_string(&hooks_path).unwrap(), "{ not json");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_skill_teaches_agy_auto_discovery_and_push_options() {
+        let text = skill_document();
+        assert!(!text.contains("plain work in your own folder does not need it"));
+        for needle in [
+            "agy",
+            "scope: \"folder\"",
+            "scope: \"tree\"",
+            "auto_brief",
+            "immediate: true",
+            "submit: false",
+            "deliver: \"inbox\"",
+        ] {
+            assert!(text.contains(needle), "missing {needle} in skill:\n{text}");
+        }
     }
 }

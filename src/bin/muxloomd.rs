@@ -108,9 +108,14 @@ fn run() -> Result<()> {
         }
         Some("--help" | "-h" | "help") | None => {
             println!(
-                "muxloomd {}\n\nUSAGE:\n    muxloomd serve\n    muxloomd bridge\n    muxloomd mcp\n    muxloomd register        write this machine's control surface into its agents\n    muxloomd status\n    muxloomd stop            stop the running daemon; sessions keep running\n    muxloomd protocol-version\n    muxloomd generation\n    muxloomd binary-sha256",
+                "muxloomd {}\n\nUSAGE:\n    muxloomd serve\n    muxloomd bridge\n    muxloomd mcp\n    muxloomd hook <session-start|pre-invocation|stop>\n    muxloomd register        write this machine's control surface into its agents\n    muxloomd status\n    muxloomd stop            stop the running daemon; sessions keep running\n    muxloomd protocol-version\n    muxloomd generation\n    muxloomd binary-sha256",
                 env!("CARGO_PKG_VERSION")
             );
+            return Ok(());
+        }
+        Some("hook") => {
+            let sub = std::env::args().nth(2).unwrap_or_default();
+            hook_entry(&sub);
             return Ok(());
         }
         _ => {}
@@ -163,4 +168,217 @@ fn register_this_machine(paths: &DaemonPaths) -> Result<()> {
 #[cfg(not(unix))]
 fn register_this_machine(_: &DaemonPaths) -> Result<()> {
     bail!("muxloomd is currently supported on Unix targets")
+}
+
+/// Native agent lifecycle hook handler (used by Antigravity CLI `hooks.json`).
+///
+/// Always fails open by printing `{}` so a stopped daemon or a session started
+/// outside muxloom never blocks the agent. Never spawns a daemon.
+#[cfg(unix)]
+fn hook_entry(subcommand: &str) {
+    let output = run_hook(subcommand).unwrap_or_else(|| serde_json::json!({}));
+    println!("{output}");
+}
+
+#[cfg(not(unix))]
+fn hook_entry(_: &str) {
+    println!("{{}}");
+}
+
+#[cfg(unix)]
+fn run_hook(subcommand: &str) -> Option<serde_json::Value> {
+    let session_id = std::env::var("MUXLOOM_SESSION_ID")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    let paths = DaemonPaths::discover().ok()?;
+    match subcommand {
+        "session-start" => hook_session_start(&paths, &session_id),
+        "pre-invocation" => hook_pre_invocation(&paths, &session_id),
+        "stop" => hook_stop(&paths, &session_id),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn hook_transact(
+    paths: &DaemonPaths,
+    request: &muxloom::daemon_protocol::DaemonRequest,
+) -> Option<DaemonResponse> {
+    use muxloom::daemon_protocol::{Frame, FrameKind};
+    use std::{os::unix::net::UnixStream, time::Duration};
+
+    let mut stream = UnixStream::connect(&paths.socket).ok()?;
+    let timeout = Some(Duration::from_secs(2));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    Frame::json(FrameKind::Request, 0, 1, request)
+        .ok()?
+        .write_to(&mut stream)
+        .ok()?;
+    loop {
+        let frame = Frame::read_from(&mut stream).ok()??;
+        if frame.kind == FrameKind::Response && frame.request_id == 1 {
+            return frame.decode_json().ok();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn hook_session_start(paths: &DaemonPaths, session_id: &str) -> Option<serde_json::Value> {
+    use muxloom::daemon_protocol::DaemonRequest;
+
+    let env_non_empty = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let own_path = env_non_empty("MUXLOOM_SESSION_PATH");
+    let parent = env_non_empty("MUXLOOM_PARENT_SESSION");
+    let parent_machine = env_non_empty("MUXLOOM_SESSION_PARENT_MACHINE");
+    let task_root = env_non_empty("MUXLOOM_TASK_ROOT");
+    let role = env_non_empty("MUXLOOM_SESSION_ROLE");
+
+    let mut identity = format!("Muxloom session: id={session_id}");
+    if let Some(dir) = own_path.as_deref() {
+        identity.push_str(&format!(" dir={dir}"));
+    }
+    if let Some(role) = role.as_deref() {
+        identity.push_str(&format!(" role={role}"));
+    }
+    if let Some(parent) = parent.as_deref() {
+        if let Some(machine) = parent_machine.as_deref() {
+            identity.push_str(&format!(" parent={machine}:{parent}"));
+        } else {
+            identity.push_str(&format!(" parent={parent}"));
+        }
+    }
+    if let Some(root) = task_root.as_deref() {
+        identity.push_str(&format!(" task_root={root}"));
+    }
+
+    let mut peers = Vec::new();
+    if let Some(DaemonResponse::Sessions { sessions }) = hook_transact(
+        paths,
+        &DaemonRequest::ListSessions {
+            live_only: true,
+            only: None,
+        },
+    ) {
+        for session in sessions {
+            if session.archived || session.id == session_id {
+                continue;
+            }
+            let relation = if parent.as_deref() == Some(session.id.as_str()) {
+                Some("parent")
+            } else if session.parent.as_deref() == Some(session_id) {
+                Some("child")
+            } else if task_root.is_some() && session.task_root == task_root {
+                Some("sibling")
+            } else if own_path.as_deref() == Some(session.path.as_str()) {
+                Some("folder_peer")
+            } else {
+                None
+            };
+            let Some(relation) = relation else {
+                continue;
+            };
+            let tag = session
+                .role
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    let trimmed = session.label.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                })
+                .unwrap_or("unnamed");
+            peers.push(format!(
+                "{} ({}, {}, {})",
+                session.id, session.kind, relation, tag
+            ));
+            if peers.len() >= 6 {
+                break;
+            }
+        }
+    }
+
+    let mut message = identity;
+    if !peers.is_empty() {
+        message.push_str("\nActive collaborators on this machine: ");
+        message.push_str(&peers.join("; "));
+    }
+    Some(serde_json::json!({
+        "injectSteps": [{
+            "systemMessage": {
+                "systemMessage": message
+            }
+        }]
+    }))
+}
+
+#[cfg(unix)]
+fn hook_pre_invocation(paths: &DaemonPaths, session_id: &str) -> Option<serde_json::Value> {
+    use muxloom::daemon_protocol::DaemonRequest;
+
+    let DaemonResponse::SessionInbox { envelopes, .. } = hook_transact(
+        paths,
+        &DaemonRequest::DrainSessionInbox {
+            session_id: session_id.to_string(),
+        },
+    )?
+    else {
+        return None;
+    };
+    if envelopes.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "injectSteps": [{
+            "systemMessage": {
+                "systemMessage": envelopes.join("\n\n")
+            }
+        }]
+    }))
+}
+
+#[cfg(unix)]
+fn hook_stop(paths: &DaemonPaths, session_id: &str) -> Option<serde_json::Value> {
+    use muxloom::daemon_protocol::DaemonRequest;
+
+    let mut stdin_buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&stdin_buf) {
+        if payload
+            .get("continuationActive")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        if payload
+            .get("terminationReason")
+            .and_then(serde_json::Value::as_str)
+            == Some("USER_CANCELED")
+        {
+            return None;
+        }
+    }
+
+    let DaemonResponse::SessionInbox { envelopes, .. } = hook_transact(
+        paths,
+        &DaemonRequest::DrainSessionInbox {
+            session_id: session_id.to_string(),
+        },
+    )?
+    else {
+        return None;
+    };
+    if envelopes.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "decision": "continue",
+        "reason": envelopes.join("\n\n")
+    }))
 }
