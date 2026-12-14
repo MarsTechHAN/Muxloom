@@ -2707,17 +2707,19 @@ mod platform {
                                         }
                                     }
                                     if force_repaint {
-                                        // Clamp before computing the nudge so a
-                                        // narrow pane (`columns < 20`) or
-                                        // `u16::MAX` still produces two distinct
-                                        // real sizes. Post-open nudge failures
-                                        // are best-effort: StreamOpened is
-                                        // already on the wire.
+                                        // Clamp before computing the nudge, and
+                                        // nudge narrower (never wider than the
+                                        // client parser) so even if a fast child
+                                        // samples TIOCGWINSZ between the two
+                                        // ioctls, its frame never wraps past the
+                                        // client's right edge. Post-open nudge
+                                        // failures are best-effort: StreamOpened
+                                        // is already on the wire.
                                         let effective_columns = columns.max(20);
-                                        let nudge_columns = if effective_columns < u16::MAX {
-                                            effective_columns + 1
-                                        } else {
+                                        let nudge_columns = if effective_columns > 20 {
                                             effective_columns - 1
+                                        } else {
+                                            effective_columns + 1
                                         };
                                         if let Err(error) = session
                                             .resize(nudge_columns, rows)
@@ -7704,6 +7706,15 @@ mod platform {
                 out.extend_from_slice(b"\x1b7");
                 out.extend_from_slice(region.as_bytes());
                 out.extend_from_slice(b"\x1b8");
+            }
+            if inline.focus_events() {
+                out.extend_from_slice(b"\x1b[?1004h");
+            }
+            if inline.alternate_scroll() {
+                out.extend_from_slice(b"\x1b[?1007h");
+            }
+            if !inline.auto_wrap() {
+                out.extend_from_slice(b"\x1b[?7l");
             }
             out
         }

@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     activity::{Activity, ActivityTracker, now_ms},
@@ -55,7 +56,7 @@ const DRAIN_BUDGET: usize = 256 * 1024;
 const SYNC_OUTPUT_MAX_BYTES: usize = 512 * 1024;
 /// Maximum time an unclosed `?2026h` synchronized-output block may hold back
 /// display updates before flushing automatically.
-const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(40);
+const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(120);
 /// Cap on cell count allocated by `buffered_rows` when expanding a transient
 /// replay parser to avoid multi-gigabyte allocations on wide/deep histories.
 #[cfg(any(unix, test))]
@@ -80,6 +81,7 @@ pub struct TerminalSession {
     inline: InlineScrollback,
     activity: ActivityTracker,
     sync_pending: Vec<u8>,
+    sync_tail: Vec<u8>,
     sync_started_at: Option<Instant>,
     initial_seed_pending: bool,
     master: Option<Box<dyn MasterPty + Send>>,
@@ -229,6 +231,7 @@ impl TerminalSession {
             inline: InlineScrollback::default(),
             activity: ActivityTracker::default(),
             sync_pending: Vec::new(),
+            sync_tail: Vec::new(),
             sync_started_at: None,
             initial_seed_pending: false,
             master: Some(pair.master),
@@ -267,6 +270,7 @@ impl TerminalSession {
             inline: InlineScrollback::default(),
             activity: ActivityTracker::default(),
             sync_pending: Vec::new(),
+            sync_tail: Vec::new(),
             sync_started_at: None,
             initial_seed_pending: true,
             master: None,
@@ -318,6 +322,10 @@ impl TerminalSession {
                 .is_some_and(|daemon| daemon.stream.is_closed())
                 && !self.closed
             {
+                if !self.sync_tail.is_empty() {
+                    let tail = std::mem::take(&mut self.sync_tail);
+                    self.inline.process(&mut self.parser, &tail);
+                }
                 if !self.sync_pending.is_empty() {
                     let pending = std::mem::take(&mut self.sync_pending);
                     self.sync_started_at = None;
@@ -340,6 +348,10 @@ impl TerminalSession {
                         }
                     }
                     TerminalEvent::Closed => {
+                        if !self.sync_tail.is_empty() {
+                            let tail = std::mem::take(&mut self.sync_tail);
+                            self.inline.process(&mut self.parser, &tail);
+                        }
                         if !self.sync_pending.is_empty() {
                             let pending = std::mem::take(&mut self.sync_pending);
                             self.sync_started_at = None;
@@ -359,24 +371,41 @@ impl TerminalSession {
 
     /// Feed incoming PTY bytes while coalescing Synchronized Output
     /// (`CSI ? 2026 h` .. `CSI ? 2026 l`) blocks so full-screen TUIs never
-    /// render half-painted frames.
+    /// render half-painted frames, even when the marker straddles two reads.
     fn process_with_sync(&mut self, bytes: &[u8]) -> bool {
         const BSU: &[u8] = b"\x1b[?2026h";
         const ESU: &[u8] = b"\x1b[?2026l";
 
         if self.sync_pending.is_empty() {
-            let Some(start) = find_subslice(bytes, BSU) else {
-                self.inline.process(&mut self.parser, bytes);
-                return true;
+            let owned;
+            let slice = if self.sync_tail.is_empty() {
+                bytes
+            } else {
+                owned = [self.sync_tail.as_slice(), bytes].concat();
+                self.sync_tail.clear();
+                owned.as_slice()
             };
-            let mut rendered = false;
-            if start > 0 {
-                self.inline.process(&mut self.parser, &bytes[..start]);
-                rendered = true;
+            if let Some(start) = find_subslice(slice, BSU) {
+                let mut rendered = false;
+                if start > 0 {
+                    self.inline.process(&mut self.parser, &slice[..start]);
+                    rendered = true;
+                }
+                self.sync_pending.extend_from_slice(&slice[start..]);
+                self.sync_started_at = Some(Instant::now());
+                return self.try_flush_sync(ESU) || rendered;
             }
-            self.sync_pending.extend_from_slice(&bytes[start..]);
-            self.sync_started_at = Some(Instant::now());
-            return self.try_flush_sync(ESU) || rendered;
+            let carry = trailing_prefix_len(slice, BSU);
+            let ready = &slice[..slice.len() - carry];
+            if carry > 0 {
+                self.sync_tail
+                    .extend_from_slice(&slice[slice.len() - carry..]);
+            }
+            if !ready.is_empty() {
+                self.inline.process(&mut self.parser, ready);
+                return true;
+            }
+            return false;
         }
         self.sync_pending.extend_from_slice(bytes);
         self.try_flush_sync(ESU)
@@ -392,6 +421,14 @@ impl TerminalSession {
             let ready = self.sync_pending.drain(..flush_until).collect::<Vec<_>>();
             if self.sync_pending.is_empty() {
                 self.sync_started_at = None;
+                let carry = trailing_prefix_len(&ready, BSU);
+                if carry > 0 {
+                    self.inline
+                        .process(&mut self.parser, &ready[..ready.len() - carry]);
+                    self.sync_tail
+                        .extend_from_slice(&ready[ready.len() - carry..]);
+                    return ready.len() > carry;
+                }
             } else {
                 self.sync_started_at = Some(Instant::now());
             }
@@ -462,6 +499,7 @@ impl TerminalSession {
             inline: InlineScrollback::default(),
             activity: ActivityTracker::default(),
             sync_pending: Vec::new(),
+            sync_tail: Vec::new(),
             sync_started_at: None,
             initial_seed_pending: false,
             master: None,
@@ -719,17 +757,32 @@ fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .rposition(|window| window == needle)
 }
 
+/// Length of the longest strict prefix of `needle` that appears at the very
+/// end of `haystack` (so a marker split across two PTY reads is reassembled).
+fn trailing_prefix_len(haystack: &[u8], needle: &[u8]) -> usize {
+    let max_len = haystack.len().min(needle.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if haystack[haystack.len() - len..] == needle[..len] {
+            return len;
+        }
+    }
+    0
+}
+
 const MAX_CSI_PARAMS: usize = 256;
+const MAX_REP_COUNT: u16 = 4096;
 
 /// Keeps the scrollback of agents that pin a footer with a scroll region, and
 /// bridges modern alt-screen / VT sequences that `vt100 0.15` omits (`?1047`,
-/// `?1048`, `CSI s/u`, `CNL`/`CPL`/`HVP`/`HPA`/`HPR`/`VPR`, `ESC D/E`,
-/// `?1004`, `?1007`, `DECOM`).
+/// `?1048`, `?7` DECAWM, `CSI s/u`, `CBT`/`CHT`/`REP`/`HPB`/`VPB`,
+/// `CNL`/`CPL`/`HVP`/`HPA`/`HPR`/`VPR`, `ESC D/E`, `?1004`, `?1007`, `DECOM`,
+/// colon SGR subparameters, scroll-region guards on `IL`/`DL`/`RI`, and
+/// `unicode-width 0.2` emoji/VS16 width sync).
 ///
 /// Primary and alternate screen scroll regions are tracked independently so a
 /// region installed on one buffer never leaks onto the other across an
 /// alt-screen transition.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct InlineScrollback {
     scan: Scan,
     pending: Vec<u8>,
@@ -739,15 +792,49 @@ pub(crate) struct InlineScrollback {
     alt_region: Option<(u16, u16)>,
     in_alt: bool,
     origin_mode: bool,
+    auto_wrap: bool,
+    saved_auto_wrap: bool,
     focus_events: bool,
     alternate_scroll: bool,
     question_private: bool,
     other_private: bool,
     str_is_osc: bool,
+    utf8_buf: [u8; 4],
+    utf8_len: usize,
+    utf8_expected: usize,
+    last_graphic: Option<char>,
     #[cfg_attr(not(unix), allow(dead_code))]
     capture_primary_snapshot: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
     primary_snapshot: Option<Vec<u8>>,
+}
+
+impl Default for InlineScrollback {
+    fn default() -> Self {
+        Self {
+            scan: Scan::Ground,
+            pending: Vec::new(),
+            params: Vec::new(),
+            primary_footer_top: None,
+            primary_region: None,
+            alt_region: None,
+            in_alt: false,
+            origin_mode: false,
+            auto_wrap: true,
+            saved_auto_wrap: true,
+            focus_events: false,
+            alternate_scroll: false,
+            question_private: false,
+            other_private: false,
+            str_is_osc: false,
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_expected: 0,
+            last_graphic: None,
+            capture_primary_snapshot: false,
+            primary_snapshot: None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -774,7 +861,8 @@ impl InlineScrollback {
     }
 
     /// Forget tracked scroll regions after a resize while preserving buffer
-    /// identity, focus/alternate-scroll modes, and any saved primary snapshot.
+    /// identity, wrap/focus/alternate-scroll modes, and any saved primary
+    /// snapshot.
     pub(crate) fn reset(&mut self) {
         self.scan = Scan::Ground;
         self.pending.clear();
@@ -785,6 +873,9 @@ impl InlineScrollback {
         self.primary_footer_top = None;
         self.primary_region = None;
         self.alt_region = None;
+        self.utf8_len = 0;
+        self.utf8_expected = 0;
+        self.last_graphic = None;
     }
 
     pub(crate) fn focus_events(&self) -> bool {
@@ -796,10 +887,174 @@ impl InlineScrollback {
     }
 
     #[cfg(any(unix, test))]
+    pub(crate) fn auto_wrap(&self) -> bool {
+        self.auto_wrap
+    }
+
+    #[cfg(any(unix, test))]
     pub(crate) fn primary_snapshot(&self) -> Option<&[u8]> {
         self.in_alt
             .then_some(self.primary_snapshot.as_deref())
             .flatten()
+    }
+
+    fn active_region(&self) -> Option<(u16, u16)> {
+        if self.in_alt {
+            self.alt_region
+        } else {
+            self.primary_region
+        }
+    }
+
+    fn flush_incomplete_utf8(&mut self, parser: &mut vt100::Parser) {
+        if self.utf8_len > 0 {
+            parser.process(&self.utf8_buf[..self.utf8_len]);
+            self.utf8_len = 0;
+            self.utf8_expected = 0;
+        }
+    }
+
+    fn process_ground_byte(&mut self, parser: &mut vt100::Parser, byte: u8) {
+        if self.utf8_len > 0 {
+            if (byte & 0xc0) == 0x80 {
+                self.utf8_buf[self.utf8_len] = byte;
+                self.utf8_len += 1;
+                if self.utf8_len == self.utf8_expected {
+                    let len = self.utf8_len;
+                    let buf = self.utf8_buf;
+                    self.utf8_len = 0;
+                    self.utf8_expected = 0;
+                    if let Ok(text) = std::str::from_utf8(&buf[..len])
+                        && let Some(ch) = text.chars().next()
+                    {
+                        self.emit_graphic_char(parser, ch, &buf[..len]);
+                    } else {
+                        parser.process(&buf[..len]);
+                    }
+                }
+                return;
+            }
+            self.flush_incomplete_utf8(parser);
+        }
+
+        if byte < 0x80 {
+            if (0x20..=0x7e).contains(&byte) {
+                self.emit_graphic_char(parser, byte as char, &[byte]);
+            } else {
+                parser.process(&[byte]);
+            }
+            return;
+        }
+
+        let expected = if (byte & 0xe0) == 0xc0 {
+            2
+        } else if (byte & 0xf0) == 0xe0 {
+            3
+        } else if (byte & 0xf8) == 0xf0 {
+            4
+        } else {
+            parser.process(&[byte]);
+            return;
+        };
+        self.utf8_buf[0] = byte;
+        self.utf8_len = 1;
+        self.utf8_expected = expected;
+    }
+
+    fn emit_graphic_char(&mut self, parser: &mut vt100::Parser, ch: char, utf8: &[u8]) {
+        let v2_width = UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+        if v2_width > 0 {
+            self.last_graphic = Some(ch);
+        }
+        let (_, cols) = parser.screen().size();
+        if cols == 0 {
+            parser.process(utf8);
+            return;
+        }
+
+        if !self.auto_wrap {
+            if v2_width > 0 {
+                let (_, col) = parser.screen().cursor_position();
+                if col.saturating_add(v2_width) > cols {
+                    let target = cols.saturating_sub(v2_width).saturating_add(1);
+                    parser.process(format!("\x1b[{target}G").as_bytes());
+                }
+                let (pre_row, pre_col) = parser.screen().cursor_position();
+                parser.process(utf8);
+                if v2_width == 2 {
+                    let (post_row, post_col) = parser.screen().cursor_position();
+                    let not_wide = parser
+                        .screen()
+                        .cell(pre_row, pre_col)
+                        .is_some_and(|cell| !cell.is_wide());
+                    if not_wide && post_row == pre_row && post_col == pre_col + 1 && post_col < cols
+                    {
+                        parser.process(b" ");
+                    }
+                }
+                if parser.screen().cursor_position().1 >= cols {
+                    parser.process(format!("\x1b[{cols}G").as_bytes());
+                }
+            } else {
+                let (pre_row, pre_col) = parser.screen().cursor_position();
+                parser.process(utf8);
+                if ch == '\u{fe0f}'
+                    && pre_col > 0
+                    && pre_col < cols
+                    && parser.screen().cell(pre_row, pre_col - 1).is_some_and(|c| {
+                        !c.is_wide() && UnicodeWidthStr::width(c.contents().as_str()) == 2
+                    })
+                {
+                    parser.process(b" ");
+                    if parser.screen().cursor_position().1 >= cols {
+                        parser.process(format!("\x1b[{cols}G").as_bytes());
+                    }
+                }
+            }
+            return;
+        }
+
+        if ch == '\u{fe0f}' {
+            let (pre_row, pre_col) = parser.screen().cursor_position();
+            parser.process(utf8);
+            if pre_col > 0
+                && pre_col < cols
+                && parser.screen().cell(pre_row, pre_col - 1).is_some_and(|c| {
+                    !c.is_wide() && UnicodeWidthStr::width(c.contents().as_str()) == 2
+                })
+            {
+                // Variation Selector 16 widened a width-1 symbol to 2 columns
+                // (e.g. ⚠️, ⚙️, ✏️). vt100 0.15 only advanced 1 cell, so emit
+                // the continuation blank to keep vt100's cursor synced with
+                // modern terminals and TUIs like `agy`.
+                parser.process(b" ");
+            }
+            return;
+        }
+
+        if v2_width == 2 {
+            let (pre_row, pre_col) = parser.screen().cursor_position();
+            if pre_col + 2 > cols && pre_col < cols {
+                // Only 1 column remains on the line; if vt100 considers this
+                // glyph width 1 it would not wrap before drawing. Wrap first so
+                // wide glyphs never split across the right edge.
+                parser.process(b"\r\n");
+            }
+            let (draw_row, draw_col) = parser.screen().cursor_position();
+            parser.process(utf8);
+            let (post_row, post_col) = parser.screen().cursor_position();
+            let not_wide = parser
+                .screen()
+                .cell(draw_row, draw_col)
+                .is_some_and(|cell| !cell.is_wide());
+            if not_wide && post_row == draw_row && post_col == draw_col + 1 && post_col < cols {
+                parser.process(b" ");
+            }
+            let _ = pre_row;
+            return;
+        }
+
+        parser.process(utf8);
     }
 
     pub(crate) fn process(&mut self, parser: &mut vt100::Parser, bytes: &[u8]) {
@@ -812,6 +1067,7 @@ impl InlineScrollback {
                         if let Some(start) = ground_start.take() {
                             parser.process(&bytes[start..index]);
                         }
+                        self.flush_incomplete_utf8(parser);
                         self.pending.clear();
                         self.pending.push(0x1b);
                         self.scan = Scan::Escape;
@@ -820,16 +1076,26 @@ impl InlineScrollback {
                         if let Some(start) = ground_start.take() {
                             parser.process(&bytes[start..index]);
                         }
+                        self.flush_incomplete_utf8(parser);
                         if let Some(sequence) = self.scroll_rewrite(parser) {
                             parser.process(&sequence);
                         } else {
                             parser.process(&bytes[index..=index]);
                         }
                     }
-                    _ => {
+                    _ if self.auto_wrap && self.utf8_len == 0 && byte < 0x80 => {
+                        if (0x20..=0x7e).contains(&byte) {
+                            self.last_graphic = Some(byte as char);
+                        }
                         if ground_start.is_none() {
                             ground_start = Some(index);
                         }
+                    }
+                    _ => {
+                        if let Some(start) = ground_start.take() {
+                            parser.process(&bytes[start..index]);
+                        }
+                        self.process_ground_byte(parser, byte);
                     }
                 },
                 Scan::Escape => {
@@ -847,15 +1113,32 @@ impl InlineScrollback {
                             parser.process(&raw);
                             self.scan = Scan::Str;
                         }
+                        b'7' => {
+                            self.saved_auto_wrap = self.auto_wrap;
+                            let raw = std::mem::take(&mut self.pending);
+                            parser.process(&raw);
+                            self.scan = Scan::Ground;
+                        }
+                        b'8' => {
+                            self.auto_wrap = self.saved_auto_wrap;
+                            let raw = std::mem::take(&mut self.pending);
+                            parser.process(&raw);
+                            self.scan = Scan::Ground;
+                        }
                         b'c' => {
                             self.primary_footer_top = None;
                             self.primary_region = None;
                             self.alt_region = None;
                             self.in_alt = false;
                             self.origin_mode = false;
+                            self.auto_wrap = true;
+                            self.saved_auto_wrap = true;
                             self.focus_events = false;
                             self.alternate_scroll = false;
                             self.primary_snapshot = None;
+                            self.utf8_len = 0;
+                            self.utf8_expected = 0;
+                            self.last_graphic = None;
                             let raw = std::mem::take(&mut self.pending);
                             parser.process(&raw);
                             self.scan = Scan::Ground;
@@ -877,6 +1160,20 @@ impl InlineScrollback {
                                 parser.process(&sequence);
                             } else {
                                 parser.process(b"\n");
+                            }
+                        }
+                        b'M' => {
+                            let raw = std::mem::take(&mut self.pending);
+                            self.scan = Scan::Ground;
+                            let (row, _) = parser.screen().cursor_position();
+                            if let Some((top, bottom)) = self.active_region()
+                                && (row < top || row > bottom)
+                            {
+                                // RI outside the scroll region moves the cursor
+                                // up without scrolling the region.
+                                parser.process(b"\x1b[A");
+                            } else {
+                                parser.process(&raw);
                             }
                         }
                         _ => {
@@ -960,12 +1257,57 @@ impl InlineScrollback {
                 self.track_region(parser);
                 return;
             }
-            if let Some(translated) = self.translate_plain_csi(final_byte) {
+            if matches!(final_byte, b'L' | b'M')
+                && let Some((top, bottom)) = self.active_region()
+            {
+                let (row, _) = parser.screen().cursor_position();
+                if row < top || row > bottom {
+                    // VT100/xterm: IL and DL outside the scroll region are no-ops;
+                    // vt100 0.15 would shift rows outside the region.
+                    return;
+                }
+            }
+            if final_byte == b'b' {
+                if let Some(ch) = self.last_graphic {
+                    let count = self.first_csi_param_or_one().min(MAX_REP_COUNT);
+                    let mut buf = [0u8; 4];
+                    let encoded = ch.encode_utf8(&mut buf).as_bytes();
+                    for _ in 0..count {
+                        self.emit_graphic_char(parser, ch, encoded);
+                    }
+                }
+                return;
+            }
+            if final_byte == b'm' && self.params.contains(&b':') {
+                if let Some(normalized) = normalize_colon_sgr(&self.params) {
+                    parser.process(&normalized);
+                    return;
+                }
+            }
+            if final_byte == b's' && self.params.is_empty() {
+                self.saved_auto_wrap = self.auto_wrap;
+            } else if final_byte == b'u' && self.params.is_empty() {
+                self.auto_wrap = self.saved_auto_wrap;
+            }
+            if let Some(translated) = self.translate_plain_csi(parser, final_byte) {
                 parser.process(&translated);
                 return;
             }
         }
         parser.process(&raw);
+    }
+
+    fn first_csi_param_or_one(&self) -> u16 {
+        std::str::from_utf8(&self.params)
+            .ok()
+            .and_then(|param_str| {
+                param_str
+                    .split(';')
+                    .next()
+                    .and_then(|part| part.parse::<u16>().ok())
+            })
+            .unwrap_or(1)
+            .max(1)
     }
 
     fn handle_dec_private_mode(&mut self, parser: &mut vt100::Parser, set: bool, raw: &[u8]) {
@@ -982,13 +1324,27 @@ impl InlineScrollback {
                 47 | 1047 | 1049 => {
                     if set {
                         entering_alt = true;
+                        if mode == 1049 {
+                            self.saved_auto_wrap = self.auto_wrap;
+                        }
                     } else {
                         leaving_alt = true;
+                        if mode == 1049 {
+                            self.auto_wrap = self.saved_auto_wrap;
+                        }
                     }
                 }
                 6 => self.origin_mode = set,
+                7 => self.auto_wrap = set,
                 1004 => self.focus_events = set,
                 1007 => self.alternate_scroll = set,
+                1048 => {
+                    if set {
+                        self.saved_auto_wrap = self.auto_wrap;
+                    } else {
+                        self.auto_wrap = self.saved_auto_wrap;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1044,16 +1400,9 @@ impl InlineScrollback {
         }
     }
 
-    fn translate_plain_csi(&self, final_byte: u8) -> Option<Vec<u8>> {
+    fn translate_plain_csi(&self, parser: &vt100::Parser, final_byte: u8) -> Option<Vec<u8>> {
         let param_str = std::str::from_utf8(&self.params).ok()?;
-        let first_or_one = || {
-            param_str
-                .split(';')
-                .next()
-                .and_then(|part| part.parse::<u16>().ok())
-                .unwrap_or(1)
-                .max(1)
-        };
+        let first_or_one = || self.first_csi_param_or_one();
         match final_byte {
             b's' if param_str.is_empty() => Some(b"\x1b7".to_vec()),
             b'u' if param_str.is_empty() => Some(b"\x1b8".to_vec()),
@@ -1063,6 +1412,33 @@ impl InlineScrollback {
             b'`' => Some(format!("\x1b[{}G", first_or_one()).into_bytes()),
             b'a' => Some(format!("\x1b[{}C", first_or_one()).into_bytes()),
             b'e' => Some(format!("\x1b[{}B", first_or_one()).into_bytes()),
+            b'j' => Some(format!("\x1b[{}D", first_or_one()).into_bytes()),
+            b'k' => Some(format!("\x1b[{}A", first_or_one()).into_bytes()),
+            b'I' => {
+                // CHT (Cursor Horizontal Tabulation): advance N 8-col tab stops.
+                let n = first_or_one();
+                let (_, cols) = parser.screen().size();
+                let (_, col) = parser.screen().cursor_position();
+                let clamped = col.min(cols.saturating_sub(1));
+                let target = (clamped / 8)
+                    .saturating_add(n)
+                    .saturating_mul(8)
+                    .min(cols.saturating_sub(1));
+                Some(format!("\x1b[{}G", target.saturating_add(1)).into_bytes())
+            }
+            b'Z' => {
+                // CBT (Cursor Backward Tabulation): retreat N 8-col tab stops.
+                let n = first_or_one();
+                let (_, cols) = parser.screen().size();
+                let (_, col) = parser.screen().cursor_position();
+                let clamped = col.min(cols.saturating_sub(1));
+                let target = if clamped == 0 {
+                    0
+                } else {
+                    ((clamped - 1) / 8).saturating_sub(n - 1).saturating_mul(8)
+                };
+                Some(format!("\x1b[{}G", target.saturating_add(1)).into_bytes())
+            }
             _ => None,
         }
     }
@@ -1138,6 +1514,34 @@ impl InlineScrollback {
             .into_bytes(),
         )
     }
+}
+
+/// Normalize ITU T.416 colon-separated SGR subparameters (e.g. `38:2::r:g:b`,
+/// `48:5:idx`, `4:3`, `58:...`) into semicolon-separated SGR that `vt100 0.15`
+/// understands without dropping colors or styles.
+fn normalize_colon_sgr(params: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(params).ok()?;
+    let mut out = Vec::new();
+    for item in text.split(';') {
+        if !item.contains(':') {
+            out.push(item.to_string());
+            continue;
+        }
+        let parts: Vec<&str> = item.split(':').collect();
+        match parts.as_slice() {
+            ["38" | "48", "2", _, r, g, b] | ["38" | "48", "2", r, g, b] => {
+                out.push(format!("{};2;{};{};{}", parts[0], r, g, b));
+            }
+            ["38" | "48", "5", idx] => {
+                out.push(format!("{};5;{}", parts[0], idx));
+            }
+            ["4", "0"] => out.push("24".into()),
+            ["4", "1" | "2" | "3" | "4" | "5"] => out.push("4".into()),
+            ["58", ..] => {}
+            _ => out.push(item.to_string()),
+        }
+    }
+    Some(format!("\x1b[{}m", out.join(";")).into_bytes())
 }
 
 /// Render `stream` — a session's older raw output — into bytes that refill an
@@ -3166,5 +3570,117 @@ mod tests {
             ),
             Some(vec![0x08])
         );
+    }
+
+    #[test]
+    fn cbt_cht_rep_and_hpb_vpb_keep_cursor_aligned_for_bubbletea_and_agy() {
+        // Exact sequence shape `agy` (BubbleTea v2 / Ultraviolet) emits on its
+        // status bar: `ctx 0% ` ending at col 98, bare LF, then `CSI 3 Z` (CBT
+        // 3 tab stops back: 98 -> 96 -> 88 -> 80) before painting 20 chars.
+        let mut parser = vt100::Parser::new(6, 100, SCROLLBACK_LINES);
+        let mut inline = InlineScrollback::default();
+        let stream = "\x1b[1;91H ctx 0% \n\x1b[3ZGemini 4 Neon · high";
+        for chunk in stream.as_bytes().chunks(7) {
+            inline.process(&mut parser, chunk);
+        }
+        let screen = parser.screen();
+        assert_eq!(
+            screen.cell(1, 80).unwrap().contents(),
+            "G",
+            "CBT 3 from col 98 must land on col 80 instead of wrapping onto row 2"
+        );
+        assert_eq!(
+            screen.cell(2, 0).unwrap().contents(),
+            "",
+            "must not wrap onto row 2"
+        );
+
+        // CHT (CSI I), REP (CSI b), HPB (CSI j), VPB (CSI k).
+        let mut p2 = vt100::Parser::new(4, 40, 0);
+        let mut i2 = InlineScrollback::default();
+        i2.process(
+            &mut p2,
+            b"\x1b[1;1HA\x1b[2IB\x1b[3b\x1b[2jC\x1b[2;5HD\x1b[1kE",
+        );
+        assert_eq!(p2.screen().cell(0, 0).unwrap().contents(), "A");
+        assert_eq!(p2.screen().cell(0, 16).unwrap().contents(), "B");
+        assert_eq!(p2.screen().cell(0, 17).unwrap().contents(), "B");
+        assert_eq!(p2.screen().cell(0, 18).unwrap().contents(), "C");
+        assert_eq!(p2.screen().cell(0, 19).unwrap().contents(), "B");
+        assert_eq!(p2.screen().cell(1, 4).unwrap().contents(), "D");
+        assert_eq!(p2.screen().cell(0, 5).unwrap().contents(), "E");
+    }
+
+    #[test]
+    fn decawm_off_prevents_wrap_and_pending_wrap_drift() {
+        let mut parser = vt100::Parser::new(3, 10, 0);
+        let mut inline = InlineScrollback::default();
+        // Write 9 chars, disable autowrap, write two chars at the right edge
+        // (second overwrites col 9 without wrapping onto row 1), then re-enable.
+        inline.process(&mut parser, b"123456789\x1b[?7lXY\x1b[?7h\x1b[2DZ");
+        let screen = parser.screen();
+        assert_eq!(screen.cell(0, 9).unwrap().contents(), "Y");
+        assert_eq!(
+            screen.cell(0, 7).unwrap().contents(),
+            "Z",
+            "CUB 2 from right margin with DECAWM off must land on col 7, not col 8"
+        );
+        assert_eq!(screen.cell(1, 0).unwrap().contents(), "");
+    }
+
+    #[test]
+    fn colon_sgr_subparameters_and_scroll_region_guards_preserve_rendering() {
+        let mut parser = vt100::Parser::new(5, 20, 0);
+        let mut inline = InlineScrollback::default();
+        // ITU T.416 colon truecolor + curly underline + underline color.
+        inline.process(
+            &mut parser,
+            b"\x1b[38:2::10:20:30;48:5:235;4:3;58:2::255:0:0mA\x1b[4:0mB",
+        );
+        let cell_a = parser.screen().cell(0, 0).unwrap();
+        assert_eq!(cell_a.fgcolor(), vt100::Color::Rgb(10, 20, 30));
+        assert_eq!(cell_a.bgcolor(), vt100::Color::Idx(235));
+        assert!(cell_a.underline());
+        let cell_b = parser.screen().cell(0, 1).unwrap();
+        assert!(!cell_b.underline());
+
+        // IL / DL outside scroll region must be no-ops and never shift outside rows.
+        let mut p2 = vt100::Parser::new(5, 10, 0);
+        let mut i2 = InlineScrollback::default();
+        i2.process(
+            &mut p2,
+            b"\x1b[1;1Hr0\x1b[2;1Hr1\x1b[3;1Hr2\x1b[4;1Hr3\x1b[5;1Hr4\x1b[2;4r\x1b[5;1H\x1b[L\x1b[M",
+        );
+        assert_eq!(p2.screen().contents(), "r0\nr1\nr2\nr3\nr4");
+    }
+
+    #[test]
+    fn vs16_emoji_keeps_cursor_aligned_and_split_bsu_coalesces_frames() {
+        let mut parser = vt100::Parser::new(3, 30, 0);
+        let mut inline = InlineScrollback::default();
+        inline.process(&mut parser, "⚠️ok".as_bytes());
+        // `⚠️` occupies col 0 with a blank continuation at col 1, so `ok` starts
+        // at col 2 matching modern terminals and `agy`.
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "⚠️");
+        assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), " ");
+        assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "o");
+        assert_eq!(parser.screen().cell(0, 3).unwrap().contents(), "k");
+
+        // Synchronized output marker split across two PTY reads.
+        let (mut session, feed) = TerminalSession::queued(40, 6);
+        feed.send(TerminalEvent::Output(b"before\x1b[?20".to_vec()))
+            .unwrap();
+        assert!(session.drain());
+        assert!(session.screen().contents().contains("before"));
+
+        feed.send(TerminalEvent::Output(b"26h\x1b[2J\x1b[1;1Hhalf".to_vec()))
+            .unwrap();
+        assert!(!session.drain());
+        assert!(session.screen().contents().contains("before"));
+
+        feed.send(TerminalEvent::Output(b"-done\x1b[?2026l".to_vec()))
+            .unwrap();
+        assert!(session.drain());
+        assert!(session.screen().contents().contains("half-done"));
     }
 }

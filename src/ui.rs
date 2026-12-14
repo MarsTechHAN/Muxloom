@@ -1904,6 +1904,9 @@ fn render_vt_screen(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, s
                     continue;
                 };
                 if source.is_wide_continuation() {
+                    buffer[(area.x + col, area.y + row)]
+                        .set_symbol(" ")
+                        .set_style(vt_style(source));
                     continue;
                 }
                 let style = vt_style(source);
@@ -1920,7 +1923,17 @@ fn render_vt_screen(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, s
                 let symbol = if contents.is_empty() || clipped {
                     " "
                 } else {
-                    let chosen = cell_symbol(&contents, source.is_wide());
+                    // When vt100 (unicode-width 0.1) placed a width-2 emoji or
+                    // VS16 sequence (e.g. ⚠️, ⚙️, ✨) into a 1-cell slot and
+                    // left the next cell blank, allow room=2 so the full glyph
+                    // renders cleanly across both cells instead of being
+                    // stripped or replaced by a dot.
+                    let can_span_next = !source.is_wide() && col + 1 < area.width && next_blank;
+                    let chosen = cell_symbol(
+                        &contents,
+                        source.is_wide()
+                            || (can_span_next && UnicodeWidthStr::width(contents.as_str()) == 2),
+                    );
                     let measured = UnicodeWidthStr::width(chosen);
                     if measured == 0 {
                         // A width-0 glyph advances the outer terminal cursor by
@@ -1928,16 +1941,7 @@ fn render_vt_screen(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, s
                         // following cell on the row left by 1 column.
                         " "
                     } else if measured > 1 && !source.is_wide() {
-                        // vt100 (unicode-width 0.1) gave this glyph 1 column
-                        // while ratatui (unicode-width 0.2) measures 2 columns
-                        // (e.g. ✨, ⚡, ✅). Span both cells only when the next
-                        // cell is blank; otherwise never eat the next glyph or
-                        // overwrite the right border.
-                        if col + 1 < area.width && next_blank {
-                            chosen
-                        } else {
-                            "·"
-                        }
+                        if can_span_next { chosen } else { "·" }
                     } else {
                         chosen
                     }
@@ -8074,6 +8078,21 @@ mod tests {
         // swallowed by a width-2 glyph inside a width-1 vt100 cell.
         let row1: String = (0..8).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
         assert!(row1.contains('x'), "x was swallowed on row 1: {row1:?}");
+
+        // A VS16 emoji (`⚠️`) followed by a blank continuation cell renders as
+        // the full width-2 emoji rather than stripping VS16 or turning into `·`.
+        let mut p2 = vt100::Parser::new(2, 10, 0);
+        let mut inline = crate::terminal_session::InlineScrollback::default();
+        inline.process(&mut p2, "⚠️ok".as_bytes());
+        let backend2 = TestBackend::new(10, 2);
+        let mut term2 = Terminal::new(backend2).unwrap();
+        term2
+            .draw(|frame| render_vt_screen(frame, p2.screen(), frame.area(), false))
+            .unwrap();
+        let buf2 = term2.backend().buffer();
+        assert_eq!(buf2[(0, 0)].symbol(), "⚠️");
+        assert_eq!(buf2[(2, 0)].symbol(), "o");
+        assert_eq!(buf2[(3, 0)].symbol(), "k");
     }
 
     #[test]
