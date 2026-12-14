@@ -41,10 +41,36 @@ pub const DEFAULT_PROFILE: &str = "default";
 
 /// Where Agy keeps an account and its conversations, under a home.
 const AGY_DATA: &str = "antigravity-cli";
-/// The file a signed-in Agy keeps its credentials in.
+/// The legacy file a signed-in Agy keeps its credentials in; newer unified
+/// logins write `antigravity-oauth-token-unified`.
+#[cfg(test)]
 const AGY_TOKEN: &str = "antigravity-oauth-token";
 /// The file naming the profile new sessions start in.
 const ACTIVE_FILE: &str = ".active";
+
+/// Whether an Agy account is signed in under `home`.
+///
+/// Older Agy logins write `antigravity-oauth-token`, newer unified OAuth
+/// logins write `antigravity-oauth-token-unified`, and standalone builds may
+/// use `jetski-standalone-oauth-token*`. Companion empty marker files such as
+/// `antigravity-oauth-token-unified-session` do not count as signed in.
+fn is_signed_in(home: &Path) -> bool {
+    let data = home.join(".gemini").join(AGY_DATA);
+    let Ok(entries) = fs::read_dir(&data) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        if !name.contains("-oauth-token") || name.ends_with("-session") {
+            return false;
+        }
+        entry
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
+}
 
 /// One profile, as a machine reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,11 +210,7 @@ impl ProfileStore {
             .map(|name| {
                 let home = self.home_path(name.as_deref());
                 ProfileInfo {
-                    signed_in: home
-                        .join(".gemini")
-                        .join(AGY_DATA)
-                        .join(AGY_TOKEN)
-                        .is_file(),
+                    signed_in: is_signed_in(&home),
                     active: active == name,
                     name: display(name.as_deref()).to_string(),
                 }
@@ -634,6 +656,34 @@ mod tests {
         assert_eq!(normalize(Some("default")), None);
         assert_eq!(normalize(Some(" ")), None);
         assert_eq!(normalize(Some("work")).as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn signed_in_recognises_legacy_and_unified_tokens_and_ignores_session_markers() {
+        let base = scratch("tokens");
+        let data = base.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&data).unwrap();
+        assert!(!is_signed_in(&base));
+
+        // Empty session marker alone is not a sign-in.
+        fs::write(data.join("antigravity-oauth-token-unified-session"), "").unwrap();
+        assert!(!is_signed_in(&base));
+
+        // Non-empty unified token counts as signed in.
+        fs::write(data.join("antigravity-oauth-token-unified"), "token-bytes").unwrap();
+        assert!(is_signed_in(&base));
+
+        // Removing the unified token leaves only the session marker -> not signed in.
+        fs::remove_file(data.join("antigravity-oauth-token-unified")).unwrap();
+        assert!(!is_signed_in(&base));
+
+        // Legacy token still counts, unless empty.
+        fs::write(data.join(AGY_TOKEN), "").unwrap();
+        assert!(!is_signed_in(&base));
+        fs::write(data.join(AGY_TOKEN), "legacy-token").unwrap();
+        assert!(is_signed_in(&base));
+
+        fs::remove_dir_all(base).unwrap();
     }
 
     // Profiles are made of symbolic links, which only unix offers here.
