@@ -14,12 +14,12 @@
 //! [`opencode_query`].
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -213,12 +213,19 @@ pub fn reread(kind: AgentKind, path: &Path, id: &str) -> Option<NativeThread> {
         };
         let index = agy_history_index(&root.join("history.jsonl"));
         let entry = index.get(id);
+        let fallback_entry = entry.is_none().then(|| AgyHistoryEntry {
+            cwd: agy_db_workspace(&root, id).unwrap_or_default(),
+            started_at: 0,
+            updated_at: 0,
+            first_message: None,
+            last_message: None,
+        });
         let file_updated = last_written(path).unwrap_or(0);
         let updated_at = file_updated.max(entry.map(|entry| entry.updated_at).unwrap_or(0));
         if updated_at == 0 && entry.is_none() {
             return None;
         }
-        return agy_thread_with_entry(path, id, updated_at, entry);
+        return agy_thread_with_entry(path, id, updated_at, entry.or(fallback_entry.as_ref()));
     }
     let updated_at = last_written(path)?;
     match kind {
@@ -1075,7 +1082,9 @@ fn agy_threads(root: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
     let index = agy_history_index(&root.join("history.jsonl"));
     let brain = root.join("brain");
     let mut candidates = Vec::new();
+    let mut seen_ids = HashSet::new();
     for (id, entry) in index {
+        seen_ids.insert(id.clone());
         if !same_cwd(&entry.cwd, &cwd) {
             continue;
         }
@@ -1091,6 +1100,51 @@ fn agy_threads(root: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
         }
         candidates.push((id, path, updated_at, entry));
     }
+    // Conversations started via `agy --prompt-interactive` (every subagent
+    // launched with `initial_prompt`) are not written to `history.jsonl` until
+    // a human types interactively. Scan `brain/<id>` for transcripts absent
+    // from `history.jsonl` and recover their workspace from
+    // `conversations/<id>.db`.
+    if let Ok(entries) = fs::read_dir(&brain) {
+        let mut unindexed: Vec<(String, PathBuf, u64)> = Vec::new();
+        for dir in entries.flatten() {
+            let Ok(id) = dir.file_name().into_string() else {
+                continue;
+            };
+            if seen_ids.contains(&id) {
+                continue;
+            }
+            let path = dir
+                .path()
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            let Some(file_updated) = last_written(&path) else {
+                continue;
+            };
+            if file_updated < since {
+                continue;
+            }
+            unindexed.push((id, path, file_updated));
+        }
+        unindexed.sort_by_key(|(_, _, updated_at)| Reverse(*updated_at));
+        for (id, path, updated_at) in unindexed.into_iter().take(MAX_SCANNED * 2) {
+            let Some(ws) = agy_db_workspace(root, &id) else {
+                continue;
+            };
+            if !same_cwd(&ws, &cwd) {
+                continue;
+            }
+            let entry = AgyHistoryEntry {
+                cwd: ws,
+                started_at: 0,
+                updated_at,
+                first_message: None,
+                last_message: None,
+            };
+            candidates.push((id, path, updated_at, entry));
+        }
+    }
     candidates.sort_by_key(|(_, _, updated_at, _)| Reverse(*updated_at));
     candidates.truncate(MAX_SCANNED);
     candidates
@@ -1099,6 +1153,126 @@ fn agy_threads(root: &Path, cwd: &str, since: u64) -> Vec<NativeThread> {
             agy_thread_with_entry(&path, &id, updated_at, Some(&entry))
         })
         .collect()
+}
+
+/// Extract the workspace path for an Agy conversation from its SQLite
+/// `conversations/<id>.db` (or `.db-wal`) protobuf `trajectory_metadata_blob`
+/// without loading multi-hundred-MB DBs: Agy writes `<id>:` followed by a
+/// varint-prefixed `file://<workspace>` within the first ~512 KB.
+fn agy_db_workspace(root: &Path, id: &str) -> Option<String> {
+    type AgyWorkspaceCache = HashMap<PathBuf, (u64, u64, Option<String>)>;
+    const WINDOW: usize = 512 * 1024;
+    static CACHE: OnceLock<Mutex<AgyWorkspaceCache>> = OnceLock::new();
+
+    let db = root.join("conversations").join(format!("{id}.db"));
+    let meta = fs::metadata(&db).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let size = meta.len();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_mtime, cached_size, cached_ws)) = guard.get(&db)
+        && *cached_mtime == mtime
+        && *cached_size == size
+    {
+        return cached_ws.clone();
+    }
+
+    let read_window = |path: &Path, from_end: bool| -> Option<Vec<u8>> {
+        let mut file = File::open(path).ok()?;
+        let len = file.metadata().ok()?.len() as usize;
+        let to_read = len.min(WINDOW);
+        if from_end && len > WINDOW {
+            file.seek(SeekFrom::Start((len - WINDOW) as u64)).ok()?;
+        }
+        let mut buf = vec![0u8; to_read];
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
+    };
+
+    let wal = root.join("conversations").join(format!("{id}.db-wal"));
+    let found = read_window(&db, false)
+        .and_then(|buf| parse_agy_db_workspace(&buf, id))
+        .or_else(|| read_window(&wal, true).and_then(|buf| parse_agy_db_workspace(&buf, id)))
+        .or_else(|| {
+            (size as usize > WINDOW)
+                .then(|| read_window(&db, true))
+                .flatten()
+                .and_then(|buf| parse_agy_db_workspace(&buf, id))
+        })
+        .map(|ws| normalize_path(&ws));
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 2048 {
+            guard.clear();
+        }
+        guard.insert(db, (mtime, size, found.clone()));
+    }
+    found
+}
+
+fn parse_agy_db_workspace(bytes: &[u8], id: &str) -> Option<String> {
+    let mut needle = Vec::with_capacity(id.len() + 1);
+    needle.extend_from_slice(id.as_bytes());
+    needle.push(b':');
+    let mut found = None;
+    let mut start = 0;
+    while start + needle.len() < bytes.len() {
+        let Some(rel) = bytes[start..]
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+        else {
+            break;
+        };
+        let pos = start + rel;
+        start = pos + 1;
+        let mut i = pos + needle.len();
+        let mut len: usize = 0;
+        let mut shift = 0u32;
+        while i < bytes.len() && shift <= 28 {
+            let b = bytes[i];
+            i += 1;
+            len |= usize::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        if (8..=512).contains(&len)
+            && i + len <= bytes.len()
+            && let Some(raw) = bytes[i..i + len].strip_prefix(b"file://")
+            && let Ok(text) = std::str::from_utf8(raw)
+            && !text.contains("/.gemini/antigravity-cli/")
+        {
+            found = Some(percent_decode_path(text));
+        }
+    }
+    found
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
 struct AgyHistoryEntry {
@@ -1174,11 +1348,12 @@ fn agy_thread_with_entry(
     let mut last_message = None;
     if let Some(head) = head.as_deref() {
         for value in head.lines().filter_map(parse_line) {
-            if started_at == 0
-                && let Some(ts) = value
-                    .get("created_at")
-                    .and_then(Value::as_str)
-                    .and_then(parse_timestamp)
+            if let Some(ts) = value
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp)
+                && ts > 0
+                && (started_at == 0 || ts < started_at)
             {
                 started_at = ts;
             }
@@ -1224,10 +1399,20 @@ fn agy_thread_with_entry(
 }
 
 fn agy_user_text(value: &Value) -> Option<&str> {
-    (value.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT")
+    let raw = (value.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT")
         && value.get("type").and_then(Value::as_str) == Some("USER_INPUT"))
     .then(|| value.get("content").and_then(Value::as_str))
-    .flatten()
+    .flatten()?;
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("<USER_REQUEST>")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let stripped = stripped
+        .strip_suffix("</USER_REQUEST>")
+        .map(str::trim_end)
+        .unwrap_or(stripped);
+    Some(stripped)
 }
 
 fn agy_assistant_text(value: &Value) -> Option<&str> {
@@ -3060,6 +3245,55 @@ mod tests {
             threads[0].last_message.as_deref(),
             Some("Added Agy support.")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_threads_discovers_prompt_interactive_subagents_and_strips_user_request_wrapper() {
+        let root = std::env::temp_dir().join(format!(
+            "muxloom-agy-subagent-threads-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cid = "91df6072-291a-438e-a570-a9223fe230ac";
+        let logs = root
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(root.join("conversations")).unwrap();
+
+        // Simulate `conversations/<cid>.db` containing `<cid>:<varint>file:///work/lean4kernel`
+        // with NO entry in `history.jsonl` (just like `agy --prompt-interactive` subagents).
+        let uri = b"file:///work/lean4kernel";
+        let mut db_bytes = Vec::new();
+        db_bytes.extend_from_slice(b"SQLite format 3\0padding...");
+        db_bytes.extend_from_slice(cid.as_bytes());
+        db_bytes.push(b':');
+        db_bytes.push(uri.len() as u8);
+        db_bytes.extend_from_slice(uri);
+        db_bytes.extend_from_slice(b"default-cli-project");
+        fs::write(
+            root.join("conversations").join(format!("{cid}.db")),
+            db_bytes,
+        )
+        .unwrap();
+        fs::write(
+            logs.join("transcript.jsonl"),
+            "{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-12T12:58:45Z\",\"content\":\"<USER_REQUEST>\\nYou are the Track 1 AxLean agent\\n</USER_REQUEST>\"}\n\
+             {\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-12T12:59:00Z\",\"content\":\"Done.\"}\n",
+        )
+        .unwrap();
+
+        let threads = agy_threads(&root, "/work/lean4kernel", 1);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, cid);
+        assert_eq!(
+            threads[0].first_message.as_deref(),
+            Some("You are the Track 1 AxLean agent")
+        );
+        assert_eq!(threads[0].last_message.as_deref(), Some("Done."));
         let _ = fs::remove_dir_all(&root);
     }
 
