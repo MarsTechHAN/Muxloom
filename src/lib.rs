@@ -34,4 +34,6 @@ pub mod terminal_session;
 pub mod ui;
 #[cfg(feature = "controller")]
 pub mod update;
+#[cfg(feature = "controller")]
+pub mod web;
 pub mod worker;

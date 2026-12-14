@@ -132,6 +132,31 @@ fn real_main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Web => {
+            if let Some(log_path) = &options.debug_log {
+                debug::init(log_path)?;
+            }
+            let state_path = default_state_path();
+            migrate_legacy_file(&legacy_state_path(), &state_path)?;
+            muxloom::web::server::serve_cli(muxloom::web::server::WebServeOptions {
+                bind: options.web_bind.unwrap_or_default(),
+                password: options.web_password,
+                rotate_key: options.web_rotate_key,
+                ephemeral: options.web_ephemeral,
+                no_qr: options.web_no_qr,
+                daemon: options.web_daemon,
+                config_path: options.config_path,
+                state_path,
+            })
+        }
+        Command::WebStatus => {
+            let state_path = default_state_path();
+            muxloom::web::server::status_cli(&options.config_path, &state_path, options.web_no_qr)
+        }
+        Command::WebStop => {
+            let state_path = default_state_path();
+            muxloom::web::server::stop_cli(&state_path)
+        }
         Command::Run => {
             if !options.config_explicit {
                 migrate_legacy_file(&legacy_config_path(), &options.config_path)?;
@@ -779,6 +804,10 @@ enum Command {
     Mcp,
     /// `board clear`: empty one machine's talk board.
     BoardClear,
+    /// `web`: encrypted mobile-first web UI over IPv6 HTTP.
+    Web,
+    WebStatus,
+    WebStop,
     Help,
     Version,
 }
@@ -797,6 +826,12 @@ struct CliOptions {
     machine: Option<String>,
     /// `--phone`: force single-window phone mode and on-screen control buttons.
     phone: bool,
+    web_bind: Option<String>,
+    web_password: Option<String>,
+    web_rotate_key: bool,
+    web_ephemeral: bool,
+    web_no_qr: bool,
+    web_daemon: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<CliOptions> {
@@ -807,12 +842,63 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     let mut update_channel = None;
     let mut machine = None;
     let mut phone = false;
+    let mut web_bind = None;
+    let mut web_password = None;
+    let mut web_rotate_key = false;
+    let mut web_ephemeral = false;
+    let mut web_no_qr = false;
+    let mut web_daemon = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "init" => command = Command::Init,
             "update" => command = Command::Update,
             "mcp" => command = Command::Mcp,
+            "web" => {
+                command = Command::Web;
+                if let Some(sub) = args.get(index + 1).map(String::as_str) {
+                    match sub {
+                        "status" => {
+                            command = Command::WebStatus;
+                            index += 1;
+                        }
+                        "stop" => {
+                            command = Command::WebStop;
+                            index += 1;
+                        }
+                        "start" => {
+                            index += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "--bind" => {
+                index += 1;
+                let Some(addr) = args.get(index) else {
+                    bail!("--bind requires an address (e.g. [::]:8765)");
+                };
+                web_bind = Some(addr.clone());
+            }
+            "--port" => {
+                index += 1;
+                let Some(port) = args.get(index) else {
+                    bail!("--port requires a port number");
+                };
+                let parsed: u16 = port.parse().context("--port must be a valid TCP port")?;
+                web_bind = Some(format!("[::]:{parsed}"));
+            }
+            "--password" => {
+                index += 1;
+                let Some(pw) = args.get(index) else {
+                    bail!("--password requires a value");
+                };
+                web_password = Some(pw.clone());
+            }
+            "--daemon" | "-d" => web_daemon = true,
+            "--rotate-key" => web_rotate_key = true,
+            "--ephemeral" => web_ephemeral = true,
+            "--no-qr" => web_no_qr = true,
             "board" => {
                 index += 1;
                 match args.get(index).map(String::as_str) {
@@ -859,6 +945,19 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     if machine.is_some() && command != Command::BoardClear {
         bail!("--machine only applies to `muxloom board clear`");
     }
+    let has_web_only = web_bind.is_some()
+        || web_password.is_some()
+        || web_rotate_key
+        || web_ephemeral
+        || web_daemon;
+    if has_web_only && command != Command::Web {
+        bail!(
+            "--bind, --port, --password, --daemon, --rotate-key, and --ephemeral only apply to `muxloom web`"
+        );
+    }
+    if web_no_qr && !matches!(command, Command::Web | Command::WebStatus) {
+        bail!("--no-qr only applies to `muxloom web`");
+    }
     Ok(CliOptions {
         command,
         config_path,
@@ -867,6 +966,12 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
         update_channel,
         machine,
         phone,
+        web_bind,
+        web_password,
+        web_rotate_key,
+        web_ephemeral,
+        web_no_qr,
+        web_daemon,
     })
 }
 
@@ -991,7 +1096,7 @@ fn parse_terminal_probe_reply(raw: &[u8]) -> (Option<String>, Option<String>) {
 
 fn print_help() {
     println!(
-        "muxloom {}\n\nUSAGE:\n    muxloom [--config PATH] [--phone] [--debug | --debug-log PATH]\n    muxloom init [--config PATH]\n    muxloom update [--nightly | --stable]\n    muxloom mcp [--config PATH]\n    muxloom board clear [--machine ID]\n\nOPTIONS:\n    -h, --help           Show this help\n    -V, --version        Show version\n        --config PATH    Use a custom TOML config\n        --phone          Force single-window phone mode with on-screen buttons\n        --nightly        Update from the rolling nightly build, and stay on it\n        --stable         Update from the tagged releases, and stay on them\n        --machine ID     Which machine `board clear` empties (default: this one)\n        --debug          Write detailed diagnostics to the state directory\n        --debug-log PATH Write diagnostics to a custom file\n\nCOMMANDS:\n    init                 Write an example config file\n    update               Download and install the newest build, if newer\n    mcp                  Serve muxloom's control surface over MCP stdio\n    board clear          Empty one machine's talk board, keeping replication marks\n",
+        "muxloom {}\n\nUSAGE:\n    muxloom [--config PATH] [--phone] [--debug | --debug-log PATH]\n    muxloom web [--bind ADDR | --port PORT] [--password PW] [--daemon] [--rotate-key] [--no-qr]\n    muxloom web status [--no-qr]\n    muxloom web stop\n    muxloom init [--config PATH]\n    muxloom update [--nightly | --stable]\n    muxloom mcp [--config PATH]\n    muxloom board clear [--machine ID]\n\nOPTIONS:\n    -h, --help           Show this help\n    -V, --version        Show version\n        --config PATH    Use a custom TOML config\n        --phone          Force single-window phone mode with on-screen buttons\n        --bind ADDR      Address for `muxloom web` (default: [::]:8765)\n        --port PORT      IPv6 port shorthand for `muxloom web` ([::]:PORT)\n        --password PW    Derive E2E web key from password via PBKDF2-HMAC-SHA256\n    -d, --daemon         Run `muxloom web` detached in the background\n        --rotate-key     Mint a fresh 256-bit E2E web access key\n        --ephemeral      Use an in-memory web key (not persisted to disk)\n        --no-qr          Do not print the terminal QR code\n        --nightly        Update from the rolling nightly build, and stay on it\n        --stable         Update from the tagged releases, and stay on them\n        --machine ID     Which machine `board clear` empties (default: this one)\n        --debug          Write detailed diagnostics to the state directory\n        --debug-log PATH Write diagnostics to a custom file\n\nCOMMANDS:\n    web                  Serve encrypted mobile-first Web UI over IPv6 HTTP\n    init                 Write an example config file\n    update               Download and install the newest build, if newer\n    mcp                  Serve muxloom's control surface over MCP stdio\n    board clear          Empty one machine's talk board, keeping replication marks\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -1091,5 +1196,26 @@ mod tests {
         assert!(parse(&["board", "burn"]).is_err());
         assert!(parse(&["--machine", "soil"]).is_err());
         assert!(parse(&["board", "clear", "--machine"]).is_err());
+    }
+
+    #[test]
+    fn web_cli_parses_subcommands_and_flags() {
+        let bare = parse(&["web"]).unwrap();
+        assert_eq!(bare.command, Command::Web);
+        assert_eq!(bare.web_bind, None);
+        assert!(!bare.web_daemon);
+
+        let port = parse(&["web", "--port", "9000", "-d", "--password", "s3cr3t"]).unwrap();
+        assert_eq!(port.command, Command::Web);
+        assert_eq!(port.web_bind.as_deref(), Some("[::]:9000"));
+        assert!(port.web_daemon);
+        assert_eq!(port.web_password.as_deref(), Some("s3cr3t"));
+
+        assert_eq!(
+            parse(&["web", "status", "--no-qr"]).unwrap().command,
+            Command::WebStatus
+        );
+        assert_eq!(parse(&["web", "stop"]).unwrap().command, Command::WebStop);
+        assert!(parse(&["--port", "9000"]).is_err());
     }
 }

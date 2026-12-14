@@ -57,6 +57,8 @@ pub struct Config {
     pub backup: BackupConfig,
     /// What an MCP adapter may do on this machine (see [`McpConfig`]).
     pub mcp: McpConfig,
+    /// Encrypted mobile-first web server settings (`muxloom web`).
+    pub web: WebConfig,
 }
 
 impl Default for Config {
@@ -81,6 +83,26 @@ impl Default for Config {
             hosts: BTreeMap::new(),
             backup: BackupConfig::default(),
             mcp: McpConfig::default(),
+            web: WebConfig::default(),
+        }
+    }
+}
+
+/// Settings for `muxloom web`, the encrypted mobile-first HTTP/IPv6 web UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Socket address to listen on (defaults to dual-stack IPv6 `[::]:8765`).
+    pub bind: String,
+    /// Optional password for PBKDF2-derived E2E key login (empty = random key).
+    pub password: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            bind: "[::]:8765".into(),
+            password: String::new(),
         }
     }
 }
@@ -758,6 +780,12 @@ sync_files = []
 
 # [hosts.gpu-box.claude]
 # command = "/opt/claude/bin/claude"
+
+# Encrypted mobile-first web server (`muxloom web`), serving over IPv6 HTTP
+# with application-layer ChaCha20-Poly1305 encryption.
+# [web]
+# bind = "[::]:8765"
+# password = ""
 # args = ["--dangerously-skip-permissions"]
 "#;
 

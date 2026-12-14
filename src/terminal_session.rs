@@ -727,6 +727,10 @@ impl TerminalSession {
         self.write(&bytes)
     }
 
+    pub fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
+        self.write(bytes)
+    }
+
     pub fn write_mouse(&mut self, event: MouseEvent, column: u16, row: u16) -> Result<bool> {
         let screen = self.parser.screen();
         let Some(bytes) = mouse_report(
