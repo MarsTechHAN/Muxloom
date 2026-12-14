@@ -956,6 +956,8 @@ fn probe_terminal_identity() -> muxloom::app::TerminalProbe {
     }
 }
 
+// Only the unix probe reads a terminal reply; Windows asks nothing.
+#[cfg(unix)]
 fn has_da1_sentinel(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
     if let Some(start) = text.find("\x1b[?") {
@@ -964,6 +966,8 @@ fn has_da1_sentinel(raw: &[u8]) -> bool {
     false
 }
 
+// Only the unix probe reads a terminal reply; Windows asks nothing.
+#[cfg(unix)]
 fn parse_terminal_probe_reply(raw: &[u8]) -> (Option<String>, Option<String>) {
     let text = String::from_utf8_lossy(raw);
     let xtversion = text.find("\x1bP>|").and_then(|start| {
