@@ -556,6 +556,8 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    // Profiles are made of symbolic links, which only unix offers here.
+    #[cfg(unix)]
     fn scratch(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "muxloom-profiles-{label}-{}-{}",
@@ -569,6 +571,8 @@ mod tests {
         root
     }
 
+    // Profiles are made of symbolic links, which only unix offers here.
+    #[cfg(unix)]
     fn store(label: &str) -> (PathBuf, ProfileStore) {
         let base = scratch(label);
         let home = base.join("home");
@@ -590,6 +594,8 @@ mod tests {
         (base, store)
     }
 
+    // Profiles are made of symbolic links, which only unix offers here.
+    #[cfg(unix)]
     fn write_conversation(home: &Path, id: &str, body: &str) {
         let data = home.join(".gemini/antigravity-cli");
         fs::create_dir_all(data.join("conversations")).unwrap();
@@ -630,6 +636,8 @@ mod tests {
         assert_eq!(normalize(Some("work")).as_deref(), Some("work"));
     }
 
+    // Profiles are made of symbolic links, which only unix offers here.
+    #[cfg(unix)]
     #[test]
     fn a_new_profile_mirrors_the_home_but_keeps_its_own_account() {
         let (base, store) = store("mirror");
@@ -689,6 +697,8 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    // Profiles are made of symbolic links, which only unix offers here.
+    #[cfg(unix)]
     #[test]
     fn a_conversation_follows_its_newest_copy() {
         let (base, store) = store("bring");

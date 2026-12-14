@@ -1801,14 +1801,19 @@ mod tests {
     #[test]
     fn trust_directory_records_agy_trusted_workspace_idempotently() {
         let home = scratch("agy-trust");
-        let dir = Path::new("/work/project");
+        // Absolute on every platform: `/work/project` is not one on Windows.
+        let project = home.join("work").join("project");
+        let dir = project.as_path();
         let written = trust_directory(&home, AgentKind::Agy, dir).unwrap();
         assert_eq!(written.len(), 1);
         let settings_path = home.join(".gemini/antigravity-cli/settings.json");
         assert_eq!(written[0], settings_path);
         let root: Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
-        assert_eq!(root["trustedWorkspaces"], json!(["/work/project"]));
+        assert_eq!(
+            root["trustedWorkspaces"],
+            json!([project.to_string_lossy()])
+        );
         assert!(
             trust_directory(&home, AgentKind::Agy, dir)
                 .unwrap()
