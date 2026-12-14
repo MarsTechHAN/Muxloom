@@ -4441,26 +4441,74 @@ fn is_agy_rule(line: &str) -> bool {
     leading >= RULE_MIN_LEN && trimmed.ends_with('─')
 }
 
-fn agy_has_idle_composer(rows: &[&str]) -> bool {
-    let Some(last) = rows.last() else {
+fn agy_is_task_strip(top_rule: &str, band: &[&str], footer: &[&str]) -> bool {
+    if band.is_empty() || band.len() > 8 {
         return false;
-    };
-    if !last
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("? for shortcuts")
-    {
+    }
+    top_rule.contains("ctx ")
+        || footer
+            .iter()
+            .any(|line| line.contains("task(s)") || line.contains("/tasks"))
+        || band.iter().any(|line| {
+            let trimmed = line.trim_end();
+            line.contains("● [")
+                || trimmed.ends_with(" running")
+                || trimmed.ends_with(" done")
+                || trimmed.ends_with(" failed")
+        })
+}
+
+/// Locate the `(top_rule, bottom_rule)` row indices of `agy`'s composer box
+/// inside `tail`, skipping an optional background-task strip drawn between the
+/// composer's `ctx XX%` bottom rule and a third rule above the footer.
+fn agy_composer_bounds(tail: &[&str]) -> Option<(usize, usize)> {
+    let rules: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| is_agy_rule(line).then_some(index))
+        .collect();
+    let &r_last = rules.last()?;
+    if tail.len() - r_last - 1 > CLAUDE_FOOTER_LINES {
+        return None;
+    }
+    let footer = &tail[r_last + 1..];
+    if rules.len() >= 3 {
+        let r_prev = rules[rules.len() - 2];
+        let r_top = rules[rules.len() - 3];
+        let band = &tail[r_prev + 1..r_last];
+        if agy_is_task_strip(tail[r_prev], band, footer) {
+            let box_len = r_prev.saturating_sub(r_top + 1);
+            if box_len > 0 && box_len <= CLAUDE_BOX_LINES {
+                return Some((r_top, r_prev));
+            }
+        }
+    }
+    if rules.len() >= 2 {
+        let r_top = rules[rules.len() - 2];
+        let box_len = r_last.saturating_sub(r_top + 1);
+        if box_len > 0 && box_len <= CLAUDE_BOX_LINES {
+            return Some((r_top, r_last));
+        }
+    }
+    None
+}
+
+/// Whether `agy` is showing its normal composer box with either the idle
+/// (`? for shortcuts`) or active-turn (`esc to cancel`) footer below it.
+/// Modal permission and `ask_question` dialogs replace the composer box and
+/// footer, so an active composer guarantees anything above its top rule is
+/// transcript rather than an open dialog.
+fn agy_has_active_composer(rows: &[&str]) -> bool {
+    let footer_tail = &rows[rows.len().saturating_sub(4)..];
+    let has_known_footer = footer_tail.iter().any(|line| {
+        let lower = line.trim_start().to_ascii_lowercase();
+        lower.starts_with("? for shortcuts") || lower.starts_with("esc to cancel")
+    });
+    if !has_known_footer {
         return false;
     }
     let tail = &rows[rows.len().saturating_sub(COMPOSER_TAIL_LINES)..];
-    if let Some(bottom) = tail.iter().rposition(|line| is_agy_rule(line))
-        && tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
-        && let Some(top) = tail[..bottom].iter().rposition(|line| is_agy_rule(line))
-    {
-        let box_len = bottom.saturating_sub(top + 1);
-        return box_len > 0 && box_len <= CLAUDE_BOX_LINES;
-    }
-    false
+    agy_composer_bounds(tail).is_some()
 }
 
 fn is_braille_spinner_line(line: &str) -> bool {
@@ -4503,12 +4551,7 @@ fn agy_footer_state(screen: &str) -> AgyFooter {
         return AgyFooter::Working;
     }
     let composer_tail = &rows[rows.len().saturating_sub(COMPOSER_TAIL_LINES)..];
-    if let Some(bottom) = composer_tail.iter().rposition(|line| is_agy_rule(line))
-        && composer_tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
-        && let Some(top) = composer_tail[..bottom]
-            .iter()
-            .rposition(|line| is_agy_rule(line))
-    {
+    if let Some((top, _)) = agy_composer_bounds(composer_tail) {
         let above_start = top.saturating_sub(2);
         if composer_tail[above_start..top]
             .iter()
@@ -4568,11 +4611,25 @@ fn agy_checkbox_option_line(line: &str) -> bool {
     value.starts_with("[ ]") || value.starts_with("[x]") || value.starts_with("[X]")
 }
 
+fn agy_numbered_option_number(line: &str) -> Option<u32> {
+    let value = line
+        .trim_start()
+        .trim_start_matches(['❯', '›', '>', '▸', '▶'])
+        .trim_start();
+    let digits = value.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 && matches!(value.chars().nth(digits), Some('.') | Some(')') | Some(':')) {
+        value[..digits].parse().ok()
+    } else {
+        None
+    }
+}
+
 fn agy_explicit_prompt_line(line: &str) -> bool {
     let trimmed = line.trim();
-    const HEADERS: [&str; 5] = [
+    const HEADERS: [&str; 6] = [
         "Grant requested permission?",
         "Run this command?",
+        "Allow access to this file?",
         "Do you want to proceed?",
         "Confirm banked quota reset?",
         "Discard changes?",
@@ -4586,7 +4643,8 @@ fn agy_explicit_prompt_line(line: &str) -> bool {
 
 fn agy_permission_option_line(line: &str) -> bool {
     let trimmed = line.trim();
-    const OPTIONS: [&str; 8] = [
+    const OPTIONS: [&str; 9] = [
+        "Yes, run command",
         "Yes, allow access",
         "Yes, allow tool call",
         "Yes, accept this change",
@@ -4601,7 +4659,7 @@ fn agy_permission_option_line(line: &str) -> bool {
 
 fn agy_dialog_question(screen: &str) -> (bool, Option<String>) {
     let rows = non_empty_tail_rows(screen);
-    if rows.is_empty() || agy_has_idle_composer(&rows) {
+    if rows.is_empty() || agy_has_active_composer(&rows) {
         return (false, None);
     }
     let tail = &rows[rows.len().saturating_sub(DIALOG_TAIL_LINES)..];
@@ -4626,8 +4684,24 @@ fn agy_dialog_question(screen: &str) -> (bool, Option<String>) {
             .filter(|line| agy_numbered_option_line(line))
             .count();
         if option_count >= 2 {
-            let depth = option_depth(tail[marked]);
-            let question = tail[..marked]
+            // Prefer an explicit prompt header above the selected option so
+            // wrapped column-0 lines inside long options never mask the prompt.
+            if let Some(header) = tail[..marked]
+                .iter()
+                .rev()
+                .find(|line| agy_explicit_prompt_line(line))
+                && let Some(prose) = dialog_prose(header)
+            {
+                return (true, Some(prose));
+            }
+            // Otherwise walk above option `1.` of this block so wrapped option
+            // lines between `1.` and `marked` are skipped cleanly.
+            let block_start = tail[..=marked]
+                .iter()
+                .rposition(|line| agy_numbered_option_number(line) == Some(1))
+                .unwrap_or(marked);
+            let depth = option_depth(tail[block_start]);
+            let question = tail[..block_start]
                 .iter()
                 .rev()
                 .filter(|line| {
@@ -4813,36 +4887,31 @@ pub(crate) fn composer_text(kind: AgentKind, screen: &str) -> Option<String> {
 
 #[cfg(unix)]
 fn agy_composer_text(tail: &[&str]) -> Option<String> {
-    if let Some(bottom) = tail.iter().rposition(|line| is_agy_rule(line))
-        && tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
-        && let Some(top) = tail[..bottom].iter().rposition(|line| is_agy_rule(line))
-    {
+    if let Some((top, bottom)) = agy_composer_bounds(tail) {
         let rows = &tail[top + 1..bottom];
-        if !rows.is_empty() && rows.len() <= CLAUDE_BOX_LINES {
-            let mut draft = String::new();
-            for (index, line) in rows.iter().enumerate() {
-                let line = line.trim();
-                let line = if index == 0 {
-                    line.strip_prefix(['❯', '›', '>', '»'])
-                        .unwrap_or(line)
-                        .trim()
-                } else {
-                    line
-                };
-                if line.is_empty() {
-                    continue;
-                }
-                if !draft.is_empty() {
-                    draft.push('\n');
-                }
-                draft.push_str(line);
-            }
-            return if is_agy_placeholder(&draft) {
-                Some(String::new())
+        let mut draft = String::new();
+        for (index, line) in rows.iter().enumerate() {
+            let line = line.trim();
+            let line = if index == 0 {
+                line.strip_prefix(['❯', '›', '>', '»'])
+                    .unwrap_or(line)
+                    .trim()
             } else {
-                Some(draft)
+                line
             };
+            if line.is_empty() {
+                continue;
+            }
+            if !draft.is_empty() {
+                draft.push('\n');
+            }
+            draft.push_str(line);
         }
+        return if is_agy_placeholder(&draft) {
+            Some(String::new())
+        } else {
+            Some(draft)
+        };
     }
     let row = live_composer_signal(tail)?;
     let typed = tail[row]
@@ -4858,34 +4927,29 @@ fn agy_composer_text(tail: &[&str]) -> Option<String> {
 
 /// Read Antigravity CLI (`agy`)'s prompt box off its screen.
 fn agy_composer(tail: &[&str]) -> Composer {
-    if let Some(bottom) = tail.iter().rposition(|line| is_agy_rule(line))
-        && tail.len() - bottom - 1 <= CLAUDE_FOOTER_LINES
-        && let Some(top) = tail[..bottom].iter().rposition(|line| is_agy_rule(line))
-    {
+    if let Some((top, bottom)) = agy_composer_bounds(tail) {
         let rows = &tail[top + 1..bottom];
-        if !rows.is_empty() && rows.len() <= CLAUDE_BOX_LINES {
-            let typed: String = rows
-                .iter()
-                .enumerate()
-                .map(|(index, line)| {
-                    let line = line.trim();
-                    if index == 0 {
-                        line.strip_prefix(['❯', '›', '>', '»'])
-                            .unwrap_or(line)
-                            .trim()
-                    } else {
-                        line
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let typed = typed.trim();
-            return if is_agy_placeholder(typed) {
-                Composer::Ready
-            } else {
-                Composer::Occupied
-            };
-        }
+        let typed: String = rows
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let line = line.trim();
+                if index == 0 {
+                    line.strip_prefix(['❯', '›', '>', '»'])
+                        .unwrap_or(line)
+                        .trim()
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let typed = typed.trim();
+        return if is_agy_placeholder(typed) {
+            Composer::Ready
+        } else {
+            Composer::Occupied
+        };
     }
     let Some(row) = live_composer_signal(tail) else {
         return Composer::Absent;
@@ -9336,6 +9400,113 @@ mod tests {
         assert_eq!(
             classify_agent_status(AgentKind::Agy, &ready_activity, &idle_screen, Some(1_000)),
             (Status::Idle, None)
+        );
+    }
+
+    #[test]
+    fn agy_status_and_composer_handle_task_strip_working_prompts_and_wrapped_dialogs() {
+        let base_activity = |painting: bool, quiet_ms: u64| Activity {
+            painting,
+            spinner: false,
+            blinking: false,
+            cursor_hidden: false,
+            cursor_shown_once: true,
+            title: None,
+            quiet_ms,
+            notice: None,
+            asked: false,
+            bell_at: None,
+        };
+        let rule = "─".repeat(60);
+
+        // 1. User sent a numbered prompt (`> 1. ... / 2. ...`) while Agy is actively working:
+        //    must read as Working (never false-Waiting) with Ready composer.
+        let working_with_numbered_prompt = format!(
+            "{rule}\n> 1.\n  Research max BS=1 decode speed\n  2. Research EXL2/EXL3 lossless quant\n\n▸ Thought for 36s, 3.8k tokens\n● ExitPlanMode(Plan mode is off.)\n⣽  Working...\n└ Tip: Use /help to see all commands.\n{rule}\n>\n{rule} ctx 68% ──\nesc to cancel                     auto · Orchestrator · Gemini 4 Neon"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 8_000),
+                &working_with_numbered_prompt,
+                Some(0),
+            ),
+            (Status::Working, None)
+        );
+        assert_eq!(
+            composer(AgentKind::Agy, &working_with_numbered_prompt),
+            Some(Composer::Ready)
+        );
+
+        // 2. Idle Agy with a background task strip below the `ctx` rule:
+        //    composer must read the real empty composer box (`Ready` / `Some("")`),
+        //    not the running task line, and status stays Idle.
+        let idle_with_task_strip = format!(
+            "Waiting for background task.\n{rule}\n>\n{rule} ctx 60% ──\n> ● [09:18:35] python3 hw_lock.py wait --node primary ... running\n{rule}\n? for shortcuts           auto · Orchestrator · 1 task(s) · /tasks"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 4_000),
+                &idle_with_task_strip,
+                Some(0),
+            ),
+            (Status::Idle, None)
+        );
+        assert_eq!(
+            composer(AgentKind::Agy, &idle_with_task_strip),
+            Some(Composer::Ready)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            composer_text(AgentKind::Agy, &idle_with_task_strip).as_deref(),
+            Some("")
+        );
+
+        // 3. Working Agy with a background task strip: Working + Ready composer.
+        let working_with_task_strip = format!(
+            "⡿  Reading file...\n{rule}\n>\n{rule} ctx 62% ──\n  ● [09:33:45] grep -rn pattern /work ... running\n{rule}\nesc to cancel             auto · Orchestrator · 1 task(s) · /tasks"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 3_000),
+                &working_with_task_strip,
+                Some(0),
+            ),
+            (Status::Working, None)
+        );
+        assert_eq!(
+            composer(AgentKind::Agy, &working_with_task_strip),
+            Some(Composer::Ready)
+        );
+
+        // 4. Real captured Agy permission dialog with column-0 wrapped options and cursor on option 3.
+        let wrapped_perm_dialog = format!(
+            "Command\n{rule}\n\nRequesting permission for:\n   git -C /work/Muxloom push origin main\n\nRun this command?\n  1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that\nstart with 'git -C /work/Muxloom push origin main'\n> 3. Yes, and always allow for commands that start with 'git -C\n/work/Muxloom push origin main' (Persist to\nsettings.json)\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 2_000),
+                &wrapped_perm_dialog,
+                Some(0),
+            ),
+            (Status::Waiting, Some("Run this command?".into()))
+        );
+
+        // 5. File-access permission dialog.
+        let file_perm_dialog = format!(
+            "File Access\n{rule}\nAllow access to this file?\n> 1. Yes, allow access\n  2. No, deny access\n  ↑/↓ Navigate"
+        );
+        assert_eq!(
+            classify_agent_status(
+                AgentKind::Agy,
+                &base_activity(false, 2_000),
+                &file_perm_dialog,
+                Some(0),
+            ),
+            (Status::Waiting, Some("Allow access to this file?".into()))
         );
     }
 }
