@@ -30,8 +30,9 @@ use crate::{
     daemon_protocol::{DaemonSession, Trigger, TriggerAction},
     model::{AgentKind, FilePreview, FilePreviewKind, HistorySearchHit, LaunchRequest, Target},
     permissions::{
-        authorize, granted_powers, own_powers, owns_in_lineage, relayed_caller, relayed_own_powers,
-        relayed_powers, resumed_powers, session_env, task_root,
+        authorize, granted_powers, own_powers, owns_in_lineage, relayed_caller,
+        relayed_caller_profile, relayed_own_powers, relayed_powers, resumed_powers, session_env,
+        task_root,
     },
     relay::now_ms,
     runtime::{Runtime, ScreenRead},
@@ -637,9 +638,11 @@ fn specs(flavor: Flavor) -> Vec<ToolSpec> {
                 "profile": {
                     "type": "string",
                     "description": "agy only: the profile (home directory, hence account) to run \
-                                    in; \"default\" is the user's own. Defaults to the revived \
-                                    record's, else yours when you are agy, else the machine's \
-                                    active one. A resumed conversation is copied over.",
+                                    in; \"default\" is the user's own, and \"auto\" picks the \
+                                    signed-in profile with the most remaining quota. Defaults to \
+                                    the revived record's, else your ancestor agy session's \
+                                    resolved profile (never re-balanced for subagents), else the \
+                                    machine's active setting. A resumed conversation is copied over.",
                 },
                 "may_message": {
                     "type": "string",
@@ -3799,6 +3802,30 @@ impl ControllerControl {
             &peers,
             path_str,
         );
+        let explicit_profile = optional_str(arguments, "profile")
+            .filter(|_| kind == AgentKind::Agy)
+            .map(Into::into);
+        // Cross-machine subagent inheritance: if an Agy agent (or a child of
+        // one) launches an Agy subagent on another machine without naming a
+        // profile, preserve the caller's profile when the target machine has
+        // that same profile. Same-machine subagents with `parent` are resolved
+        // authoritatively by the local daemon's ancestor walk.
+        let profile = if explicit_profile.is_some()
+            || kind != AgentKind::Agy
+            || optional_str(arguments, "resume_id").is_some()
+        {
+            explicit_profile
+        } else if target.id != crate::model::LOCAL_TARGET_ID || parent.is_none() {
+            relayed_caller_profile(arguments).filter(|caller_profile| {
+                self.runtime
+                    .bridge_pool()
+                    .profiles(&target, crate::daemon_protocol::DaemonRequest::ListProfiles)
+                    .map(|profiles| profiles.iter().any(|p| p.name == *caller_profile))
+                    .unwrap_or(false)
+            })
+        } else {
+            None
+        };
         let request = LaunchRequest {
             target: target.clone(),
             kind,
@@ -3810,7 +3837,7 @@ impl ControllerControl {
             initial_prompt: prompt_for_child,
             parent: parent.clone(),
             powers: Some(powers),
-            profile: optional_str(arguments, "profile").map(Into::into),
+            profile,
         };
         let command = self.config.command_for(&target.id, kind).clone();
         let mut environment = self.config.environment_for(&target.id)?;
@@ -4485,8 +4512,8 @@ mod daemon_surface {
     };
     use crate::permissions::{
         Act, Lineage, act, authorize, check_may_launch, granted_powers, launch_path_within,
-        launching_session, lineage, lineage_of_answer, needs_approval, own_powers, resumed_powers,
-        session_env, stamp_own_powers, stamp_powers, travels,
+        launching_session, lineage, lineage_of_answer, needs_approval, own_powers, own_profile,
+        resumed_powers, session_env, stamp_caller_profile, stamp_own_powers, stamp_powers, travels,
     };
     use crate::{
         channel::ChannelSet,
@@ -5575,6 +5602,11 @@ mod daemon_surface {
                     let mut relayed = arguments.clone();
                     stamp_powers(&mut relayed, &granted_powers(arguments, &caller_powers)?);
                     stamp_own_powers(&mut relayed, &caller_powers);
+                    if optional_str(arguments, "profile").is_none()
+                        && let Some(profile) = own_profile()
+                    {
+                        stamp_caller_profile(&mut relayed, &profile);
+                    }
                     return self.relay(name, &relayed);
                 }
                 return self.relay(name, arguments);

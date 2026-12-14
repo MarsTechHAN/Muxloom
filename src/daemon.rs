@@ -3942,7 +3942,7 @@ mod platform {
                 writer,
                 request_id,
                 &DaemonResponse::Profiles {
-                    profiles: profile_store(state)?.list(),
+                    profiles: profile_store(state)?.list_with_usage(None, &[], true),
                 },
             ),
             DaemonRequest::CreateProfile { name } => {
@@ -4808,18 +4808,34 @@ mod platform {
             label
         };
         let parent = carried.and_then(|record| record.parent.clone()).or(parent);
-        // Which home an Agy session runs in. Asked for by name, or else the
-        // one the conversation coming back last ran in, or else its parent's
-        // when an Agy session started it, or else the machine's active one.
+        let inherited_agy_profile = ancestor_agy_profile(state, parent.as_deref());
+        // Which home an Agy session runs in. Explicit `"auto"` runs
+        // quota-aware load balancing; another explicit name uses that profile;
+        // a resumed record keeps its own; a subagent ALWAYS inherits its
+        // ancestor Agy session's resolved profile (never re-balancing away from
+        // its main agent); and a fresh top-level launch honours the machine's
+        // active setting (`auto` load-balancing or concrete active profile).
         let profile_home = if kind.parse::<AgentKind>() == Ok(AgentKind::Agy) {
             let store = profile_store(state)?;
-            let profile = match requested_profile.as_deref() {
-                Some(name) => crate::profiles::normalize(Some(name)),
-                None => match carried {
-                    Some(record) => crate::profiles::normalize(record.profile.as_deref()),
-                    None => parent_agy_profile(state, parent.as_deref())
-                        .unwrap_or_else(|| store.active()),
-                },
+            let agy_cmd = (!executable.trim().is_empty()).then_some(executable.as_str());
+            let profile = if crate::profiles::is_auto(requested_profile.as_deref()) {
+                pick_balanced_profile(state, &store, agy_cmd, &environment)
+                    .unwrap_or_else(|| store.active())
+            } else {
+                match requested_profile.as_deref() {
+                    Some(name) => crate::profiles::normalize(Some(name)),
+                    None => match carried {
+                        Some(record) => crate::profiles::normalize(record.profile.as_deref()),
+                        None => match inherited_agy_profile.clone() {
+                            Some(inherited) => inherited,
+                            None if store.active_is_auto() => {
+                                pick_balanced_profile(state, &store, agy_cmd, &environment)
+                                    .unwrap_or_else(|| store.active())
+                            }
+                            None => store.active(),
+                        },
+                    },
+                }
             };
             let home = store.prepare(profile.as_deref())?;
             // The conversation may have last been written in another
@@ -4896,6 +4912,17 @@ mod platform {
         // said, and a value the controller's config set is left to win.
         if let Some((Some(_), home)) = &profile_home {
             keeper_environment.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        }
+        let stamped_profile = profile_home
+            .as_ref()
+            .map(|(profile, _)| crate::profiles::display(profile.as_deref()).to_string())
+            .or_else(|| {
+                inherited_agy_profile
+                    .as_ref()
+                    .map(|profile| crate::profiles::display(profile.as_deref()).to_string())
+            });
+        if let Some(profile_name) = stamped_profile {
+            keeper_environment.push(("MUXLOOM_PROFILE".into(), profile_name));
         }
         keeper_environment.push(("TERM".into(), "xterm-256color".into()));
         keeper_environment.push(("COLORTERM".into(), "truecolor".into()));
@@ -5386,15 +5413,62 @@ mod platform {
         ))
     }
 
-    /// The profile of the Agy session `parent`, when it is one; `Some(None)`
-    /// for one running in the user's own home.
-    fn parent_agy_profile(state: &DaemonState, parent: Option<&str>) -> Option<Option<String>> {
-        let parent = parent?;
-        let record = daemon_session(state, parent)
-            .map(|session| session.snapshot())
-            .or_else(|_| persisted_session(state, parent).map(|session| session.snapshot()))
-            .ok()?;
-        (record.kind.parse::<AgentKind>() == Ok(AgentKind::Agy)).then_some(record.profile)
+    /// The profile of the nearest Agy ancestor of `parent`, walking up the
+    /// full parent chain (cycle-guarded); `Some(None)` for one running in the
+    /// user's own home (`default`).
+    fn ancestor_agy_profile(state: &DaemonState, parent: Option<&str>) -> Option<Option<String>> {
+        let mut current = parent.map(str::to_string);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = current {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            let record = daemon_session(state, &id)
+                .map(|session| session.snapshot())
+                .or_else(|_| persisted_session(state, &id).map(|session| session.snapshot()))
+                .ok()?;
+            if record.kind.parse::<AgentKind>() == Ok(AgentKind::Agy) {
+                return Some(record.profile);
+            }
+            current = record.parent;
+        }
+        None
+    }
+
+    /// Count currently live Agy sessions per concrete profile name (`default`
+    /// for `None`), used to break ties in quota-aware load balancing.
+    fn live_agy_profile_counts(state: &DaemonState) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        let guard = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for session in guard.values() {
+            let record = session.snapshot();
+            if !record.dead
+                && !record.archived
+                && record.kind.parse::<AgentKind>() == Ok(AgentKind::Agy)
+            {
+                let name = crate::profiles::display(record.profile.as_deref()).to_string();
+                *counts.entry(name).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Pick a concrete profile via quota-aware load balancing; returns
+    /// `Some(None)` when `default` wins, `Some(Some(name))` for a named
+    /// profile, or `None` if no signed-in profile exists.
+    fn pick_balanced_profile(
+        state: &DaemonState,
+        store: &crate::profiles::ProfileStore,
+        agy_cmd: Option<&str>,
+        env: &[(String, String)],
+    ) -> Option<Option<String>> {
+        let profiles = store.list_with_usage(agy_cmd, env, true);
+        let live_counts = live_agy_profile_counts(state);
+        crate::profiles::pick_load_balanced(&profiles, &live_counts)
+            .map(|name| crate::profiles::normalize(Some(&name)))
     }
 
     /// A live session running in profile `name`, if any.
@@ -14102,6 +14176,193 @@ mod platform {
             let home_again = launch(Some("default".into()));
             assert_eq!(home_again.snapshot().profile, None);
             home_again.stop().unwrap();
+            discard_root(paths.root);
+        }
+
+        /// Top-level `auto` launches pick the highest-quota signed-in profile,
+        /// while subagents (direct children and grandchildren through non-Agy
+        /// intermediaries) always inherit their main Agy ancestor's resolved
+        /// profile even when the machine default is `auto`.
+        #[test]
+        fn auto_load_balances_top_level_and_subagents_strictly_inherit_parent_profile() {
+            struct Home(Option<std::ffi::OsString>);
+            impl Drop for Home {
+                fn drop(&mut self) {
+                    // SAFETY: the suite runs one test at a time.
+                    unsafe {
+                        match &self.0 {
+                            Some(home) => std::env::set_var("HOME", home),
+                            None => std::env::remove_var("HOME"),
+                        }
+                    }
+                }
+            }
+            let state = test_state("agy-auto-inherit");
+            let paths = state.paths.clone();
+            let home = paths.root.join("home");
+            let data = home.join(".gemini/antigravity-cli");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(
+                data.join("antigravity-oauth-token-unified"),
+                "token-default",
+            )
+            .unwrap();
+            let _home = Home(std::env::var_os("HOME"));
+            // SAFETY: the suite runs one test at a time, and the guard restores HOME.
+            unsafe { std::env::set_var("HOME", &home) };
+
+            let store = profile_store(&state).unwrap();
+            let work_home = store.create("work").unwrap();
+            fs::write(
+                work_home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+                "token-work",
+            )
+            .unwrap();
+
+            // Seed cached quota: `work` has 95%, `default` has 30%.
+            let mut usage_map = HashMap::new();
+            usage_map.insert(
+                "default".to_string(),
+                crate::profiles::ProfileUsage {
+                    gemini_5h_pct: Some(30),
+                    gemini_weekly_pct: Some(50),
+                    third_party_5h_pct: Some(100),
+                    third_party_weekly_pct: Some(100),
+                    reset_time: None,
+                    updated_at: u64::MAX / 2,
+                },
+            );
+            usage_map.insert(
+                "work".to_string(),
+                crate::profiles::ProfileUsage {
+                    gemini_5h_pct: Some(95),
+                    gemini_weekly_pct: Some(95),
+                    third_party_5h_pct: Some(100),
+                    third_party_weekly_pct: Some(100),
+                    reset_time: None,
+                    updated_at: u64::MAX / 2,
+                },
+            );
+            store.save_usage_cache(&usage_map);
+            store
+                .set_active(Some(crate::profiles::AUTO_PROFILE))
+                .unwrap();
+
+            let spawn = |id: &str,
+                         kind: &str,
+                         parent: Option<&str>,
+                         profile: Option<&str>,
+                         out_file: &Path| {
+                launch_session(
+                    &state,
+                    id.into(),
+                    kind.into(),
+                    "/tmp".into(),
+                    String::new(),
+                    false,
+                    "/bin/sh".into(),
+                    vec![
+                        "-c".into(),
+                        format!(
+                            "printf %s \"$MUXLOOM_PROFILE\" > '{}'; sleep 30",
+                            out_file.display()
+                        ),
+                    ],
+                    vec![],
+                    1,
+                    80,
+                    24,
+                    parent.map(str::to_string),
+                    None,
+                    None,
+                    profile.map(str::to_string),
+                )
+                .expect("launch")
+            };
+            let wait_file = |file: &Path| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Ok(text) = fs::read_to_string(file)
+                        && !text.is_empty()
+                    {
+                        return text;
+                    }
+                    assert!(Instant::now() < deadline, "never wrote {}", file.display());
+                    thread::sleep(Duration::from_millis(20));
+                }
+            };
+
+            // 1. Top-level Agy with profile=None follows machine active=auto -> picks `work` (95%).
+            let f_top = paths.root.join("env-top");
+            let top_auto = spawn("muxloomd-agy-top-auto", "agy", None, None, &f_top);
+            assert_eq!(top_auto.snapshot().profile.as_deref(), Some("work"));
+            assert_eq!(wait_file(&f_top), "work");
+
+            // 2. Main Agy explicitly in `default`: its direct subagent MUST inherit `default`,
+            //    even though machine active is `auto` and `work` has much higher quota.
+            let f_main_def = paths.root.join("env-main-def");
+            let main_def = spawn(
+                "muxloomd-agy-main-def",
+                "agy",
+                None,
+                Some("default"),
+                &f_main_def,
+            );
+            assert_eq!(main_def.snapshot().profile, None);
+            assert_eq!(wait_file(&f_main_def), "default");
+
+            let f_child_def = paths.root.join("env-child-def");
+            let child_def = spawn(
+                "muxloomd-agy-child-def",
+                "agy",
+                Some("muxloomd-agy-main-def"),
+                None,
+                &f_child_def,
+            );
+            assert_eq!(
+                child_def.snapshot().profile,
+                None,
+                "direct subagent must inherit parent's default profile instead of auto-balancing"
+            );
+            assert_eq!(wait_file(&f_child_def), "default");
+
+            // 3. Grandchild across a non-Agy intermediate: Agy(work) -> Terminal -> Agy
+            //    must still walk the ancestor chain and inherit `work`.
+            let f_mid = paths.root.join("env-mid");
+            let mid = spawn(
+                "muxloomd-term-mid",
+                "terminal",
+                Some("muxloomd-agy-top-auto"),
+                None,
+                &f_mid,
+            );
+            assert_eq!(wait_file(&f_mid), "work");
+
+            // Flip quota so `default` would win auto, proving grandchild truly inherited `work`.
+            usage_map.get_mut("default").unwrap().gemini_5h_pct = Some(100);
+            usage_map.get_mut("work").unwrap().gemini_5h_pct = Some(10);
+            store.save_usage_cache(&usage_map);
+
+            let f_grand = paths.root.join("env-grand");
+            let grand = spawn(
+                "muxloomd-agy-grand",
+                "agy",
+                Some("muxloomd-term-mid"),
+                None,
+                &f_grand,
+            );
+            assert_eq!(
+                grand.snapshot().profile.as_deref(),
+                Some("work"),
+                "grandchild Agy must inherit ancestor Agy profile through intermediate non-Agy"
+            );
+            assert_eq!(wait_file(&f_grand), "work");
+
+            grand.stop().unwrap();
+            mid.stop().unwrap();
+            child_def.stop().unwrap();
+            main_def.stop().unwrap();
+            top_auto.stop().unwrap();
             discard_root(paths.root);
         }
 

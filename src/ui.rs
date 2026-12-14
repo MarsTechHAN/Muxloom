@@ -6530,18 +6530,61 @@ fn draw_launch_modal(
     frame.set_cursor_position((x, row.y));
 }
 
+/// Color for a profile's remaining quota summary.
+fn usage_color(usage: &crate::profiles::ProfileUsage) -> Color {
+    match usage.effective_remaining_pct() {
+        Some(pct) if pct <= 10 => Color::Red,
+        Some(pct) if pct <= 35 => Color::Yellow,
+        _ => Color::Green,
+    }
+}
+
+/// Format an `auto` load-balance choice with its currently highest-quota target.
+fn auto_lb_label(profiles: &[crate::profiles::ProfileInfo]) -> String {
+    let empty = std::collections::HashMap::new();
+    match crate::profiles::recommended_load_balance(profiles, &empty) {
+        Some(best) => match best
+            .usage
+            .as_ref()
+            .and_then(crate::profiles::ProfileUsage::effective_remaining_pct)
+        {
+            Some(pct) => format!("auto · LB -> {} ({pct}%)", best.name),
+            None => format!("auto · LB -> {}", best.name),
+        },
+        None => "auto · LB".to_string(),
+    }
+}
+
 /// What the launch form's profile is set to, in words.
 fn profile_choice(form: &LaunchForm) -> String {
     let info = |name: &str| form.profiles.iter().find(|profile| profile.name == name);
+    let format_concrete = |name: &str, profile: Option<&crate::profiles::ProfileInfo>| match profile
+    {
+        Some(p) if !p.signed_in => format!("{name} (not signed in)"),
+        Some(p) => match p
+            .usage
+            .as_ref()
+            .and_then(crate::profiles::ProfileUsage::compact_summary)
+        {
+            Some(summary) => format!("{name} ({summary})"),
+            None => name.to_string(),
+        },
+        None => name.to_string(),
+    };
     match form.profile.as_deref() {
-        Some(name) => match info(name) {
-            Some(profile) if !profile.signed_in => format!("{name} (not signed in)"),
-            _ => name.to_string(),
-        },
-        None => match form.profiles.iter().find(|profile| profile.active) {
-            Some(active) => format!("auto ({})", active.name),
-            None => "auto".to_string(),
-        },
+        Some(name) if crate::profiles::is_auto(Some(name)) => auto_lb_label(&form.profiles),
+        Some(name) => format_concrete(name, info(name)),
+        None => {
+            if crate::profiles::machine_active_is_auto(&form.profiles) {
+                auto_lb_label(&form.profiles)
+            } else if let Some(active) = form.profiles.iter().find(|profile| profile.active) {
+                format_concrete(&active.name, Some(active))
+            } else if let Some(first) = form.profiles.first() {
+                format_concrete(&first.name, Some(first))
+            } else {
+                crate::profiles::DEFAULT_PROFILE.to_string()
+            }
+        }
     }
 }
 
@@ -6564,18 +6607,21 @@ fn profile_line(form: &LaunchForm, phone: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The profiles panel: one row per profile, the active one marked, and the
-/// keys that act on the highlighted one.
+/// The profiles panel: one row per profile, the active one marked, quota
+/// remaining when probed, optional quota-aware auto load balance when >=2
+/// profiles are signed in, and the keys that act on the highlighted one.
 fn draw_profiles_modal(
     frame: &mut Frame<'_>,
     form: &crate::app::ProfilesForm,
     outer: Rect,
     hits: &mut Vec<(ModalHit, Rect)>,
 ) {
+    let can_lb = form.session.is_none() && crate::profiles::can_load_balance(&form.profiles);
+    let auto_active = can_lb && crate::profiles::machine_active_is_auto(&form.profiles);
     let height = (form.profiles.len() as u16)
-        .saturating_add(9)
+        .saturating_add(if can_lb { 11 } else { 9 })
         .min(outer.height);
-    let area = centered_rect(64, height, outer);
+    let area = centered_rect(68, height, outer);
     frame.render_widget(Clear, area);
     let title = format!(" Agy profiles on {} ", form.target.label);
     let block = panel(&title, true);
@@ -6596,7 +6642,14 @@ fn draw_profiles_modal(
                 ),
                 width,
             ),
-            None => truncate("New Agy sessions start in the active profile", width),
+            None => truncate(
+                if auto_active {
+                    "New top-level Agy sessions load-balance by quota; subagents inherit parent"
+                } else {
+                    "New Agy sessions start in the active profile; subagents inherit parent"
+                },
+                width,
+            ),
         },
         Style::default().fg(MUTED),
     ));
@@ -6606,6 +6659,30 @@ fn draw_profiles_modal(
             "Asking the machine...",
             Style::default().fg(MUTED),
         ));
+    }
+    if can_lb {
+        let row_offset = lines.len() as u16;
+        if form.creating.is_none()
+            && let Some(row) = modal_row(inner, row_offset)
+        {
+            hits.push((ModalHit::ProfileAutoBalance, row));
+        }
+        let mut lb_spans = vec![
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                auto_lb_label(&form.profiles),
+                Style::default()
+                    .fg(if auto_active { Color::Green } else { ACCENT })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if auto_active {
+            lb_spans.push(Span::styled("  active", Style::default().fg(Color::Green)));
+        } else {
+            lb_spans.push(Span::styled("  [b] enable", Style::default().fg(MUTED)));
+        }
+        lines.push(Line::from(lb_spans));
+        lines.push(Line::raw(""));
     }
     for (index, profile) in form.profiles.iter().enumerate() {
         let row_offset = lines.len() as u16;
@@ -6640,6 +6717,13 @@ fn draw_profiles_modal(
         }
         if !profile.signed_in {
             spans.push(Span::styled("  not signed in", Style::default().fg(MUTED)));
+        } else if let Some(usage) = &profile.usage
+            && let Some(summary) = usage.compact_summary()
+        {
+            spans.push(Span::styled(
+                format!("  {summary}"),
+                Style::default().fg(usage_color(usage)),
+            ));
         }
         lines.push(Line::from(spans));
     }
@@ -6671,6 +6755,8 @@ fn draw_profiles_modal(
         truncate(
             if form.session.is_some() {
                 "Enter move here   a make active   n new   d delete   Esc close"
+            } else if can_lb {
+                "Enter/a activate   b auto LB   n new   d delete   Esc close"
             } else {
                 "Enter/a make active   n new   d delete   Esc close"
             },

@@ -278,6 +278,7 @@ pub const SESSION_ENVIRONMENT: &[&str] = &[
     "MUXLOOM_SESSION_PARENT_MACHINE",
     "MUXLOOM_SESSION_LABEL",
     "MUXLOOM_SESSION_ROLE",
+    "MUXLOOM_PROFILE",
     "MUXLOOM_TASK_ROOT",
     "MUXLOOM_MACHINE",
     "MUXLOOM_MACHINE_LABEL",
@@ -795,6 +796,42 @@ pub(crate) fn relayed_own_powers(arguments: &Value) -> Option<Powers> {
         .get(OWN_POWERS_ARGUMENT)
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok())
+}
+
+/// Where a relayed launch carries the calling session's own Agy profile so a
+/// cross-machine subagent inherits it when the remote machine has that profile.
+const CALLER_PROFILE_ARGUMENT: &str = "_muxloom_caller_profile";
+
+/// The Agy profile stamped into this session's environment, if any.
+pub(crate) fn own_profile() -> Option<String> {
+    session_env("MUXLOOM_PROFILE")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Write the calling session's Agy profile onto a relayed cross-machine launch.
+#[cfg(unix)]
+pub(crate) fn stamp_caller_profile(arguments: &mut Value, profile: &str) {
+    if let Some(object) = arguments.as_object_mut() {
+        object.insert(
+            CALLER_PROFILE_ARGUMENT.into(),
+            Value::String(profile.into()),
+        );
+    }
+}
+
+/// The calling session's Agy profile: read from the process environment first,
+/// or from a relayed launch stamp when running outside a session.
+pub(crate) fn relayed_caller_profile(arguments: &Value) -> Option<String> {
+    own_profile().or_else(|| {
+        if session_env("MUXLOOM_SESSION_ID").is_some() {
+            return None;
+        }
+        optional_str(arguments, CALLER_PROFILE_ARGUMENT)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// Whether `target` is `owner` itself or descends from `owner` in `lineage`.

@@ -428,6 +428,7 @@ button {
 }
 .tag.working { background: var(--green-bg); color: var(--green); }
 .tag.attention { background: var(--yellow-bg); color: var(--yellow); }
+.tag.danger { background: var(--red-bg); color: var(--red); }
 .tag.profile { background: rgba(96, 165, 250, 0.14); color: var(--agy); }
 
 .row-more {

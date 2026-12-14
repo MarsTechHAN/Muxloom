@@ -510,12 +510,16 @@ impl WebBackend {
             .unwrap_or("")
             .trim()
             .to_string();
-        let profile = params
-            .get("profile")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "auto")
-            .map(String::from);
+        let profile = if kind == AgentKind::Agy {
+            params
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        } else {
+            None
+        };
         let resume_id = params
             .get("resume_id")
             .and_then(Value::as_str)
@@ -678,7 +682,37 @@ impl WebBackend {
         let target_id = req_str(params, "target")?;
         let target = self.enabled_target(&target_id)?;
         let list = self.runtime.profiles(&target, &op)?;
-        Ok(json!({ "profiles": list }))
+        let mut live_counts = HashMap::new();
+        {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(machine) = guard.machines.iter().find(|m| m.target.id == target.id) {
+                for session in &machine.sessions {
+                    if !session.dead && session.kind == AgentKind::Agy {
+                        let name = crate::profiles::display(session.profile.as_deref()).to_string();
+                        *live_counts.entry(name).or_insert(0usize) += 1;
+                    }
+                }
+            }
+        }
+        let can_lb = crate::profiles::can_load_balance(&list);
+        let auto_active = crate::profiles::machine_active_is_auto(&list);
+        let recommended = if can_lb {
+            crate::profiles::recommended_load_balance(&list, &live_counts).map(|p| {
+                json!({
+                    "name": p.name,
+                    "summary": p.usage.as_ref().and_then(crate::profiles::ProfileUsage::compact_summary),
+                    "effective_pct": p.usage.as_ref().and_then(crate::profiles::ProfileUsage::effective_remaining_pct),
+                })
+            })
+        } else {
+            None
+        };
+        Ok(json!({
+            "profiles": list,
+            "can_load_balance": can_lb,
+            "auto_active": auto_active,
+            "recommended": recommended,
+        }))
     }
 
     fn rpc_profiles_switch(&self, params: &Value) -> Result<Value> {

@@ -1855,6 +1855,7 @@ pub enum ModalHit {
     LaunchField(LaunchField),
     LaunchBrowse,
     ProfileRow(usize),
+    ProfileAutoBalance,
     PathPickerRow(usize),
     ResumeRow(usize),
 }
@@ -3948,6 +3949,14 @@ impl App {
                         }
                     }
                 }
+                ModalHit::ProfileAutoBalance => {
+                    if let Some(Modal::Profiles(form)) = self.modal.take() {
+                        self.handle_profiles_key(
+                            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+                            form,
+                        );
+                    }
+                }
                 ModalHit::PathPickerRow(index) => {
                     let phone = self.phone_mode();
                     let should_enter = matches!(
@@ -5471,8 +5480,11 @@ impl App {
                 self.status_message = format!("{target_id}: profile {name} removed");
             }
             ProfileOperation::Activate(name) => {
-                self.status_message =
-                    format!("{target_id}: new Agy sessions start in profile {name}");
+                self.status_message = if crate::profiles::is_auto(Some(name)) {
+                    format!("{target_id}: new Agy sessions use quota-aware auto load balance")
+                } else {
+                    format!("{target_id}: new Agy sessions start in profile {name}")
+                };
             }
         }
         self.profiles.insert(target_id.clone(), profiles.clone());
@@ -5488,12 +5500,26 @@ impl App {
                 form.selected = form.selected.min(profiles.len().saturating_sub(1));
                 form.profiles = profiles;
             }
-            Some(Modal::Launch(form)) if form.target.id == target_id => form.profiles = profiles,
+            Some(Modal::Launch(form)) if form.target.id == target_id => {
+                form.profiles = profiles;
+                if form.profile.is_none()
+                    || (crate::profiles::is_auto(form.profile.as_deref())
+                        && !crate::profiles::can_load_balance(&form.profiles))
+                {
+                    form.profile = default_launch_profile(&form.profiles);
+                }
+            }
             Some(Modal::ConfirmArchivedResume { launch, .. }) if launch.target.id == target_id => {
                 launch.profiles = profiles
             }
             Some(Modal::Resume(form)) if form.launch.target.id == target_id => {
-                form.launch.profiles = profiles
+                form.launch.profiles = profiles;
+                if form.launch.profile.is_none()
+                    || (crate::profiles::is_auto(form.launch.profile.as_deref())
+                        && !crate::profiles::can_load_balance(&form.launch.profiles))
+                {
+                    form.launch.profile = default_launch_profile(&form.launch.profiles);
+                }
             }
             _ => {}
         }
@@ -5602,6 +5628,18 @@ impl App {
                 if let Some(name) = highlighted {
                     form.loading = true;
                     self.request_profiles(&form.target, ProfileOperation::Activate(name));
+                }
+            }
+            KeyCode::Char('b') if form.session.is_none() => {
+                if crate::profiles::can_load_balance(&form.profiles) {
+                    form.loading = true;
+                    self.request_profiles(
+                        &form.target,
+                        ProfileOperation::Activate(crate::profiles::AUTO_PROFILE.into()),
+                    );
+                } else {
+                    form.error =
+                        Some("auto load-balance needs at least two signed-in profiles".into());
                 }
             }
             KeyCode::Char('d') => match highlighted {
@@ -10045,15 +10083,17 @@ impl App {
             });
         let kind = self.default_kind(&target.id, false);
         self.request_profiles(&target, ProfileOperation::List);
+        let profiles = self.profiles.get(&target.id).cloned().unwrap_or_default();
+        let profile = default_launch_profile(&profiles);
         self.modal = Some(Modal::Launch(LaunchForm {
-            profiles: self.profiles.get(&target.id).cloned().unwrap_or_default(),
+            profiles,
             target,
             kind,
             path,
             label: String::new(),
             temporary: false,
             field: LaunchField::Kind,
-            profile: None,
+            profile,
         }));
     }
 
@@ -12987,8 +13027,7 @@ impl App {
                     // Always a named profile here: the record's own is the
                     // starting point, and `auto` would only mean it again.
                     launch.profile =
-                        step_profile(&launch.profiles, launch.profile.as_deref(), forward)
-                            .or_else(|| step_profile(&launch.profiles, None, forward));
+                        step_concrete_profile(&launch.profiles, launch.profile.as_deref(), forward);
                     self.modal = Some(Modal::ConfirmArchivedResume {
                         source_session_id,
                         launch,
@@ -14717,21 +14756,64 @@ fn previous_field(form: &LaunchForm) -> LaunchField {
     }
 }
 
-/// The profile after (or before) `current` among the machine's: `None`
-/// (leave it to the machine) first, then each by name.
+/// The initial profile selected in a fresh launch form: `auto` when the
+/// machine default is quota-aware load balancing (requires >=2 signed-in
+/// profiles), otherwise the concrete active profile. Never invents a fake
+/// `auto` when load balancing is unavailable.
+pub(crate) fn default_launch_profile(profiles: &[crate::profiles::ProfileInfo]) -> Option<String> {
+    if profiles.is_empty() {
+        return None;
+    }
+    if crate::profiles::machine_active_is_auto(profiles) {
+        return Some(crate::profiles::AUTO_PROFILE.into());
+    }
+    profiles
+        .iter()
+        .find(|profile| profile.active)
+        .or_else(|| profiles.first())
+        .map(|profile| profile.name.clone())
+}
+
+/// The profile after (or before) `current` among the machine's choices.
+/// Includes `auto` (quota-aware load balance) ONLY when at least two profiles
+/// are signed in; otherwise cycles concrete profile names only.
 pub(crate) fn step_profile(
     profiles: &[crate::profiles::ProfileInfo],
     current: Option<&str>,
     forward: bool,
 ) -> Option<String> {
-    let mut choices: Vec<Option<String>> = vec![None];
+    let mut choices: Vec<Option<String>> = Vec::new();
+    if crate::profiles::can_load_balance(profiles) {
+        choices.push(Some(crate::profiles::AUTO_PROFILE.into()));
+    }
     choices.extend(profiles.iter().map(|profile| Some(profile.name.clone())));
+    if choices.is_empty() {
+        return None;
+    }
     let index = choices
         .iter()
         .position(|choice| choice.as_deref() == current)
         .unwrap_or(0);
     let step = if forward { 1 } else { choices.len() - 1 };
     choices[(index + step) % choices.len()].clone()
+}
+
+/// Cycle only concrete profile names (used when resuming an archived Agy
+/// session into a specific profile).
+fn step_concrete_profile(
+    profiles: &[crate::profiles::ProfileInfo],
+    current: Option<&str>,
+    forward: bool,
+) -> Option<String> {
+    if profiles.is_empty() {
+        return None;
+    }
+    let index = profiles
+        .iter()
+        .position(|profile| Some(profile.name.as_str()) == current)
+        .unwrap_or(0);
+    let step = if forward { 1 } else { profiles.len() - 1 };
+    Some(profiles[(index + step) % profiles.len()].name.clone())
 }
 
 /// Check a whole scope group, or clear it if it was already fully checked.
@@ -15611,33 +15693,69 @@ mod tests {
     }
 
     #[test]
-    fn step_profile_cycles_through_auto_and_each_profile() {
-        let profiles = vec![
+    fn step_profile_offers_auto_only_when_two_or_more_profiles_are_signed_in() {
+        // Only one signed-in profile: NO `auto` option in the cycle!
+        let one_signed = vec![
             crate::profiles::ProfileInfo {
                 name: "default".into(),
                 active: false,
                 signed_in: true,
+                usage: None,
             },
             crate::profiles::ProfileInfo {
                 name: "work".into(),
                 active: true,
                 signed_in: false,
+                usage: None,
             },
         ];
+        assert_eq!(default_launch_profile(&one_signed).as_deref(), Some("work"));
         assert_eq!(
-            step_profile(&profiles, None, true).as_deref(),
+            step_profile(&one_signed, Some("default"), true).as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            step_profile(&one_signed, Some("work"), true).as_deref(),
             Some("default")
         );
         assert_eq!(
-            step_profile(&profiles, Some("default"), true).as_deref(),
-            Some("work")
-        );
-        assert_eq!(step_profile(&profiles, Some("work"), true), None);
-        assert_eq!(
-            step_profile(&profiles, None, false).as_deref(),
+            step_profile(&one_signed, Some("default"), false).as_deref(),
             Some("work")
         );
         assert_eq!(step_profile(&[], None, true), None);
+
+        // Two signed-in profiles: `auto` (load-balance) joins the cycle!
+        let two_signed = vec![
+            crate::profiles::ProfileInfo {
+                name: "default".into(),
+                active: false,
+                signed_in: true,
+                usage: None,
+            },
+            crate::profiles::ProfileInfo {
+                name: "work".into(),
+                active: false,
+                signed_in: true,
+                usage: None,
+            },
+        ];
+        assert_eq!(default_launch_profile(&two_signed).as_deref(), Some("auto"));
+        assert_eq!(
+            step_profile(&two_signed, Some("auto"), true).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            step_profile(&two_signed, Some("default"), true).as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            step_profile(&two_signed, Some("work"), true).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            step_profile(&two_signed, Some("auto"), false).as_deref(),
+            Some("work")
+        );
     }
 
     /// `u` over a running Agy session opens its machine's profiles, and Enter
@@ -15707,11 +15825,13 @@ mod tests {
                     name: "default".into(),
                     active: true,
                     signed_in: true,
+                    usage: None,
                 },
                 crate::profiles::ProfileInfo {
                     name: "work".into(),
                     active: false,
                     signed_in: true,
+                    usage: None,
                 },
             ]),
         });

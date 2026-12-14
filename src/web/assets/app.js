@@ -772,6 +772,38 @@
     return (state.snapshot?.machines || []).filter((m) => m.enabled);
   }
 
+  function formatProfileUsage(usage) {
+    if (!usage) return null;
+    const nums = (arr) => arr.filter((v) => typeof v === 'number');
+    const fiveH = nums([usage.gemini_5h_pct, usage.third_party_5h_pct]);
+    const wk = nums([usage.gemini_weekly_pct, usage.third_party_weekly_pct]);
+    const h = fiveH.length ? Math.min(...fiveH) : null;
+    const w = wk.length ? Math.min(...wk) : null;
+    const all = nums([h, w]);
+    if (!all.length) return null;
+    const eff = Math.min(...all);
+    let text = '';
+    if (h != null && w != null) text = h === w ? `${h}%` : `${h}% 5h · ${w}% wk`;
+    else if (h != null) text = `${h}% 5h`;
+    else text = `${w}% wk`;
+    const cls = eff <= 10 ? 'danger' : eff <= 35 ? 'attention' : 'working';
+    return { text, eff, cls };
+  }
+
+  function defaultProfileSelection(res) {
+    const profiles = res.profiles || [];
+    if (res.auto_active && res.can_load_balance) return 'auto';
+    const active = profiles.find((p) => p.active);
+    if (active) return active.name;
+    return profiles[0]?.name || 'default';
+  }
+
+  function autoLbOptionLabel(rec) {
+    if (!rec) return '⚡ Auto (Load Balance)';
+    const pct = rec.effective_pct != null ? ` ${rec.effective_pct}%` : '';
+    return `⚡ Auto (Load Balance → ${rec.name}${pct})`;
+  }
+
   async function openLaunchModal(opts = {}) {
     const machines = enabledMachines();
     if (!machines.length) {
@@ -788,8 +820,11 @@
       kind: opts.kind || (runtimes.includes('agy') ? 'agy' : runtimes[0]),
       path: opts.path || '',
       label: '',
-      profile: 'auto',
+      profile: '',
       profiles: [],
+      canLoadBalance: false,
+      autoActive: false,
+      recommended: null,
       resumes: null,
       selectedResume: '',
       browsingDirs: null,
@@ -814,6 +849,12 @@
       const res = await client.rpc('profiles.list', { target });
       if (state.modal?.type === 'launch' && state.modal.target === target) {
         state.modal.profiles = res.profiles || [];
+        state.modal.canLoadBalance = !!res.can_load_balance;
+        state.modal.autoActive = !!res.auto_active;
+        state.modal.recommended = res.recommended || null;
+        if (!state.modal.profile || (state.modal.profile === 'auto' && !state.modal.canLoadBalance)) {
+          state.modal.profile = defaultProfileSelection(res);
+        }
         render();
       }
     } catch (_) {}
@@ -825,6 +866,9 @@
       target,
       session,
       profiles: [],
+      canLoadBalance: false,
+      autoActive: false,
+      recommended: null,
       loading: true,
       creating: false,
       newName: '',
@@ -835,6 +879,9 @@
       const res = await client.rpc('profiles.list', { target });
       if (state.modal?.type === 'profiles') {
         state.modal.profiles = res.profiles || [];
+        state.modal.canLoadBalance = !!res.can_load_balance;
+        state.modal.autoActive = !!res.auto_active;
+        state.modal.recommended = res.recommended || null;
         state.modal.loading = false;
         render();
       }
@@ -1425,8 +1472,12 @@
         ${m.kind === 'agy' && m.profiles.length > 0 ? `
           <label class="field-label">Agy Profile</label>
           <select id="launch-profile" class="select">
-            <option value="auto" ${m.profile === 'auto' ? 'selected' : ''}>auto (active profile)</option>
-            ${m.profiles.map((p) => `<option value="${escapeHtml(p.name)}" ${m.profile === p.name ? 'selected' : ''}>${escapeHtml(p.name)}${p.active ? ' (active)' : ''}${p.signed_in ? '' : ' (not signed in)'}</option>`).join('')}
+            ${m.canLoadBalance ? `<option value="auto" ${m.profile === 'auto' ? 'selected' : ''}>${escapeHtml(autoLbOptionLabel(m.recommended))}</option>` : ''}
+            ${m.profiles.map((p) => {
+              const u = p.signed_in ? formatProfileUsage(p.usage) : null;
+              const detail = !p.signed_in ? ' (not signed in)' : u ? ` (${u.text})` : '';
+              return `<option value="${escapeHtml(p.name)}" ${m.profile === p.name ? 'selected' : ''}>${escapeHtml(p.name)}${p.active ? ' · active' : ''}${escapeHtml(detail)}</option>`;
+            }).join('')}
           </select>
         ` : ''}
         ${!m.temporary ? `
@@ -1468,15 +1519,30 @@
           <button class="icon-btn" data-close-modal>✕</button>
         </div>
         ${m.session ? `<p style="font-size:13px;color:var(--muted);margin:0 0 10px">Move <strong>${escapeHtml(m.session.label)}</strong> to another profile (its conversation travels with it).</p>` : ''}
-        ${m.loading ? '<div class="empty-state">Loading profiles…</div>' : `
+        ${m.loading ? '<div class="empty-state">Loading profiles & quota…</div>' : `
           <div class="folder-group">
-            ${m.profiles.map((p) => `
+            ${!m.session && m.canLoadBalance ? `
+              <div class="agent-row">
+                <div class="agent-main">
+                  <div class="agent-name">⚡ auto (load balance)</div>
+                  <div class="agent-meta">
+                    ${m.autoActive ? '<span class="tag working">active</span>' : ''}
+                    ${m.recommended ? `<span class="tag profile">→ ${escapeHtml(m.recommended.name)}${m.recommended.summary ? ' · ' + escapeHtml(m.recommended.summary) : ''}</span>` : ''}
+                  </div>
+                </div>
+                <button class="btn btn-sm ${m.autoActive ? '' : 'btn-primary'}" data-prof-act="auto">${m.autoActive ? 'Active' : 'Use Auto'}</button>
+              </div>
+            ` : ''}
+            ${m.profiles.map((p) => {
+              const u = p.signed_in ? formatProfileUsage(p.usage) : null;
+              return `
               <div class="agent-row">
                 <div class="agent-main">
                   <div class="agent-name">${escapeHtml(p.name)}</div>
                   <div class="agent-meta">
                     ${p.active ? '<span class="tag working">active</span>' : ''}
                     ${p.signed_in ? '<span class="tag profile">signed in</span>' : '<span class="tag">not signed in</span>'}
+                    ${u ? `<span class="tag ${u.cls}">${escapeHtml(u.text)}</span>` : ''}
                   </div>
                 </div>
                 ${m.session
@@ -1484,8 +1550,12 @@
                   : `<button class="btn btn-sm ${p.active ? '' : 'btn-primary'}" data-prof-act="${escapeHtml(p.name)}">${p.active ? 'Active' : 'Use'}</button>`}
                 ${p.name !== 'default' ? `<button class="btn btn-sm btn-danger" data-prof-del="${escapeHtml(p.name)}">Del</button>` : ''}
               </div>
-            `).join('')}
+            `;
+            }).join('')}
           </div>
+          <p style="font-size:12px;color:var(--muted);margin:8px 2px 0">
+            Subagents spawned by an Agy session always inherit their parent's resolved profile.
+          </p>
           <form id="prof-create-form" class="search-row" style="margin-top:10px">
             <input id="prof-new-name" class="input" placeholder="New profile name…" value="${escapeHtml(m.newName)}">
             <button type="submit" class="btn btn-primary btn-sm">+ Add</button>
@@ -1919,6 +1989,11 @@
       const tSel = document.getElementById('launch-target');
       if (tSel) tSel.onchange = () => {
         m.target = tSel.value;
+        m.profile = '';
+        m.profiles = [];
+        m.canLoadBalance = false;
+        m.autoActive = false;
+        m.recommended = null;
         m.browsingDirs = null;
         m.resumes = null;
         loadLaunchProfiles(m.target);
@@ -1991,12 +2066,18 @@
         }
       });
     } else if (m.type === 'profiles') {
+      const applyProfileRes = (res) => {
+        m.profiles = res.profiles || [];
+        m.canLoadBalance = !!res.can_load_balance;
+        m.autoActive = !!res.auto_active;
+        m.recommended = res.recommended || null;
+      };
       document.querySelectorAll('[data-prof-act]').forEach((b) => {
         b.onclick = async () => {
           try {
             const res = await client.rpc('profiles.activate', { target: m.target, name: b.dataset.profAct });
-            m.profiles = res.profiles || [];
-            showToast(`Active profile: ${b.dataset.profAct}`);
+            applyProfileRes(res);
+            showToast(b.dataset.profAct === 'auto' ? 'Enabled quota-aware auto load balance' : `Active profile: ${b.dataset.profAct}`);
             render();
           } catch (err) { m.error = err.message; render(); }
         };
@@ -2024,7 +2105,7 @@
           if (!confirm(`Delete Agy profile '${name}' and its conversations?`)) return;
           try {
             const res = await client.rpc('profiles.delete', { target: m.target, name });
-            m.profiles = res.profiles || [];
+            applyProfileRes(res);
             showToast(`Deleted profile ${name}`);
             render();
           } catch (err) { m.error = err.message; render(); }
@@ -2037,7 +2118,7 @@
         if (!name) return;
         try {
           const res = await client.rpc('profiles.create', { target: m.target, name });
-          m.profiles = res.profiles || [];
+          applyProfileRes(res);
           m.newName = '';
           showToast(`Created profile ${name}`);
           render();

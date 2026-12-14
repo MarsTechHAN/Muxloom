@@ -23,7 +23,7 @@
 //! written copy is the one a resume brings it from, so switching back and forth
 //! never resumes a stale copy.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,11 @@ pub const CAPABILITY: &str = "profiles-v1";
 /// The name the user's own home goes by.
 pub const DEFAULT_PROFILE: &str = "default";
 
+/// Reserved profile selector meaning quota-aware automatic load balancing
+/// across signed-in profiles. Only offered when at least two profiles are
+/// signed in.
+pub const AUTO_PROFILE: &str = "auto";
+
 /// Where Agy keeps an account and its conversations, under a home.
 const AGY_DATA: &str = "antigravity-cli";
 /// The legacy file a signed-in Agy keeps its credentials in; newer unified
@@ -47,6 +52,14 @@ const AGY_DATA: &str = "antigravity-cli";
 const AGY_TOKEN: &str = "antigravity-oauth-token";
 /// The file naming the profile new sessions start in.
 const ACTIVE_FILE: &str = ".active";
+/// Disk cache of recently probed `agy usage --json` snapshots.
+const USAGE_CACHE_FILE: &str = ".usage-cache.json";
+/// How long a cached quota snapshot is considered fresh before re-probing.
+#[cfg(not(test))]
+const USAGE_CACHE_TTL_SECS: u64 = 180;
+/// Maximum wall-clock time to wait for a single `agy usage --json` probe.
+#[cfg(not(test))]
+const USAGE_PROBE_TIMEOUT_SECS: u64 = 6;
 
 /// Whether an Agy account is signed in under `home`.
 ///
@@ -72,17 +85,271 @@ fn is_signed_in(home: &Path) -> bool {
     })
 }
 
+/// Remaining quota for one Agy profile, probed from `agy usage --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProfileUsage {
+    /// Gemini weekly remaining percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_weekly_pct: Option<u8>,
+    /// Gemini 5-hour rolling window remaining percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_5h_pct: Option<u8>,
+    /// Claude / GPT (third-party) weekly remaining percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub third_party_weekly_pct: Option<u8>,
+    /// Claude / GPT (third-party) 5-hour window remaining percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub third_party_5h_pct: Option<u8>,
+    /// Earliest reset timestamp among active buckets (ISO-8601), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+    /// Unix epoch seconds when this usage snapshot was collected.
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl ProfileUsage {
+    fn all_buckets(&self) -> impl Iterator<Item = u8> {
+        [
+            self.gemini_5h_pct,
+            self.gemini_weekly_pct,
+            self.third_party_5h_pct,
+            self.third_party_weekly_pct,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The tightest remaining quota across all known buckets (`0..=100`).
+    pub fn effective_remaining_pct(&self) -> Option<u8> {
+        self.all_buckets().min()
+    }
+
+    /// Mean remaining quota across all known buckets (`0..=100`), used to break
+    /// ties when two profiles share the same bottleneck percentage.
+    pub fn average_remaining_pct(&self) -> Option<u8> {
+        let mut sum: u32 = 0;
+        let mut count: u32 = 0;
+        for pct in self.all_buckets() {
+            sum += u32::from(pct);
+            count += 1;
+        }
+        (count > 0).then(|| (sum / count) as u8)
+    }
+
+    /// Tightest 5-hour rolling window remaining percentage (`0..=100`).
+    pub fn five_hour_remaining_pct(&self) -> Option<u8> {
+        [self.gemini_5h_pct, self.third_party_5h_pct]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Tightest weekly remaining percentage (`0..=100`).
+    pub fn weekly_remaining_pct(&self) -> Option<u8> {
+        [self.gemini_weekly_pct, self.third_party_weekly_pct]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Short human-readable summary for badges and picker rows.
+    pub fn compact_summary(&self) -> Option<String> {
+        match (self.five_hour_remaining_pct(), self.weekly_remaining_pct()) {
+            (Some(h), Some(w)) if h == w => Some(format!("{h}%")),
+            (Some(h), Some(w)) => Some(format!("{h}% 5h · {w}% wk")),
+            (Some(h), None) => Some(format!("{h}% 5h")),
+            (None, Some(w)) => Some(format!("{w}% wk")),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Parse stdout of `agy usage --json` into a [`ProfileUsage`] snapshot.
+pub fn parse_agy_usage_json(raw: &str, now_secs: u64) -> Option<ProfileUsage> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    if let Some(status) = value.get("status").and_then(serde_json::Value::as_str)
+        && !status.eq_ignore_ascii_case("SUCCESS")
+    {
+        return None;
+    }
+    let groups = value
+        .pointer("/command/data/groups")
+        .or_else(|| value.pointer("/data/groups"))
+        .or_else(|| value.get("groups"))
+        .and_then(serde_json::Value::as_array)?;
+
+    let mut usage = ProfileUsage {
+        updated_at: now_secs,
+        ..ProfileUsage::default()
+    };
+    let mut best_depleted_reset: Option<String> = None;
+    let mut best_any_reset: Option<String> = None;
+
+    for group in groups {
+        let group_name = group
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let Some(buckets) = group.get("buckets").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for bucket in buckets {
+            let Some(fraction) = bucket
+                .get("remaining_fraction")
+                .and_then(serde_json::Value::as_f64)
+            else {
+                continue;
+            };
+            if !fraction.is_finite() {
+                continue;
+            }
+            let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let id = bucket
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let window = bucket
+                .get("window")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+
+            let is_3p = id.starts_with("3p")
+                || group_name.contains("claude")
+                || group_name.contains("gpt")
+                || group_name.contains("3p")
+                || group_name.contains("third");
+            let is_gemini = !is_3p && (id.starts_with("gemini") || group_name.contains("gemini"));
+            let is_5h = window.contains("5h") || window.contains("hour") || id.contains("5h");
+            let is_weekly = window.contains("week") || id.contains("week");
+
+            let slot = match (is_gemini, is_3p, is_5h, is_weekly) {
+                (true, _, true, _) => Some(&mut usage.gemini_5h_pct),
+                (true, _, _, true) => Some(&mut usage.gemini_weekly_pct),
+                (_, true, true, _) => Some(&mut usage.third_party_5h_pct),
+                (_, true, _, true) => Some(&mut usage.third_party_weekly_pct),
+                (_, _, true, _) => Some(&mut usage.gemini_5h_pct),
+                (_, _, _, true) => Some(&mut usage.gemini_weekly_pct),
+                _ => None,
+            };
+            if let Some(target) = slot {
+                *target = Some(target.map_or(pct, |existing| existing.min(pct)));
+            }
+
+            if let Some(reset) = bucket
+                .get("reset_time")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let reset = reset.to_string();
+                if pct < 100
+                    && best_depleted_reset
+                        .as_ref()
+                        .is_none_or(|current| reset < *current)
+                {
+                    best_depleted_reset = Some(reset.clone());
+                }
+                if best_any_reset
+                    .as_ref()
+                    .is_none_or(|current| reset < *current)
+                {
+                    best_any_reset = Some(reset);
+                }
+            }
+        }
+    }
+
+    usage.reset_time = best_depleted_reset.or(best_any_reset);
+    usage.effective_remaining_pct().map(|_| usage)
+}
+
 /// One profile, as a machine reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileInfo {
     /// `default` for the user's own home.
     pub name: String,
     /// Whether new Agy sessions on this machine start in it.
+    /// When at least two profiles are signed in and every profile reports
+    /// `active == false`, the machine default is `auto` (quota-aware load
+    /// balancing).
     #[serde(default)]
     pub active: bool,
     /// Whether an Agy account is signed in there.
     #[serde(default)]
     pub signed_in: bool,
+    /// Cached or freshly probed Agy quota usage, when signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProfileUsage>,
+}
+
+/// Whether `profile` asks for quota-aware automatic load balancing.
+pub fn is_auto(profile: Option<&str>) -> bool {
+    profile.is_some_and(|p| p.trim().eq_ignore_ascii_case(AUTO_PROFILE))
+}
+
+/// Whether quota-aware automatic load balancing is available for `profiles`.
+/// Requires at least two signed-in profiles; otherwise `auto` is hidden.
+pub fn can_load_balance(profiles: &[ProfileInfo]) -> bool {
+    profiles.iter().filter(|p| p.signed_in).count() >= 2
+}
+
+/// Whether the machine's default profile is currently `auto` (quota-aware load
+/// balancing).
+pub fn machine_active_is_auto(profiles: &[ProfileInfo]) -> bool {
+    can_load_balance(profiles) && profiles.iter().all(|p| !p.active)
+}
+
+/// The best concrete signed-in profile to launch into under quota-aware load
+/// balancing. Prefers non-exhausted accounts, highest bottleneck remaining
+/// quota, highest average quota, fewest live Agy sessions, active profile, and
+/// alphabetical order.
+pub fn recommended_load_balance<'a>(
+    profiles: &'a [ProfileInfo],
+    live_counts: &HashMap<String, usize>,
+) -> Option<&'a ProfileInfo> {
+    let rank = |p: &'a ProfileInfo| {
+        let eff = p
+            .usage
+            .as_ref()
+            .and_then(ProfileUsage::effective_remaining_pct);
+        let not_exhausted = eff != Some(0);
+        let eff_score = eff.unwrap_or(50);
+        let avg_score = p
+            .usage
+            .as_ref()
+            .and_then(ProfileUsage::average_remaining_pct)
+            .unwrap_or(50);
+        let live = live_counts.get(&p.name).copied().unwrap_or(0);
+        (
+            not_exhausted,
+            eff_score,
+            avg_score,
+            std::cmp::Reverse(live),
+            p.active,
+            std::cmp::Reverse(p.name.as_str()),
+        )
+    };
+    profiles
+        .iter()
+        .filter(|p| p.signed_in)
+        .max_by(|a, b| rank(a).cmp(&rank(b)))
+}
+
+/// Choose a concrete profile name under quota-aware load balancing.
+pub fn pick_load_balanced(
+    profiles: &[ProfileInfo],
+    live_counts: &HashMap<String, usize>,
+) -> Option<String> {
+    recommended_load_balance(profiles, live_counts).map(|p| p.name.clone())
 }
 
 /// `None` for the user's own home, the profile's name otherwise. Blank and
@@ -101,11 +368,14 @@ pub fn display(profile: Option<&str>) -> &str {
 }
 
 /// A name a profile may be created under: lowercase letters, digits, `-` and
-/// `_`, starting with a letter or digit, at most 32 characters, and not the
-/// name the user's own home already has.
+/// `_`, starting with a letter or digit, at most 32 characters, and not a
+/// reserved name (`default`, `auto`).
 pub fn validate_name(name: &str) -> Result<()> {
     if name == DEFAULT_PROFILE {
         bail!("`default` is the user's own home and cannot be created");
+    }
+    if name == AUTO_PROFILE {
+        bail!("`auto` is reserved for quota-aware load balancing and cannot be created");
     }
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -202,20 +472,138 @@ impl ProfileStore {
         }
     }
 
-    /// Every profile, `default` first.
+    /// Every profile, `default` first, annotated with cached quota usage.
     pub fn list(&self) -> Vec<ProfileInfo> {
-        let active = self.active();
-        std::iter::once(None)
+        let cache = self.load_usage_cache();
+        self.build_list(&cache)
+    }
+
+    /// Every profile, `default` first, probing `agy usage --json` in parallel
+    /// for signed-in profiles whose cached usage is missing or stale.
+    pub fn list_with_usage(
+        &self,
+        agy_cmd: Option<&str>,
+        env: &[(String, String)],
+        refresh_stale: bool,
+    ) -> Vec<ProfileInfo> {
+        #[allow(unused_mut)]
+        let mut cache = self.load_usage_cache();
+        #[cfg(not(test))]
+        if refresh_stale {
+            let now = now_unix_secs();
+            let stale: Vec<(Option<String>, String, PathBuf)> = std::iter::once(None)
+                .chain(self.names().into_iter().map(Some))
+                .filter_map(|opt_name| {
+                    let home = self.home_path(opt_name.as_deref());
+                    if !is_signed_in(&home) {
+                        return None;
+                    }
+                    let key = display(opt_name.as_deref()).to_string();
+                    let fresh = cache
+                        .get(&key)
+                        .is_some_and(|u| now.saturating_sub(u.updated_at) < USAGE_CACHE_TTL_SECS);
+                    (!fresh).then_some((opt_name, key, home))
+                })
+                .collect();
+            if !stale.is_empty()
+                && let Some(binary) = resolve_agy_binary(agy_cmd, &self.real_home, env)
+            {
+                let results: Vec<(String, Option<ProfileUsage>)> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = stale
+                        .into_iter()
+                        .map(|(opt_name, key, home)| {
+                            let bin = binary.clone();
+                            scope.spawn(move || {
+                                let usage =
+                                    probe_profile_usage(&bin, &home, opt_name.is_some(), env, now);
+                                (key, usage)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|handle| handle.join().ok())
+                        .collect()
+                });
+                let mut changed = false;
+                for (key, usage) in results {
+                    if let Some(usage) = usage {
+                        cache.insert(key, usage);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.save_usage_cache(&cache);
+                }
+            }
+        }
+        #[cfg(test)]
+        let _ = (agy_cmd, env, refresh_stale);
+        self.build_list(&cache)
+    }
+
+    fn build_list(&self, cache: &HashMap<String, ProfileUsage>) -> Vec<ProfileInfo> {
+        let raw: Vec<(Option<String>, bool)> = std::iter::once(None)
             .chain(self.names().into_iter().map(Some))
             .map(|name| {
                 let home = self.home_path(name.as_deref());
+                (name, is_signed_in(&home))
+            })
+            .collect();
+        let signed_in_count = raw.iter().filter(|(_, signed)| *signed).count();
+        let auto_active = self.active_is_auto() && signed_in_count >= 2;
+        let concrete_active = if auto_active { None } else { self.active() };
+        raw.into_iter()
+            .map(|(name, signed_in)| {
+                let display_name = display(name.as_deref()).to_string();
+                let active = !auto_active && concrete_active == name;
+                let usage = signed_in
+                    .then(|| cache.get(&display_name).cloned())
+                    .flatten();
                 ProfileInfo {
-                    signed_in: is_signed_in(&home),
-                    active: active == name,
-                    name: display(name.as_deref()).to_string(),
+                    name: display_name,
+                    active,
+                    signed_in,
+                    usage,
                 }
             })
             .collect()
+    }
+
+    fn signed_in_count(&self) -> usize {
+        std::iter::once(None)
+            .chain(self.names().into_iter().map(Some))
+            .filter(|name| is_signed_in(&self.home_path(name.as_deref())))
+            .count()
+    }
+
+    fn load_usage_cache(&self) -> HashMap<String, ProfileUsage> {
+        #[derive(Deserialize)]
+        struct CacheFile {
+            #[serde(default)]
+            entries: HashMap<String, ProfileUsage>,
+        }
+        let Ok(raw) = fs::read_to_string(self.root.join(USAGE_CACHE_FILE)) else {
+            return HashMap::new();
+        };
+        serde_json::from_str::<CacheFile>(&raw)
+            .map(|file| file.entries)
+            .unwrap_or_default()
+    }
+
+    /// Persist a usage cache map to disk. Also used by tests to seed quota
+    /// snapshots without spawning external processes.
+    pub fn save_usage_cache(&self, entries: &HashMap<String, ProfileUsage>) {
+        #[derive(Serialize)]
+        struct CacheFile<'a> {
+            entries: &'a HashMap<String, ProfileUsage>,
+        }
+        if fs::create_dir_all(&self.root).is_err() {
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&CacheFile { entries }) {
+            let _ = write_atomically(&self.root.join(USAGE_CACHE_FILE), &bytes);
+        }
     }
 
     /// Where a profile's home is, whether or not it has been made.
@@ -259,19 +647,42 @@ impl ProfileStore {
         Some(name.to_string())
     }
 
-    /// The profile new sessions start in; `None` for `default`.
+    fn active_raw(&self) -> Option<String> {
+        let text = fs::read_to_string(self.root.join(ACTIVE_FILE)).ok()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    /// Whether the machine default is set to `auto` (quota-aware load balancing).
+    pub fn active_is_auto(&self) -> bool {
+        self.active_raw()
+            .is_some_and(|name| name.eq_ignore_ascii_case(AUTO_PROFILE))
+    }
+
+    /// The concrete profile new sessions start in; `None` for `default` (or
+    /// when `active_is_auto()` is enabled).
     pub fn active(&self) -> Option<String> {
-        let name = fs::read_to_string(self.root.join(ACTIVE_FILE)).ok()?;
-        let name = normalize(Some(name.trim()))?;
+        let name = self.active_raw()?;
+        if name.eq_ignore_ascii_case(AUTO_PROFILE) {
+            return None;
+        }
+        let name = normalize(Some(&name))?;
         self.exists(Some(&name)).then_some(name)
     }
 
     pub fn set_active(&self, profile: Option<&str>) -> Result<()> {
+        let path = self.root.join(ACTIVE_FILE);
+        if is_auto(profile) {
+            if self.signed_in_count() < 2 {
+                bail!("auto load-balance requires at least two signed-in profiles");
+            }
+            fs::create_dir_all(&self.root)?;
+            return write_atomically(&path, AUTO_PROFILE.as_bytes());
+        }
         let profile = normalize(profile);
         if let Some(name) = &profile {
             self.home(Some(name))?;
         }
-        let path = self.root.join(ACTIVE_FILE);
         match profile {
             None => match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -307,7 +718,11 @@ impl ProfileStore {
         }
         // `remove_dir_all` unlinks symbolic links rather than following them,
         // which is what keeps the real home out of reach here.
-        fs::remove_dir_all(&home).with_context(|| format!("remove {}", home.display()))
+        fs::remove_dir_all(&home).with_context(|| format!("remove {}", home.display()))?;
+        if self.active_is_auto() && self.signed_in_count() < 2 {
+            self.set_active(None)?;
+        }
+        Ok(())
     }
 
     /// Bring a profile's home up to date with the real one and return it. The
@@ -574,6 +989,124 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&staging, path).with_context(|| format!("write {}", path.display()))
 }
 
+#[cfg(not(test))]
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(not(test))]
+fn resolve_agy_binary(
+    agy_cmd: Option<&str>,
+    real_home: &Path,
+    env: &[(String, String)],
+) -> Option<PathBuf> {
+    let search_path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| std::ffi::OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"));
+
+    let find_on_path = |name: &str| -> Option<PathBuf> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = PathBuf::from(trimmed);
+        if candidate.is_absolute() || trimmed.contains(std::path::MAIN_SEPARATOR) {
+            return candidate.is_file().then_some(candidate);
+        }
+        if let Some(paths) = search_path.as_deref() {
+            for dir in std::env::split_paths(paths) {
+                let full = dir.join(trimmed);
+                if full.is_file() {
+                    return Some(full);
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(cmd) = agy_cmd
+        && let Some(found) = find_on_path(cmd)
+    {
+        return Some(found);
+    }
+    if let Some(found) = find_on_path("agy") {
+        return Some(found);
+    }
+    [
+        real_home.join(".local/bin/agy"),
+        real_home.join(".local/share/antigravity/bin/agy"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+#[cfg(not(test))]
+fn probe_profile_usage(
+    binary: &Path,
+    home: &Path,
+    override_home: bool,
+    env: &[(String, String)],
+    now_secs: u64,
+) -> Option<ProfileUsage> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut command = Command::new(binary);
+    command
+        .args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in env {
+        if override_home && k == "HOME" {
+            continue;
+        }
+        command.env(k, v);
+    }
+    if override_home {
+        command.env("HOME", home);
+    }
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut out = stdout;
+        let _ = out.read_to_string(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(USAGE_PROBE_TIMEOUT_SECS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let output = reader.join().ok()?;
+    if status.is_none_or(|s| !s.success()) {
+        return None;
+    }
+    parse_agy_usage_json(&output, now_secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,6 +1180,11 @@ mod tests {
         assert!(validate_name("work").is_ok());
         assert!(validate_name("a-1_b").is_ok());
         assert!(validate_name("default").is_err());
+        assert!(validate_name("auto").is_err());
+        assert!(is_auto(Some("auto")));
+        assert!(is_auto(Some(" AUTO ")));
+        assert!(!is_auto(Some("default")));
+        assert!(!is_auto(None));
         assert!(validate_name("").is_err());
         assert!(validate_name("Work").is_err());
         assert!(validate_name("../x").is_err());
@@ -808,6 +1346,167 @@ mod tests {
 
         assert!(store.bring_conversation("../x", None).is_err());
         assert_eq!(store.bring_conversation("missing", None).unwrap(), None);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn parses_agy_usage_json_with_preamble_and_builds_summary() {
+        let raw = concat!(
+            "Checking quota...\n",
+            r#"{
+              "status": "SUCCESS",
+              "command": {
+                "name": "usage",
+                "data": {
+                  "groups": [
+                    {
+                      "name": "Gemini Models",
+                      "buckets": [
+                        { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.89803379, "reset_time": "2026-12-20T17:21:57Z" },
+                        { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.69867354, "reset_time": "2026-12-14T10:31:47Z" }
+                      ]
+                    },
+                    {
+                      "name": "Claude and GPT models",
+                      "buckets": [
+                        { "id": "3p-weekly", "window": "weekly", "remaining_fraction": 1 },
+                        { "id": "3p-5h", "window": "5h", "remaining_fraction": 1 }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }"#
+        );
+        let usage = parse_agy_usage_json(raw, 1234).expect("parses usage");
+        assert_eq!(usage.gemini_weekly_pct, Some(90));
+        assert_eq!(usage.gemini_5h_pct, Some(70));
+        assert_eq!(usage.third_party_weekly_pct, Some(100));
+        assert_eq!(usage.third_party_5h_pct, Some(100));
+        assert_eq!(usage.effective_remaining_pct(), Some(70));
+        assert_eq!(usage.five_hour_remaining_pct(), Some(70));
+        assert_eq!(usage.weekly_remaining_pct(), Some(90));
+        assert_eq!(usage.reset_time.as_deref(), Some("2026-12-14T10:31:47Z"));
+        assert_eq!(usage.compact_summary().as_deref(), Some("70% 5h · 90% wk"));
+        assert_eq!(usage.updated_at, 1234);
+
+        let error_json = r#"{"status":"ERROR","message":"not logged in"}"#;
+        assert!(parse_agy_usage_json(error_json, 1).is_none());
+    }
+
+    #[test]
+    fn load_balancer_ranks_quota_avoids_exhausted_and_breaks_ties_by_live_sessions() {
+        let u = |h: u8, w: u8| {
+            Some(ProfileUsage {
+                gemini_5h_pct: Some(h),
+                gemini_weekly_pct: Some(w),
+                third_party_5h_pct: Some(100),
+                third_party_weekly_pct: Some(100),
+                reset_time: None,
+                updated_at: 100,
+            })
+        };
+        let profiles = vec![
+            ProfileInfo {
+                name: "default".into(),
+                active: true,
+                signed_in: true,
+                usage: u(60, 80),
+            },
+            ProfileInfo {
+                name: "xinyi".into(),
+                active: false,
+                signed_in: true,
+                usage: u(95, 95),
+            },
+            ProfileInfo {
+                name: "empty".into(),
+                active: false,
+                signed_in: false,
+                usage: u(100, 100),
+            },
+            ProfileInfo {
+                name: "exhausted".into(),
+                active: false,
+                signed_in: true,
+                usage: u(0, 90),
+            },
+        ];
+        assert!(can_load_balance(&profiles));
+        let counts = HashMap::new();
+        assert_eq!(
+            pick_load_balanced(&profiles, &counts).as_deref(),
+            Some("xinyi")
+        );
+
+        // When two accounts have identical quota, fewer live sessions wins.
+        let tied = vec![
+            ProfileInfo {
+                name: "default".into(),
+                active: false,
+                signed_in: true,
+                usage: u(100, 100),
+            },
+            ProfileInfo {
+                name: "xinyi".into(),
+                active: false,
+                signed_in: true,
+                usage: u(100, 100),
+            },
+        ];
+        assert!(machine_active_is_auto(&tied));
+        let mut counts = HashMap::new();
+        counts.insert("default".to_string(), 2);
+        counts.insert("xinyi".to_string(), 0);
+        assert_eq!(pick_load_balanced(&tied, &counts).as_deref(), Some("xinyi"));
+
+        // Only one signed-in profile: load balancing is disabled.
+        let single = vec![
+            ProfileInfo {
+                name: "default".into(),
+                active: true,
+                signed_in: true,
+                usage: u(100, 100),
+            },
+            ProfileInfo {
+                name: "work".into(),
+                active: false,
+                signed_in: false,
+                usage: None,
+            },
+        ];
+        assert!(!can_load_balance(&single));
+        assert!(!machine_active_is_auto(&single));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_active_mode_requires_two_signed_in_profiles_and_clears_on_delete() {
+        let (base, store) = store("auto-mode");
+        let work = store.create("work").unwrap();
+        // Only default is signed in so far: activating auto must be refused.
+        assert!(store.set_active(Some(AUTO_PROFILE)).is_err());
+
+        // Sign in `work`: now auto is allowed and reported with all rows inactive.
+        fs::write(
+            work.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+            "token",
+        )
+        .unwrap();
+        store.set_active(Some(AUTO_PROFILE)).unwrap();
+        assert!(store.active_is_auto());
+        assert_eq!(store.active(), None);
+        let listed = store.list();
+        assert!(can_load_balance(&listed));
+        assert!(machine_active_is_auto(&listed));
+        assert!(listed.iter().all(|p| !p.active));
+
+        // Deleting `work` drops below 2 signed-in profiles and exits auto mode.
+        store.delete("work").unwrap();
+        assert!(!store.active_is_auto());
+        let listed = store.list();
+        assert!(!can_load_balance(&listed));
+        assert!(listed[0].active);
         fs::remove_dir_all(base).unwrap();
     }
 }
