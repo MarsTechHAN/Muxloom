@@ -1271,6 +1271,40 @@ impl WebBackend {
                                 last_rows.clear();
                             }
                         }
+                        "wheel" => {
+                            if let Some(term) = terminal.as_mut() {
+                                let up = msg.get("up").and_then(Value::as_bool).unwrap_or(true);
+                                let lines = msg
+                                    .get("lines")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(3)
+                                    .clamp(1, 20) as usize;
+                                let (rows, cols) = term.screen().size();
+                                let col = cols / 2;
+                                let row = rows / 2;
+                                let event = crossterm::event::MouseEvent {
+                                    kind: if up {
+                                        crossterm::event::MouseEventKind::ScrollUp
+                                    } else {
+                                        crossterm::event::MouseEventKind::ScrollDown
+                                    },
+                                    column: col,
+                                    row,
+                                    modifiers: KeyModifiers::NONE,
+                                };
+                                match term.write_mouse(event, col, row) {
+                                    Ok(true) => {}
+                                    Ok(false) if term.screen().alternate_screen() => {
+                                        let code = if up { KeyCode::Up } else { KeyCode::Down };
+                                        for _ in 0..lines {
+                                            let _ = term
+                                                .write_key(KeyEvent::new(code, KeyModifiers::NONE));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         "refresh" => {
                             if let Some(term) = terminal.as_mut() {
                                 let _ = term.refresh();

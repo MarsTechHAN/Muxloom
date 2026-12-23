@@ -1940,6 +1940,10 @@
 
     onClick('term-scroll-up', () => {
       if (!state.ws) return;
+      if (state.termAlt && state.termOffset === 0 && state.termHistoryText === null) {
+        sendTermKey('PageUp');
+        return;
+      }
       const step = Math.max(8, Math.floor(state.termRows.length * 0.75));
       if (state.termOffset >= state.termScrollback && state.termScrollback > 0) {
         state.ws.send({ type: 'history', lines: 400 });
@@ -1952,6 +1956,10 @@
       if (state.termHistoryText !== null) {
         state.termHistoryText = null;
         renderTerminalScreen();
+        return;
+      }
+      if (state.termAlt && state.termOffset === 0) {
+        sendTermKey('PageDown');
         return;
       }
       const step = Math.max(8, Math.floor(state.termRows.length * 0.75));
@@ -2042,6 +2050,10 @@
         if (Math.abs(acc) >= linePx) {
           const steps = Math.trunc(acc / linePx);
           acc -= steps * linePx;
+          if (state.termAlt && state.termOffset === 0) {
+            state.ws.send({ type: 'wheel', up: steps > 0, lines: Math.abs(steps) });
+            return;
+          }
           // Dragging finger down reveals older scrollback (natural phone scroll).
           const next = Math.max(0, Math.min(state.termScrollback, state.termOffset + steps));
           if (next !== state.termOffset) {
@@ -2052,7 +2064,13 @@
       };
       screen.ontouchend = () => { touchY = null; };
       screen.onwheel = (e) => {
-        if (!state.ws || state.termScrollback <= 0) return;
+        if (!state.ws) return;
+        if (state.termAlt && state.termOffset === 0) {
+          e.preventDefault();
+          state.ws.send({ type: 'wheel', up: e.deltaY < 0, lines: 3 });
+          return;
+        }
+        if (state.termScrollback <= 0) return;
         e.preventDefault();
         const delta = e.deltaY < 0 ? 3 : -3;
         const next = Math.max(0, Math.min(state.termScrollback, state.termOffset + delta));

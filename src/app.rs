@@ -3197,9 +3197,9 @@ impl App {
         if key.code == KeyCode::F(2) && key.modifiers.is_empty() {
             self.terminal_scroll_lock = !self.terminal_scroll_lock;
             self.status_message = if self.terminal_scroll_lock {
-                "Wheel held for Muxloom's history - F2 gives it back".into()
+                "Wheel & PageUp/PageDown held for Muxloom's history - F2 gives them back".into()
             } else {
-                "Wheel back with the application".into()
+                "Wheel & PageUp/PageDown back with the application".into()
             };
             return Action::Continue;
         }
@@ -3763,7 +3763,7 @@ impl App {
                 // the modifier with the wheel at all.
                 if self.terminal_scroll_lock
                     || mouse.modifiers.contains(KeyModifiers::ALT)
-                    || !self.forward_terminal_mouse(mouse)
+                    || !self.forward_terminal_mouse_with_scroll(mouse, 3, true)
                 {
                     self.scroll_at(mouse.column, mouse.row, true);
                 }
@@ -3771,7 +3771,7 @@ impl App {
             MouseEventKind::ScrollDown => {
                 if self.terminal_scroll_lock
                     || mouse.modifiers.contains(KeyModifiers::ALT)
-                    || !self.forward_terminal_mouse(mouse)
+                    || !self.forward_terminal_mouse_with_scroll(mouse, 3, true)
                 {
                     self.scroll_at(mouse.column, mouse.row, false);
                 }
@@ -5276,18 +5276,26 @@ impl App {
     }
 
     fn handle_interactive_key(&mut self, key: KeyEvent) -> Action {
-        // PageUp/PageDown drive muxloom's own scrollback whenever the emulator
-        // has buffered lines to move through. Agents that flow their transcript
-        // off the top of the screen — Claude Code and Codex both do — fill that
-        // buffer, so paging shows their history. An agent painting a
-        // self-contained view on the alternate screen (Codex's Ctrl+T
-        // transcript) leaves it empty and pages that view itself, so forward
-        // the keys to it instead.
-        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
-            && self.attached_scrollback_can_move(key.code == KeyCode::PageUp)
-        {
-            self.page_history(key.code == KeyCode::PageUp);
-            return Action::Continue;
+        // PageUp/PageDown drive muxloom's own scrollback for linear-flow
+        // sessions, while full-screen / alternate-screen applications (such as
+        // agy's alt-screen TUI, Codex's Ctrl+T transcript, OpenCode, vim, less)
+        // own PageUp/PageDown at live. Holding Alt (mirroring Alt+wheel) or
+        // toggling F2 (`terminal_scroll_lock`) lets the user intentionally page
+        // muxloom's daemon history over an alt-screen application.
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let older = key.code == KeyCode::PageUp;
+            let force_history =
+                self.terminal_scroll_lock || key.modifiers.contains(KeyModifiers::ALT);
+            if force_history {
+                if older || self.history_offset > 0 {
+                    self.page_history(older);
+                }
+                return Action::Continue;
+            }
+            if self.attached_scrollback_can_move(older) {
+                self.page_history(older);
+                return Action::Continue;
+            }
         }
         if self.history_offset > 0 {
             self.history_offset = 0;
@@ -5301,37 +5309,37 @@ impl App {
         Action::Continue
     }
 
-    /// Whether muxloom's own scrollback can move in the requested direction for
-    /// the attached terminal. An empty buffer means the agent owns its screen
-    /// and its paging — an alternate-screen overlay keeps no scrollback — so we
-    /// decline and let the key pass through to it. `older` is PageUp (toward
-    /// history).
+    /// Whether muxloom's own scrollback should claim PageUp/PageDown for the
+    /// attached terminal. Any application on the alternate screen — or a
+    /// full-screen mouse-reporting TUI with an empty scrollback — owns its own
+    /// paging at live (`history_offset == 0`), regardless of session kind.
+    /// Once scrolled into Muxloom's history (`history_offset > 0`), both
+    /// PageUp and PageDown stay in Muxloom until back at live. `older` is
+    /// PageUp (toward history).
     fn attached_scrollback_can_move(&mut self, older: bool) -> bool {
         if !self.attached_terminal_for_selected() {
             // Read-only / archived history view: muxloom always owns paging.
             return true;
         }
-        let is_plain_terminal = self
-            .selected_session()
-            .is_some_and(|session| session.kind == AgentKind::Terminal);
         let Some(terminal) = self.terminal.as_mut() else {
             return false;
         };
-        if terminal.max_scrollback() == 0 {
-            if self.history_offset == 0 && is_plain_terminal && terminal.screen().alternate_screen()
-            {
-                // Full-screen terminal programs (vim, less, htop, man) own
-                // PageUp/PageDown on the alternate screen at live.
-                return false;
-            }
-            return older || self.history_offset > 0;
+        if self.history_offset > 0 {
+            return true;
         }
-        if older {
-            true
-        } else {
-            // Only reclaim PageDown while we are actually scrolled up.
-            self.history_offset > 0
+        if terminal.screen().alternate_screen() {
+            // Full-screen alternate-screen TUIs (agy, Codex Ctrl+T, OpenCode,
+            // vim, less, htop, man) own PageUp/PageDown at live.
+            return false;
         }
+        if terminal.max_scrollback() == 0
+            && terminal.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+        {
+            // Full-screen fixed-viewport TUIs on the primary screen that claim
+            // mouse reporting and keep no scrollback also own paging at live.
+            return false;
+        }
+        older
     }
 
     /// Move focus into the recap pane without opening what is selected in it.
@@ -14379,13 +14387,12 @@ impl App {
         ) {
             mouse.modifiers.remove(KeyModifiers::ALT);
         }
-        self.focus = Focus::Recap;
         let column = mouse.column.saturating_sub(inner.x);
         let row = mouse
             .row
             .saturating_sub(inner.y)
             .saturating_add(self.terminal_view_top());
-        if let Some(terminal) = self.terminal.as_mut() {
+        let forwarded = if let Some(terminal) = self.terminal.as_mut() {
             match terminal.write_mouse(mouse, column, row) {
                 Ok(true) => true,
                 Ok(false)
@@ -14420,7 +14427,11 @@ impl App {
             }
         } else {
             false
+        };
+        if forwarded || self.interactive {
+            self.focus = Focus::Recap;
         }
+        forwarded
     }
 
     /// Inner terminal viewport cell rectangle: full-bleed when phone mode
@@ -26128,6 +26139,93 @@ mod tests {
 
         assert!(!app.attached_scrollback_can_move(true));
         assert!(!app.attached_scrollback_can_move(false));
+    }
+
+    #[test]
+    fn agy_alt_screen_and_fullscreen_mouse_tui_own_paging_at_live() {
+        let make_agy = |alt_seq: &[u8]| {
+            let mut app = ux_test_app(vec![Target::local()]);
+            let mut session = waiting_session("muxloomd-agy-alt", "idle");
+            session.kind = AgentKind::Agy;
+            session.needs_attention = false;
+            session.attention_reason = None;
+            app.sessions = vec![session];
+            app.selected_session_id = Some("muxloomd-agy-alt".into());
+            let (mut term, input) = TerminalSession::recording(80, 24);
+            term.process_output_for_test(alt_seq);
+            app.terminal = Some(term);
+            app.terminal_session_id = Some("muxloomd-agy-alt".into());
+            app.pane_layout.recap = Some(Rect::new(0, 0, 80, 24));
+            app.history_offset = 0;
+            app.interactive = true;
+            (app, input)
+        };
+
+        // 1. Agy in alt-screen fullscreen mode (?1049h + ?1003h + ?1006h):
+        //    both PageUp and PageDown at live must forward to agy instead of
+        //    switching into Muxloom's daemon history.
+        let (mut app, input) = make_agy(b"\x1b[?1049h\x1b[?1003h\x1b[?1006hAGY");
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0, "PageUp must not hijack agy alt screen");
+        assert_eq!(input.take(), b"\x1b[5~");
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0);
+        assert_eq!(input.take(), b"\x1b[6~");
+
+        // 2. Alt+PageUp or F2 still lets the user intentionally page Muxloom's
+        //    daemon history over agy's alt screen, without leaking the key.
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT));
+        assert!(
+            app.history_offset > 0,
+            "Alt+PageUp must still enter Muxloom history over alt screen"
+        );
+        assert!(input.take().is_empty(), "Alt+PageUp must not reach agy");
+        // While scrolled into Muxloom history, plain PageDown pages back down.
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0);
+        assert!(input.take().is_empty());
+
+        // With F2 scroll lock engaged, plain PageUp pages Muxloom history too.
+        app.handle_key(KeyEvent::from(KeyCode::F(2)));
+        assert!(app.terminal_scroll_lock);
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(app.history_offset > 0);
+        assert!(input.take().is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0);
+        // Extra PageDown at live under F2 does not spill into agy.
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0);
+        assert!(input.take().is_empty());
+
+        // 3. Full-screen fixed-viewport primary-screen mouse-reporting TUI
+        //    (max_scrollback == 0 + ?1002h/?1006h): also owns PageUp/PageDown.
+        let (mut app, input) = make_agy(b"\x1b[?1002h\x1b[?1006hFULL");
+        assert!(!app.attached_scrollback_can_move(true));
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0);
+        assert_eq!(input.take(), b"\x1b[5~");
+
+        // 4. Scrolling the mouse wheel over an alt-screen mouse-reporting agy
+        //    pane even when not yet in interactive INPUT mode forwards the
+        //    wheel to agy instead of flipping into Muxloom history.
+        let (mut app, input) = make_agy(b"\x1b[?1049h\x1b[?1003h\x1b[?1006hAGY");
+        app.interactive = false;
+        app.focus = Focus::Agents;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.history_offset, 0,
+            "uninteractive wheel over alt-screen agy must not enter Muxloom history"
+        );
+        assert!(
+            !input.take().is_empty(),
+            "wheel must reach agy's mouse protocol"
+        );
     }
 
     #[test]
