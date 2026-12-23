@@ -1,4 +1,4 @@
-use std::{fs, path::Path, time::UNIX_EPOCH};
+use std::{fs, io::Read, path::Path, sync::OnceLock};
 
 use crate::daemon_protocol::PROTOCOL_VERSION;
 
@@ -48,16 +48,24 @@ pub fn current_generation() -> String {
 /// replaced it mid-life is the ordinary reason. It names no file, so two builds
 /// that both say `unknown` are not each other's rebuild either: they compare by
 /// rank alone and settle, rather than handing over on every connection.
+///
+/// Computed once per process: the running binary's bytes never change while it
+/// is executing, and hashing once avoids re-reading the binary on every check.
 fn running_executable_identity() -> String {
-    std::env::current_exe()
-        .ok()
-        .as_deref()
-        .and_then(|running| {
-            let copy = file_identity(running)?;
-            let name = running.file_name()?.to_string_lossy();
-            Some(format!("{name}{IDENTITY_SEPARATOR}{copy}"))
+    static IDENTITY: OnceLock<String> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(|running| {
+                    let copy = file_identity(running)?;
+                    let name = running.file_name()?.to_string_lossy();
+                    Some(format!("{name}{IDENTITY_SEPARATOR}{copy}"))
+                })
+                .unwrap_or_else(|| "unknown".into())
         })
-        .unwrap_or_else(|| "unknown".into())
+        .clone()
 }
 
 /// Between what the executable is called and which copy of it is running. Not
@@ -79,17 +87,64 @@ pub fn stamped_executable_name(stamp: &str) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-/// What tells one file apart from another that has taken its place: how big it
-/// is and when it was written.
+/// What tells one build apart from another that has taken its place: how big it
+/// is and a content fingerprint of its bytes.
+///
+/// Using content rather than mtime guarantees that two byte-for-byte identical
+/// copies of `muxloomd` installed in different paths (for example Homebrew's
+/// `libexec/muxloomd` and `~/.local/share/muxloom/bin/muxloomd`) carry the
+/// exact same generation stamp instead of handing the daemon back and forth on
+/// a few milliseconds of copy-time difference.
+///
+/// Small files (<= 320 KiB) are hashed whole; larger binaries hash their exact
+/// length plus five 64 KiB windows (head — covering Mach-O `LC_UUID` / ELF
+/// build-id — 25%, 50%, 75%, and tail — covering code signatures / linkedit),
+/// keeping generation checks sub-millisecond in release builds and ~10 ms even
+/// on large unoptimized debug binaries.
 fn file_identity(path: &Path) -> Option<String> {
-    let file = fs::metadata(path).ok()?;
-    let written = file
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_millis();
-    Some(format!("{}-{written}", file.len()))
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, SeekFrom};
+
+    const WINDOW: usize = 64 * 1024;
+    const FULL_HASH_LIMIT: u64 = (WINDOW as u64) * 5;
+
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+
+    let mut buffer = [0u8; WINDOW];
+    if len <= FULL_HASH_LIMIT {
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+    } else {
+        let last = len.saturating_sub(WINDOW as u64);
+        let offsets = [0, last / 4, last / 2, (last / 4) * 3, last];
+        for offset in offsets {
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut filled = 0;
+            while filled < WINDOW {
+                let read = file.read(&mut buffer[filled..]).ok()?;
+                if read == 0 {
+                    break;
+                }
+                filled += read;
+            }
+            hasher.update(&buffer[..filled]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(format!("{len}-{hex}"))
 }
 
 #[cfg(unix)]
@@ -302,11 +357,13 @@ mod platform {
         /// Where a muxloom on this machine looks when it was not told
         /// otherwise: the one state directory every other muxloom here finds.
         pub fn the_machines_own() -> Result<Self> {
-            if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-                return Ok(Self::under(PathBuf::from(path).join("muxloom")));
-            }
-            let home = crate::config::home_dir_option().context("HOME is not set")?;
-            Ok(Self::under(home.join(".local/state/muxloom")))
+            let root = if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+                PathBuf::from(path).join("muxloom")
+            } else {
+                let home = crate::config::real_home_dir_option().context("HOME is not set")?;
+                home.join(".local/state/muxloom")
+            };
+            Ok(Self::under(shorter_canonical_path(&root)))
         }
 
         /// Whether this daemon is serving that directory. One serving anywhere
@@ -2183,6 +2240,11 @@ mod platform {
     }
 
     fn serve_with_mode(paths: &DaemonPaths, keeper_mode: KeeperMode) -> Result<()> {
+        // Compute the generation stamp (which hashes the running executable
+        // once) before acquiring the serving lock or binding the socket, so
+        // concurrent clients never see the lock held before the socket exists
+        // or the socket bound before the generation file is written.
+        let generation = current_generation();
         paths.prepare()?;
         // Settled before anything is looked at, and held until this process
         // ends: everything below reads and rewrites the state directory on the
@@ -2212,7 +2274,7 @@ mod platform {
         // up: until this the lock file is still its record, and its record is
         // what says it has gone.
         record_the_serving_daemon(&mut serving);
-        fs::write(&paths.generation, format!("{}\n", current_generation()))?;
+        fs::write(&paths.generation, format!("{generation}\n"))?;
         // Whatever generation was being asked to make way, it has. The ask is
         // keyed by generation and would be ignored anyway, but leaving it lying
         // around only makes the state directory harder to read.
@@ -4938,8 +5000,23 @@ mod platform {
         }
         // A profile is a home of its own; the user's own home needs nothing
         // said, and a value the controller's config set is left to win.
+        // Non-default profiles also force Agy onto file-based token storage so
+        // they never share the macOS login Keychain (or OS keyring) with the
+        // user's default profile, and stamp `MUXLOOM_REAL_HOME` so any child
+        // `muxloomd` invoked from inside the profile can restore the real home
+        // instead of inheriting the longer profile sandbox path.
         if let Some((Some(_), home)) = &profile_home {
+            if let Some(real_home) = crate::config::real_home_dir_option() {
+                keeper_environment.push((
+                    "MUXLOOM_REAL_HOME".into(),
+                    real_home.to_string_lossy().into_owned(),
+                ));
+            }
             keeper_environment.push(("HOME".into(), home.to_string_lossy().into_owned()));
+            keeper_environment.push((
+                crate::profiles::AGY_FORCE_FILE_TOKEN_STORAGE_ENV.into(),
+                "1".into(),
+            ));
         }
         let stamped_profile = profile_home
             .as_ref()
@@ -5434,7 +5511,7 @@ mod platform {
     /// conversation never gets two ids, and one id never gets two.
     /// The machine's Agy profiles, kept beside the rest of this daemon's state.
     fn profile_store(state: &DaemonState) -> Result<crate::profiles::ProfileStore> {
-        let home = crate::config::home_dir_option().context("HOME is not set")?;
+        let home = crate::config::real_home_dir_option().context("HOME is not set")?;
         Ok(crate::profiles::ProfileStore::new(
             state.paths.root.join("profiles"),
             home,
@@ -6472,22 +6549,75 @@ mod platform {
         Ok(())
     }
 
+    /// Canonicalize `path` when doing so produces a strictly shorter path.
+    ///
+    /// Symlinked profile homes (e.g. `<real>/.local/state/muxloom/profiles/<name>/.local/state/muxloom`)
+    /// collapse back to `<real>/.local/state/muxloom`, keeping Unix socket paths
+    /// safely below macOS's 104-byte `sockaddr_un.sun_path` ceiling, while
+    /// leaving already-short paths like `/tmp/...` untouched (where `/private/tmp/...`
+    /// would be longer).
+    fn shorter_canonical_path(path: &Path) -> PathBuf {
+        match fs::canonicalize(path) {
+            Ok(canonical) if canonical.as_os_str().len() < path.as_os_str().len() => canonical,
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// Resolve a socket path's parent directory if canonicalizing it makes the
+    /// path strictly shorter, avoiding `sockaddr_un` length overflows through
+    /// symlinked directories.
+    fn shorter_socket_path(socket_path: &Path) -> PathBuf {
+        let (Some(parent), Some(file_name)) = (socket_path.parent(), socket_path.file_name())
+        else {
+            return socket_path.to_path_buf();
+        };
+        let short_parent = shorter_canonical_path(parent);
+        if short_parent != parent {
+            short_parent.join(file_name)
+        } else {
+            socket_path.to_path_buf()
+        }
+    }
+
+    /// Whether a `connect_keeper` error proves no keeper is listening on the
+    /// socket (as opposed to a transport/path error such as `SUN_LEN` overflow,
+    /// permission denial, or timeout where the keeper may still be alive).
+    fn keeper_connect_error_means_gone(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<io::Error>().is_some_and(|io_error| {
+            matches!(
+                io_error.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            )
+        })
+    }
+
     /// Connect to a keeper socket and read its greeting.
     fn connect_keeper(
         socket_path: &Path,
         patience: Duration,
     ) -> Result<(UnixStream, keeper::KeeperStatus)> {
+        let target = shorter_socket_path(socket_path);
         let deadline = Instant::now() + patience;
         let mut stream = loop {
-            match UnixStream::connect(socket_path) {
+            match UnixStream::connect(&target) {
                 Ok(stream) => break stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    return Err(error).with_context(|| {
+                        format!("keeper socket unreachable at {}", target.display())
+                    });
+                }
                 Err(error) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(20));
                     let _ = error;
                 }
                 Err(error) => {
                     return Err(error).with_context(|| {
-                        format!("keeper never answered at {}", socket_path.display())
+                        format!("keeper never answered at {}", target.display())
                     });
                 }
             }
@@ -6558,10 +6688,19 @@ mod platform {
     /// session cannot be served or archived, and a keeper left running would
     /// hold its child forever.
     fn dismiss_orphan_keeper(socket_path: &Path) {
-        let Ok((mut stream, status)) = connect_keeper(socket_path, Duration::from_millis(300))
-        else {
-            let _ = fs::remove_file(socket_path);
-            return;
+        let (mut stream, status) = match connect_keeper(socket_path, Duration::from_millis(300)) {
+            Ok(connected) => connected,
+            Err(error) => {
+                if keeper_connect_error_means_gone(&error) {
+                    let _ = fs::remove_file(socket_path);
+                } else {
+                    eprintln!(
+                        "muxloomd could not reach orphan keeper socket {}; leaving it intact: {error:#}",
+                        socket_path.display()
+                    );
+                }
+                return;
+            }
         };
         eprintln!(
             "muxloomd dismissing the keeper of unrecorded session {}",
@@ -6666,21 +6805,30 @@ mod platform {
     ) -> Result<bool> {
         let metadata_path = state.paths.sessions.join(format!("{id}.json"));
         let history_path = state.paths.history.join(format!("{id}.ansi"));
-        let Ok((stream, status)) = connect_keeper(socket_path, Duration::from_millis(500)) else {
-            // The keeper is gone and left its socket behind. Retire the record
-            // the way an interrupted daemon's sessions are retired.
-            let _ = fs::remove_file(socket_path);
-            if metadata_path.is_file()
-                && let Ok(Some((id, session))) =
-                    load_persisted_session(&state.paths, &metadata_path)
-            {
-                state
-                    .persisted_sessions
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(id, session);
+        let (stream, status) = match connect_keeper(socket_path, Duration::from_millis(500)) {
+            Ok(connected) => connected,
+            Err(error) if keeper_connect_error_means_gone(&error) => {
+                // The keeper is gone and left its socket behind. Retire the
+                // record the way an interrupted daemon's sessions are retired.
+                let _ = fs::remove_file(socket_path);
+                if metadata_path.is_file()
+                    && let Ok(Some((id, session))) =
+                        load_persisted_session(&state.paths, &metadata_path)
+                {
+                    state
+                        .persisted_sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(id, session);
+                }
+                return Ok(false);
             }
-            return Ok(false);
+            Err(error) => {
+                // Non-definitive failure (e.g. path too long for sockaddr_un,
+                // permission error, or timeout): leave the socket intact so a
+                // live keeper is never unlinked and orphaned.
+                return Err(error);
+            }
         };
         let reading: Result<DaemonSession> = fs::read(&metadata_path)
             .with_context(|| format!("adopted keeper has no metadata {}", metadata_path.display()))
@@ -9685,9 +9833,18 @@ mod platform {
         let executable = std::env::current_exe().context("failed to find muxloomd executable")?;
         let log = open_log(&paths.log)?;
         let error_log = log.try_clone()?;
+        // Resolve the user's real home before scrubbing session variables so a
+        // daemon started from inside a profiled agent (where HOME points at
+        // `<state>/profiles/<name>`) never inherits the profile sandbox as its
+        // own HOME.
+        let real_home = crate::config::real_home_dir_option();
         let mut command = Command::new(executable);
         // The daemon outlives whoever started it, and that is often an agent.
         scrub_inherited_session(&mut command);
+        command.env_remove(crate::profiles::AGY_FORCE_FILE_TOKEN_STORAGE_ENV);
+        if let Some(real_home) = real_home {
+            command.env("HOME", real_home);
+        }
         command
             .arg("serve")
             .current_dir("/")
@@ -13756,6 +13913,140 @@ mod platform {
                 generation_makes_way(&replaced("aaac2e0", "265"), &replaced("4013819", "local")),
                 "a build that genuinely outranks it still says so"
             );
+        }
+
+        /// Two copies of the exact same `muxloomd` binary (for example Homebrew's
+        /// install and `~/.local/share/muxloom/bin/muxloomd`) may differ by a few
+        /// milliseconds in mtime; hashing the contents ensures they carry one
+        /// identity and never trigger handover ping-pong.
+        #[test]
+        fn identical_copies_at_different_mtimes_share_one_file_identity() {
+            let root = PathBuf::from("/tmp").join(format!(
+                "mxl-ident-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            let first = root.join("muxloomd-a");
+            let second = root.join("muxloomd-b");
+            let changed = root.join("muxloomd-c");
+            fs::write(&first, b"identical-muxloomd-binary-bytes").unwrap();
+            thread::sleep(Duration::from_millis(20));
+            fs::write(&second, b"identical-muxloomd-binary-bytes").unwrap();
+            fs::write(&changed, b"different-muxloomd-binary-bytes").unwrap();
+
+            let id_first = crate::daemon::file_identity(&first).unwrap();
+            let id_second = crate::daemon::file_identity(&second).unwrap();
+            let id_changed = crate::daemon::file_identity(&changed).unwrap();
+            assert_eq!(id_first, id_second, "identical bytes must produce identical stamps");
+            assert_ne!(id_first, id_changed, "modified bytes must produce a different stamp");
+
+            let stamp_a = format!("0.5.6:protocol-1:local:local:muxloomd@{id_first}");
+            let stamp_b = format!("0.5.6:protocol-1:local:local:muxloomd@{id_second}");
+            let stamp_c = format!("0.5.6:protocol-1:local:local:muxloomd@{id_changed}");
+            assert!(!generation_makes_way(&stamp_a, &stamp_b));
+            assert!(generation_makes_way(&stamp_a, &stamp_c));
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// A keeper reached through a symlink chain longer than macOS's 104-byte
+        /// `sockaddr_un.sun_path` limit (such as a profile sandbox whose `.local`
+        /// symlinks back to the real home) must collapse to the shorter canonical
+        /// socket path and still be adopted.
+        #[test]
+        fn connect_keeper_shortens_symlinked_long_socket_path() {
+            let state = test_state("long-sock");
+            let paths = state.paths.clone();
+            let session_id = "muxloomd-terminal-1700000000-9-91";
+            let launched = launch_session(
+                &state,
+                session_id.into(),
+                "terminal".into(),
+                "/tmp".into(),
+                "symlink socket test".into(),
+                false,
+                "/bin/cat".into(),
+                vec![],
+                vec![],
+                5,
+                80,
+                24,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let real_socket = keeper::socket_path_for(&paths.keepers, session_id);
+            assert!(real_socket.exists());
+
+            // Build a symlink path to the keepers directory that exceeds 104 bytes.
+            let long_dir = paths
+                .root
+                .join("profiles/very-long-profile-name-exceeding-sun-path-limit/.local/state/muxloom");
+            fs::create_dir_all(long_dir.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&paths.root, &long_dir).unwrap();
+            let long_socket = long_dir
+                .join("keepers")
+                .join(real_socket.file_name().unwrap());
+            assert!(
+                long_socket.as_os_str().len() >= 104,
+                "test path must exceed sun_path limit: {}",
+                long_socket.display()
+            );
+
+            state.draining.store(true, Ordering::Release);
+            drop(launched);
+            drop(state);
+
+            let restarted = Arc::new(DaemonState::new(paths.clone(), KeeperMode::InProcess));
+            let adopted = adopt_keeper_session(&restarted, session_id, &long_socket)
+                .expect("canonicalizing symlinked keeper path must allow adoption");
+            assert!(adopted, "live keeper must be adopted, not retired");
+            assert!(real_socket.exists(), "socket must remain intact");
+
+            daemon_session(&restarted, session_id)
+                .unwrap()
+                .stop()
+                .unwrap();
+            discard_root(paths.root);
+        }
+
+        /// When connecting to a keeper fails for a reason that does not prove
+        /// the keeper exited (such as a path-length `InvalidInput` error),
+        /// `adopt_keeper_session` must leave the socket file intact and report
+        /// the error instead of unlinking a live keeper's socket and archiving
+        /// the session.
+        #[test]
+        fn adopt_keeper_session_does_not_unlink_socket_on_non_gone_connect_error() {
+            let state = test_state("keep-sock");
+            let paths = state.paths.clone();
+            let session_id = "muxloomd-terminal-1700000000-9-92";
+            // Create a real directory (not a symlink) whose path exceeds 104 bytes
+            // so canonicalization cannot shrink it below SUN_LEN.
+            let deep = paths.root.join(
+                "aaaaaaaaaa/bbbbbbbbbb/cccccccccc/dddddddddd/eeeeeeeeee/ffffffffff/gggggggggg",
+            );
+            fs::create_dir_all(&deep).unwrap();
+            let unreachable_socket = deep.join("1234567890abcdef.sock");
+            fs::write(&unreachable_socket, b"sentinel").unwrap();
+            assert!(unreachable_socket.as_os_str().len() >= 104);
+
+            let result = adopt_keeper_session(&state, session_id, &unreachable_socket);
+            assert!(
+                result.is_err(),
+                "path-too-long must surface as an error, not a quiet retirement"
+            );
+            assert!(
+                unreachable_socket.exists(),
+                "a non-gone connect error must never unlink the socket file"
+            );
+
+            discard_root(paths.root);
         }
 
         /// Asking is not the same as being allowed to insist. Equal rank asks

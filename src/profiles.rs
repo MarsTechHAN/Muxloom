@@ -46,6 +46,13 @@ pub const AUTO_PROFILE: &str = "auto";
 
 /// Where Agy keeps an account and its conversations, under a home.
 const AGY_DATA: &str = "antigravity-cli";
+/// Per-account unified session marker that Agy writes directly under `~/.gemini`.
+const AGY_UNIFIED_SESSION_FILE: &str = "antigravity-unified-session";
+/// Environment variable that tells Agy (`>= 1.6.1`) to bypass the OS keyring /
+/// macOS login Keychain and store OAuth tokens in `$HOME/.gemini/antigravity-cli/`
+/// instead. Must be set for every non-default profile so profiles do not share
+/// a single system Keychain entry.
+pub const AGY_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 /// The legacy file a signed-in Agy keeps its credentials in; newer unified
 /// logins write `antigravity-oauth-token-unified`.
 #[cfg(test)]
@@ -61,13 +68,13 @@ const USAGE_CACHE_TTL_SECS: u64 = 180;
 #[cfg(not(test))]
 const USAGE_PROBE_TIMEOUT_SECS: u64 = 6;
 
-/// Whether an Agy account is signed in under `home`.
+/// Whether a file-based Agy OAuth token exists under `home`.
 ///
 /// Older Agy logins write `antigravity-oauth-token`, newer unified OAuth
 /// logins write `antigravity-oauth-token-unified`, and standalone builds may
 /// use `jetski-standalone-oauth-token*`. Companion empty marker files such as
 /// `antigravity-oauth-token-unified-session` do not count as signed in.
-fn is_signed_in(home: &Path) -> bool {
+fn has_file_token(home: &Path) -> bool {
     let data = home.join(".gemini").join(AGY_DATA);
     let Ok(entries) = fs::read_dir(&data) else {
         return false;
@@ -83,6 +90,44 @@ fn is_signed_in(home: &Path) -> bool {
             .metadata()
             .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
     })
+}
+
+/// Whether the macOS login Keychain holds an Agy OAuth token for the user's
+/// `default` profile. Queries metadata only (never `-w`) so it never prompts.
+#[cfg(all(target_os = "macos", not(test)))]
+fn has_macos_keychain_token() -> bool {
+    use std::process::{Command, Stdio};
+
+    ["antigravity-unified", "antigravity"]
+        .into_iter()
+        .any(|account| {
+            Command::new("/usr/bin/security")
+                .args(["find-generic-password", "-s", "gemini", "-a", account])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+}
+
+#[cfg(not(all(target_os = "macos", not(test))))]
+fn has_macos_keychain_token() -> bool {
+    false
+}
+
+/// Whether an Agy account is signed in under `home`.
+///
+/// Non-default profiles always run with [`AGY_FORCE_FILE_TOKEN_STORAGE_ENV`],
+/// so their credentials live exclusively on disk. The `default` profile may
+/// also be signed in via the macOS login Keychain.
+fn is_signed_in_for(home: &Path, is_default: bool) -> bool {
+    has_file_token(home) || (is_default && has_macos_keychain_token())
+}
+
+#[cfg(test)]
+fn is_signed_in(home: &Path) -> bool {
+    is_signed_in_for(home, true)
 }
 
 /// Remaining quota for one Agy profile, probed from `agy usage --json`.
@@ -495,7 +540,7 @@ impl ProfileStore {
                 .chain(self.names().into_iter().map(Some))
                 .filter_map(|opt_name| {
                     let home = self.home_path(opt_name.as_deref());
-                    if !is_signed_in(&home) {
+                    if !is_signed_in_for(&home, opt_name.is_none()) {
                         return None;
                     }
                     let key = display(opt_name.as_deref()).to_string();
@@ -547,7 +592,8 @@ impl ProfileStore {
             .chain(self.names().into_iter().map(Some))
             .map(|name| {
                 let home = self.home_path(name.as_deref());
-                (name, is_signed_in(&home))
+                let is_default = name.is_none();
+                (name, is_signed_in_for(&home, is_default))
             })
             .collect();
         let signed_in_count = raw.iter().filter(|(_, signed)| *signed).count();
@@ -573,7 +619,7 @@ impl ProfileStore {
     fn signed_in_count(&self) -> usize {
         std::iter::once(None)
             .chain(self.names().into_iter().map(Some))
-            .filter(|name| is_signed_in(&self.home_path(name.as_deref())))
+            .filter(|name| is_signed_in_for(&self.home_path(name.as_deref()), name.is_none()))
             .count()
     }
 
@@ -741,7 +787,13 @@ impl ProfileStore {
             .with_context(|| format!("create {}", real_gemini.join("config").display()))?;
         let gemini = home.join(".gemini");
         ensure_real_dir(&gemini)?;
-        mirror(&real_gemini, &gemini, &[AGY_DATA])?;
+        mirror(&real_gemini, &gemini, &[AGY_DATA, AGY_UNIFIED_SESSION_FILE])?;
+        let unified_session = gemini.join(AGY_UNIFIED_SESSION_FILE);
+        if fs::symlink_metadata(&unified_session)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            let _ = fs::remove_file(&unified_session);
+        }
         let data = gemini.join(AGY_DATA);
         ensure_real_dir(&data)?;
         // A new account starts with the user's preferences — model, trusted
@@ -1065,13 +1117,14 @@ fn probe_profile_usage(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     for (k, v) in env {
-        if override_home && k == "HOME" {
+        if override_home && (k == "HOME" || k == AGY_FORCE_FILE_TOKEN_STORAGE_ENV) {
             continue;
         }
         command.env(k, v);
     }
     if override_home {
         command.env("HOME", home);
+        command.env(AGY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
     }
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
@@ -1259,10 +1312,20 @@ mod tests {
         );
         assert!(!data.join(AGY_TOKEN).exists(), "credentials never copy");
 
-        // Something added to the real home later shows up on the next launch.
+        // Something added to the real home later shows up on the next launch,
+        // except per-account markers like `antigravity-unified-session`.
         fs::write(store.real_home().join(".newrc"), "").unwrap();
+        let real_unified = store.real_home().join(".gemini").join(AGY_UNIFIED_SESSION_FILE);
+        fs::write(&real_unified, "").unwrap();
+        // Even if an older muxloom version symlinked it, prepare() cleans it up.
+        let profile_unified = home.join(".gemini").join(AGY_UNIFIED_SESSION_FILE);
+        link(&real_unified, &profile_unified).unwrap();
         store.prepare(Some("work")).unwrap();
         assert!(home.join(".newrc").exists());
+        assert!(
+            fs::symlink_metadata(&profile_unified).is_err(),
+            "unified session marker must not be symlinked across profiles"
+        );
 
         let listed = store.list();
         assert_eq!(listed[0].name, "default");

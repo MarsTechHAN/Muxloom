@@ -616,6 +616,46 @@ pub(crate) fn home_dir_option() -> Option<PathBuf> {
         })
 }
 
+/// The user's real home directory, unwrapping a muxloom profile's isolated
+/// `HOME` (`<state>/profiles/<name>`) when invoked from inside a profiled
+/// session.
+///
+/// A profiled session runs with `HOME=<state>/profiles/<name>` so the agent
+/// keeps its own credentials and transcripts, while its `.local` symlink points
+/// back to `<real_home>/.local`. Machine-level sites — `DaemonPaths`,
+/// `muxloomd serve`, profile management, and MCP registration — must resolve
+/// the real home rather than the profile sandbox; otherwise a daemon spawned
+/// from inside a profiled agent inherits the longer profile path, which on
+/// macOS can push `keepers/<hash>.sock` past the 104-byte `sockaddr_un` limit.
+pub(crate) fn real_home_dir_option() -> Option<PathBuf> {
+    if let Some(real) = home_variable("MUXLOOM_REAL_HOME").and_then(usable_home) {
+        return Some(real);
+    }
+    let home = home_dir_option()?;
+    Some(unwrap_profile_home(&home).unwrap_or(home))
+}
+
+/// If `home` is a muxloom profile sandbox (`<state>/profiles/<name>`) whose
+/// `.local` symlink points back to `<real_home>/.local`, return `<real_home>`.
+#[cfg(unix)]
+fn unwrap_profile_home(home: &Path) -> Option<PathBuf> {
+    let parent = home.parent()?;
+    if parent.file_name().and_then(|name| name.to_str()) != Some("profiles") {
+        return None;
+    }
+    let target = fs::read_link(home.join(".local")).ok()?;
+    if target.file_name().and_then(|name| name.to_str()) != Some(".local") {
+        return None;
+    }
+    let real_home = target.parent()?.to_path_buf();
+    (real_home != home && real_home.is_absolute()).then_some(real_home)
+}
+
+#[cfg(not(unix))]
+fn unwrap_profile_home(_home: &Path) -> Option<PathBuf> {
+    None
+}
+
 /// [`home_dir_option`] for the paths that have always used `.` when no home
 /// was named: the default config, state and debug locations, the legacy
 /// migration paths, and `~` expansion in configuration values.
@@ -1169,6 +1209,7 @@ mod tests {
     fn a_missing_home_is_refused_by_the_sites_that_need_one() {
         let _variables = HomeVariables::clearing(&[
             "HOME",
+            "MUXLOOM_REAL_HOME",
             "USERPROFILE",
             "HOMEDRIVE",
             "HOMEPATH",
@@ -1221,6 +1262,7 @@ mod tests {
         let profile = scratch_root("windows-profile");
         let variables = HomeVariables::clearing(&[
             "HOME",
+            "MUXLOOM_REAL_HOME",
             "USERPROFILE",
             "HOMEDRIVE",
             "HOMEPATH",
@@ -1259,5 +1301,39 @@ mod tests {
             );
         }
         fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_home_unwraps_a_profile_sandbox_even_without_muxloom_real_home() {
+        let _lock = crate::permissions::test_env::lock();
+        let base = scratch_root("real-home-unwrap");
+        let real_home = base.join("real");
+        let state = real_home.join(".local/state/muxloom");
+        let profile_home = state.join("profiles/shihao");
+        fs::create_dir_all(&profile_home).unwrap();
+        std::os::unix::fs::symlink(real_home.join(".local"), profile_home.join(".local")).unwrap();
+
+        let variables = HomeVariables::clearing(&[
+            "HOME",
+            "MUXLOOM_REAL_HOME",
+            "XDG_STATE_HOME",
+        ]);
+        variables.set("HOME", &profile_home);
+
+        // Even when an older session did not stamp MUXLOOM_REAL_HOME, the
+        // `.local` symlink inside `profiles/<name>` leads back to real_home.
+        assert_eq!(real_home_dir_option(), Some(real_home.clone()));
+        assert_eq!(
+            crate::daemon::DaemonPaths::the_machines_own().unwrap().root,
+            state
+        );
+
+        // When MUXLOOM_REAL_HOME is stamped, it wins directly.
+        let explicit = base.join("explicit-real");
+        variables.set("MUXLOOM_REAL_HOME", &explicit);
+        assert_eq!(real_home_dir_option(), Some(explicit));
+
+        fs::remove_dir_all(&base).unwrap();
     }
 }

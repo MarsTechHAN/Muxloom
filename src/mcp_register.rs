@@ -178,7 +178,7 @@ pub fn register_for_this_daemon(serves_the_machines_state: bool) -> Result<Vec<P
     if !wanted(setting.as_deref(), serves_the_machines_state) {
         return Ok(Vec::new());
     }
-    let Some(home) = crate::config::home_dir_option() else {
+    let Some(home) = crate::config::real_home_dir_option() else {
         bail!("no home directory to register an MCP server in");
     };
     let entry = ServerEntry::for_this_machine()?;
@@ -1176,7 +1176,7 @@ pub fn trust_directory_for_this_daemon(
     if !wanted(setting.as_deref(), serves_the_machines_state) {
         return Ok(Vec::new());
     }
-    let Some(home) = crate::config::home_dir_option() else {
+    let Some(home) = crate::config::real_home_dir_option() else {
         bail!("no home directory to record a trusted directory in");
     };
     trust_directory(&home, kind, directory)
