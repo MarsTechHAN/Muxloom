@@ -6616,9 +6616,8 @@ mod platform {
                     let _ = error;
                 }
                 Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("keeper never answered at {}", target.display())
-                    });
+                    return Err(error)
+                        .with_context(|| format!("keeper never answered at {}", target.display()));
                 }
             }
         };
@@ -13941,8 +13940,14 @@ mod platform {
             let id_first = crate::daemon::file_identity(&first).unwrap();
             let id_second = crate::daemon::file_identity(&second).unwrap();
             let id_changed = crate::daemon::file_identity(&changed).unwrap();
-            assert_eq!(id_first, id_second, "identical bytes must produce identical stamps");
-            assert_ne!(id_first, id_changed, "modified bytes must produce a different stamp");
+            assert_eq!(
+                id_first, id_second,
+                "identical bytes must produce identical stamps"
+            );
+            assert_ne!(
+                id_first, id_changed,
+                "modified bytes must produce a different stamp"
+            );
 
             let stamp_a = format!("0.5.6:protocol-1:local:local:muxloomd@{id_first}");
             let stamp_b = format!("0.5.6:protocol-1:local:local:muxloomd@{id_second}");
@@ -13985,9 +13990,9 @@ mod platform {
             assert!(real_socket.exists());
 
             // Build a symlink path to the keepers directory that exceeds 104 bytes.
-            let long_dir = paths
-                .root
-                .join("profiles/very-long-profile-name-exceeding-sun-path-limit/.local/state/muxloom");
+            let long_dir = paths.root.join(
+                "profiles/very-long-profile-name-exceeding-sun-path-limit/.local/state/muxloom",
+            );
             fs::create_dir_all(long_dir.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&paths.root, &long_dir).unwrap();
             let long_socket = long_dir

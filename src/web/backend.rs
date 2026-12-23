@@ -1274,11 +1274,11 @@ impl WebBackend {
                         "wheel" => {
                             if let Some(term) = terminal.as_mut() {
                                 let up = msg.get("up").and_then(Value::as_bool).unwrap_or(true);
-                                let lines = msg
-                                    .get("lines")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(3)
-                                    .clamp(1, 20) as usize;
+                                let lines =
+                                    msg.get("lines")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(3)
+                                        .clamp(1, 20) as usize;
                                 let (rows, cols) = term.screen().size();
                                 let col = cols / 2;
                                 let row = rows / 2;

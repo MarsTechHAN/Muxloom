@@ -789,9 +789,7 @@ impl ProfileStore {
         ensure_real_dir(&gemini)?;
         mirror(&real_gemini, &gemini, &[AGY_DATA, AGY_UNIFIED_SESSION_FILE])?;
         let unified_session = gemini.join(AGY_UNIFIED_SESSION_FILE);
-        if fs::symlink_metadata(&unified_session)
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
+        if fs::symlink_metadata(&unified_session).is_ok_and(|meta| meta.file_type().is_symlink()) {
             let _ = fs::remove_file(&unified_session);
         }
         let data = gemini.join(AGY_DATA);
@@ -1315,7 +1313,10 @@ mod tests {
         // Something added to the real home later shows up on the next launch,
         // except per-account markers like `antigravity-unified-session`.
         fs::write(store.real_home().join(".newrc"), "").unwrap();
-        let real_unified = store.real_home().join(".gemini").join(AGY_UNIFIED_SESSION_FILE);
+        let real_unified = store
+            .real_home()
+            .join(".gemini")
+            .join(AGY_UNIFIED_SESSION_FILE);
         fs::write(&real_unified, "").unwrap();
         // Even if an older muxloom version symlinked it, prepare() cleans it up.
         let profile_unified = home.join(".gemini").join(AGY_UNIFIED_SESSION_FILE);

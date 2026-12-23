@@ -26166,7 +26166,10 @@ mod tests {
         //    switching into Muxloom's daemon history.
         let (mut app, input) = make_agy(b"\x1b[?1049h\x1b[?1003h\x1b[?1006hAGY");
         app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
-        assert_eq!(app.history_offset, 0, "PageUp must not hijack agy alt screen");
+        assert_eq!(
+            app.history_offset, 0,
+            "PageUp must not hijack agy alt screen"
+        );
         assert_eq!(input.take(), b"\x1b[5~");
         app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         assert_eq!(app.history_offset, 0);

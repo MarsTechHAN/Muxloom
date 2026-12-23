@@ -1314,11 +1314,7 @@ mod tests {
         fs::create_dir_all(&profile_home).unwrap();
         std::os::unix::fs::symlink(real_home.join(".local"), profile_home.join(".local")).unwrap();
 
-        let variables = HomeVariables::clearing(&[
-            "HOME",
-            "MUXLOOM_REAL_HOME",
-            "XDG_STATE_HOME",
-        ]);
+        let variables = HomeVariables::clearing(&["HOME", "MUXLOOM_REAL_HOME", "XDG_STATE_HOME"]);
         variables.set("HOME", &profile_home);
 
         // Even when an older session did not stamp MUXLOOM_REAL_HOME, the
