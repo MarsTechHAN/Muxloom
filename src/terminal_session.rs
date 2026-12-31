@@ -579,6 +579,10 @@ impl TerminalSession {
         self.closed
     }
 
+    pub fn is_daemon(&self) -> bool {
+        self.daemon.is_some()
+    }
+
     pub fn resize(&mut self, width: u16, height: u16) -> Result<()> {
         let width = width.max(20);
         let height = height.max(5);
@@ -608,6 +612,16 @@ impl TerminalSession {
         }
         debug::log("pty", format!("resized to {width}x{height}"));
         self.activity.note_redraw(now_ms());
+        self.width = width;
+        self.height = height;
+        // When attached to a daemon that announces PTY geometry in-band via
+        // `OSC 1337;MuxloomSize=WxH`, keep `self.parser` synced to the daemon's
+        // true PTY dimensions until the in-band marker arrives. This prevents
+        // line-wrap corruption on both in-flight pre-resize bytes and
+        // multi-viewer sessions where another active viewer owns the PTY size.
+        if self.daemon.is_some() && self.inline.daemon_tracks_pty_size() {
+            return Ok(());
+        }
         if !self.sync_tail.is_empty() {
             let tail = std::mem::take(&mut self.sync_tail);
             self.inline.process(&mut self.parser, &tail);
@@ -625,8 +639,6 @@ impl TerminalSession {
             scrolled,
         );
         self.inline.reset();
-        self.width = width;
-        self.height = height;
         Ok(())
     }
 
@@ -733,12 +745,19 @@ impl TerminalSession {
 
     pub fn write_mouse(&mut self, event: MouseEvent, column: u16, row: u16) -> Result<bool> {
         let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let clamped_col = if cols > 0 {
+            column.min(cols - 1)
+        } else {
+            column
+        };
+        let clamped_row = if rows > 0 { row.min(rows - 1) } else { row };
         let Some(bytes) = mouse_report(
             screen.mouse_protocol_mode(),
             screen.mouse_protocol_encoding(),
             event,
-            column,
-            row,
+            clamped_col,
+            clamped_row,
         ) else {
             return Ok(false);
         };
@@ -1305,6 +1324,16 @@ pub(crate) struct InlineScrollback {
     capture_primary_snapshot: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
     primary_snapshot: Option<Vec<u8>>,
+    osc_buf: Vec<u8>,
+    daemon_tracks_pty_size: bool,
+}
+
+/// In-band OSC marker emitted by `muxloomd` at the start of every PTY snapshot
+/// and immediately before every PTY resize so all attached viewers synchronize
+/// their local `vt100::Parser` dimensions to the child's actual `TIOCGWINSZ`.
+#[cfg(any(unix, test))]
+pub(crate) fn muxloom_size_osc(columns: u16, rows: u16) -> Vec<u8> {
+    format!("\x1b]1337;MuxloomSize={columns}x{rows}\x07").into_bytes()
 }
 
 impl Default for InlineScrollback {
@@ -1339,6 +1368,8 @@ impl Default for InlineScrollback {
             pending_zwj: false,
             capture_primary_snapshot: false,
             primary_snapshot: None,
+            osc_buf: Vec::new(),
+            daemon_tracks_pty_size: false,
         }
     }
 }
@@ -1378,6 +1409,7 @@ impl InlineScrollback {
         self.question_private = false;
         self.other_private = false;
         self.str_is_osc = false;
+        self.osc_buf.clear();
         self.primary_footer_top = None;
         self.primary_region = None;
         self.alt_region = None;
@@ -1422,6 +1454,10 @@ impl InlineScrollback {
 
     pub(crate) fn alternate_scroll(&self) -> bool {
         self.alternate_scroll
+    }
+
+    pub(crate) fn daemon_tracks_pty_size(&self) -> bool {
+        self.daemon_tracks_pty_size
     }
 
     #[cfg(any(unix, test))]
@@ -1892,6 +1928,9 @@ impl InlineScrollback {
                         }
                         b']' | b'P' | b'X' | b'^' | b'_' => {
                             self.str_is_osc = byte == b']';
+                            if self.str_is_osc {
+                                self.osc_buf.clear();
+                            }
                             let raw = std::mem::take(&mut self.pending);
                             parser.process(&raw);
                             self.scan = Scan::Str;
@@ -2072,24 +2111,62 @@ impl InlineScrollback {
                 Scan::Str => {
                     if byte == 0x1b {
                         self.scan = Scan::StrEscape;
+                        parser.process(&bytes[index..=index]);
                     } else if self.str_is_osc && byte == 0x07 {
                         self.scan = Scan::Ground;
+                        parser.process(&bytes[index..=index]);
+                        self.finish_osc(parser);
+                    } else {
+                        if self.str_is_osc && self.osc_buf.len() < 64 {
+                            self.osc_buf.push(byte);
+                        }
+                        parser.process(&bytes[index..=index]);
                     }
-                    parser.process(&bytes[index..=index]);
                 }
                 Scan::StrEscape => {
+                    let was_osc = self.str_is_osc && byte == b'\\';
                     self.scan = match byte {
                         b'\\' => Scan::Ground,
                         0x1b => Scan::StrEscape,
                         _ => Scan::Str,
                     };
                     parser.process(&bytes[index..=index]);
+                    if was_osc {
+                        self.finish_osc(parser);
+                    }
                 }
             }
         }
         if let Some(start) = ground_start {
             parser.process(&bytes[start..]);
         }
+    }
+
+    fn finish_osc(&mut self, parser: &mut vt100::Parser) {
+        if self.capture_primary_snapshot {
+            self.osc_buf.clear();
+            return;
+        }
+        if let Some(rest) = self.osc_buf.strip_prefix(b"1337;MuxloomSize=")
+            && let Ok(spec) = std::str::from_utf8(rest)
+            && let Some((cols_str, rows_str)) = spec.split_once('x')
+            && let (Ok(cols), Ok(rows)) = (cols_str.parse::<u16>(), rows_str.parse::<u16>())
+        {
+            let cols = cols.clamp(20, REPLAY_COLUMNS_LIMIT);
+            let rows = rows.clamp(5, 500);
+            self.daemon_tracks_pty_size = true;
+            if parser.screen().size() != (rows, cols) {
+                let scrolled = resize_parser(parser, rows, cols);
+                let in_alt = parser.screen().alternate_screen();
+                self.on_resize(in_alt, rows, cols, scrolled);
+                self.primary_footer_top = None;
+                self.primary_region = None;
+                self.alt_region = None;
+                self.last_cell_pos = None;
+                self.pending_zwj = false;
+            }
+        }
+        self.osc_buf.clear();
     }
 
     fn finish_csi(&mut self, parser: &mut vt100::Parser, final_byte: u8) {
@@ -5077,5 +5154,52 @@ mod tests {
         assert_eq!(inline.cur_extra(), 0);
         assert_eq!(inline.region_sequence(), None);
         assert_eq!(inline.extra_attrs(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn in_band_muxloom_size_osc_synchronizes_parser_across_multi_viewer_resizes() {
+        // Viewer A opens at 100x30 while connected to a daemon session.
+        let mut parser = vt100::Parser::new(30, 100, SCROLLBACK_LINES);
+        let mut inline = InlineScrollback::default();
+
+        // Stream starts at 100x30 with a row at line 25 and long unwrapped text.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&muxloom_size_osc(100, 30));
+        stream.extend_from_slice(b"\x1b[?1049h\x1b[2J");
+        stream.extend_from_slice(b"\x1b[1;1HWIDE-HEADER-".as_slice());
+        stream.extend_from_slice(&b"X".repeat(70));
+        stream.extend_from_slice(b"\x1b[25;1HGHOST-ROW-25");
+        inline.process(&mut parser, &stream);
+
+        assert!(inline.daemon_tracks_pty_size());
+        assert_eq!(parser.screen().size(), (30, 100));
+        assert!(parser.screen().contents().contains("GHOST-ROW-25"));
+        // At width 100, an 82-col line stayed on row 0 without wrapping onto row 1.
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "");
+
+        // Now Viewer B (50x15) becomes active on the same PTY: in-band size OSC
+        // arrives immediately before the child's 50x15 repaint in the SAME read!
+        let mut mixed_chunk = Vec::new();
+        mixed_chunk.extend_from_slice(&muxloom_size_osc(50, 15));
+        mixed_chunk.extend_from_slice(b"\x1b[2J\x1b[1;1H");
+        mixed_chunk.extend_from_slice(&b"A".repeat(55));
+        mixed_chunk.extend_from_slice(b"\x1b[15;1HNARROW-FOOTER");
+        inline.process(&mut parser, &mixed_chunk);
+
+        assert_eq!(parser.screen().size(), (15, 50));
+        // Wrapped cleanly at column 50 onto row 1 (`55 - 50 = 5` A's on row 1).
+        assert_eq!(parser.screen().cell(1, 4).unwrap().contents(), "A");
+        assert_eq!(parser.screen().cell(1, 5).unwrap().contents(), "");
+        // No ghost row 25 survives, and row 14 holds the 50x15 footer.
+        let rendered = parser.screen().contents();
+        assert!(!rendered.contains("GHOST-ROW-25"), "{rendered:?}");
+        assert!(rendered.contains("NARROW-FOOTER"), "{rendered:?}");
+
+        // Viewer B disconnects -> daemon restores PTY to 100x30 in-band.
+        let mut restore = muxloom_size_osc(100, 30);
+        restore.extend_from_slice(b"\x1b[2J\x1b[30;1HRESTORED-FOOTER-30");
+        inline.process(&mut parser, &restore);
+        assert_eq!(parser.screen().size(), (30, 100));
+        assert!(parser.screen().contents().contains("RESTORED-FOOTER-30"));
     }
 }

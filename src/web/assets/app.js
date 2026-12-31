@@ -510,6 +510,8 @@
     }
     const { cols, rows } = measureTerminalGrid();
     state.termCols = cols;
+    state.sentTermCols = cols;
+    state.sentTermRows = rows;
     state.wsStatus = 'connecting';
     updateTerminalHeaderMeta();
 
@@ -533,10 +535,21 @@
           state.termHistoryText = msg.text || '';
           renderTerminalScreen();
         } else if (msg.type === 'closed') {
+          const closedId = s.id;
           state.wsStatus = 'closed';
-          showToast('Session ended');
           updateTerminalHeaderMeta();
-          refreshSnapshot(true);
+          Promise.resolve(refreshSnapshot(true)).then(() => {
+            if (
+              state.activeSession &&
+              state.activeSession.id === closedId &&
+              !state.activeSession.dead &&
+              state.wsStatus === 'closed'
+            ) {
+              connectActiveTerminal();
+            } else {
+              showToast('Session ended');
+            }
+          });
         } else if (msg.type === 'error') {
           showToast(msg.message || 'Terminal error');
         }
@@ -546,6 +559,8 @@
         updateTerminalHeaderMeta();
         if (wsState === 'open' && state.activeSession && state.ws) {
           const grid = measureTerminalGrid();
+          state.sentTermCols = grid.cols;
+          state.sentTermRows = grid.rows;
           state.ws.send({
             type: 'attach',
             target: state.activeSession.target_id,
@@ -561,7 +576,9 @@
   function resizeActiveTerminal() {
     if (!state.activeSession || !state.ws || state.wsStatus !== 'open') return;
     const { cols, rows } = measureTerminalGrid();
-    if (cols !== state.termCols || rows !== state.termRows.length) {
+    if (cols !== state.sentTermCols || rows !== state.sentTermRows) {
+      state.sentTermCols = cols;
+      state.sentTermRows = rows;
       state.ws.send({ type: 'resize', cols, rows });
     }
   }

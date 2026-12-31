@@ -204,8 +204,8 @@ mod platform {
             render_delivery,
         },
         terminal_session::{
-            Anchor, InlineScrollback, REPLAY_COLUMNS_LIMIT, format_screen_state, page_has_content,
-            render_history_page, resize_parser, widest_column,
+            Anchor, InlineScrollback, REPLAY_COLUMNS_LIMIT, format_screen_state, muxloom_size_osc,
+            page_has_content, render_history_page, resize_parser, widest_column,
         },
     };
 
@@ -239,6 +239,12 @@ mod platform {
     const FORWARD_CAPABILITY: &str = "tcp-forward-v1";
     /// Reporting which TCP ports the far end is listening on.
     const LISTENERS_CAPABILITY: &str = "tcp-listeners-v1";
+    /// Multi-viewer PTY geometry synchronization (`OSC 1337;MuxloomSize=WxH`)
+    /// and sequence-gated subscriber snapshots.
+    const MULTI_ATTACH_CAPABILITY: &str = "multi-attach-size-v1";
+    /// How long the most recently typing viewer retains priority over passive
+    /// resize requests from other simultaneously attached viewers.
+    const ACTIVE_VIEWER_LEASE_MS: u64 = 10_000;
     /// The most triggers one daemon keeps at a time. Each one costs a screen
     /// render per output frame on the session it watches; a set this long is a
     /// client that stopped cleaning up after itself.
@@ -654,6 +660,9 @@ mod platform {
         inherited_lines: OnceLock<usize>,
         columns: AtomicU16,
         rows: AtomicU16,
+        /// Monotonic generation incremented on every PTY resize so delayed
+        /// adoption-repaint restores never overwrite a newer viewer resize.
+        resize_gen: AtomicU64,
         /// True once the currently running child process has emitted at least
         /// one byte of live output (as opposed to history replayed at `at == 0`
         /// during adoption or in-place revival).
@@ -845,8 +854,13 @@ mod platform {
 
     #[derive(Clone)]
     struct Subscriber {
+        client_id: u64,
         stream_id: u32,
         writer: Arc<Mutex<UnixStream>>,
+        after_seq: u64,
+        columns: u16,
+        rows: u16,
+        last_active_ms: u64,
     }
 
     enum ClientStream {
@@ -2783,6 +2797,7 @@ mod platform {
         outbound.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
         let writer = Arc::new(Mutex::new(outbound));
         let flow = Arc::new(StreamFlow::default());
+        let client_id = state.next_subscriber.fetch_add(1, Ordering::Relaxed);
         let mut subscriptions: HashMap<u32, ClientStream> = HashMap::new();
         let result = (|| -> Result<()> {
             while let Some(frame) = Frame::read_from(&mut stream)? {
@@ -2815,9 +2830,13 @@ mod platform {
                         state.in_flight.fetch_add(1, Ordering::AcqRel);
                         thread::spawn(move || {
                             let _in_flight = RequestGuard(Arc::clone(&state));
-                            if let Err(error) =
-                                handle_request(&writer, &state, frame.request_id, request)
-                            {
+                            if let Err(error) = handle_request_for_client(
+                                &writer,
+                                &state,
+                                client_id,
+                                frame.request_id,
+                                request,
+                            ) {
                                 let _ = write_response(
                                     &writer,
                                     frame.request_id,
@@ -2847,65 +2866,24 @@ mod platform {
                                     ..
                                 } => {
                                     let session = daemon_session(&state, &session_id)?;
-                                    // Capture the size before the resize so we can tell
-                                    // whether this attach actually changed the viewport.
-                                    // A changed size means the daemon's parser just
-                                    // reflowed the old-size screen, so a snapshot taken
-                                    // now is an intermediate frame, not the live one.
-                                    let pre_cols = session.columns.load(Ordering::Relaxed);
-                                    let pre_rows = session.rows.load(Ordering::Relaxed);
-                                    // Adoption rebuilt this screen from a bounded tail of
-                                    // history: a partial frame for an app that
-                                    // differential-renders. The first attach must force a
-                                    // full repaint instead of shipping the snapshot. The
-                                    // flag is only cleared once this attach has actually
-                                    // delivered its preamble or snapshot: an attach that
-                                    // errors out partway (or is abandoned mid-mash) must
-                                    // not burn the one repaint chance the next good
-                                    // attach gets.
+                                    let req_cols = columns.max(20);
+                                    let req_rows = rows.max(5);
+                                    let has_existing_subscribers = !session
+                                        .subscribers
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .is_empty();
                                     let rebuilt = session.screen_rebuilt.load(Ordering::Relaxed);
-                                    session.resize(columns, rows)?;
-                                    let size_changed = pre_cols
-                                        != session.columns.load(Ordering::Relaxed)
-                                        || pre_rows != session.rows.load(Ordering::Relaxed);
+                                    // Only resize the child PTY on attach when no other
+                                    // viewer is currently watching: a passive second
+                                    // viewer must not yank or flash the active viewer's
+                                    // layout just by opening the tab. Its local parser
+                                    // receives the true PTY size via `OSC 1337;MuxloomSize`.
+                                    if !has_existing_subscribers {
+                                        session.resize(req_cols, req_rows)?;
+                                    }
                                     let subscriber_id =
                                         state.next_subscriber.fetch_add(1, Ordering::Relaxed);
-                                    // One payload, sent first: the daemon's absolute view of the
-                                    // live screen. When the parser mirrors the child's real
-                                    // screen, it is the full snapshot (modes + row dump) and
-                                    // that is exactly the live screen.
-                                    //
-                                    // Two cases break that mirror, and both leave a frame the
-                                    // app has not painted: an attach that CHANGED the size
-                                    // (the parser just reflowed the old-size content into the
-                                    // new size — a stale intermediate frame), and a fresh
-                                    // adoption (the screen was rebuilt by replaying a bounded
-                                    // history tail that starts mid-stream, so most cells were
-                                    // never painted at all). In both, a full-screen TUI agent
-                                    // repaints itself on SIGWINCH: send the snapshot behind the
-                                    // mode preamble (alt buffer, scroll region, clear), nudge
-                                    // the child with a two-frame resize, and let the app's own
-                                    // repaint — already streaming as live frames — paint over
-                                    // it. The nudge is what corrects the stale frame; the
-                                    // snapshot is what the client has to look at until it
-                                    // arrives, and if it never arrives. That nudge only applies
-                                    // to agent kinds that are full-screen TUIs: a plain terminal
-                                    // (or any unknown kind) has no such repaint, so it is sent
-                                    // the snapshot on its own.
-                                    //
-                                    // No scrollback seed goes out here any more: rendering a
-                                    // redraw-heavy session's history costs seconds, and while it
-                                    // ran the snapshot waited behind it, so the client committed
-                                    // a partial live frame and sat on it. Older history is paged
-                                    // on demand through read_history when the client scrolls past
-                                    // its own emulator buffer.
-                                    let on_alt = {
-                                        let screen = session
-                                            .screen
-                                            .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                        screen.screen().alternate_screen()
-                                    };
                                     let kind = session
                                         .metadata
                                         .lock()
@@ -2921,32 +2899,13 @@ mod platform {
                                             | Some(AgentKind::Pi)
                                             | Some(AgentKind::Agy)
                                     );
-                                    // For an adoption, `on_alt` cannot gate the force path: the mirror was
-                                    // rebuilt by replaying only the bounded history tail
-                                    // (RECENT_OUTPUT_LIMIT), and a real alt-screen agent
-                                    // enters the alt buffer once, at startup, which a
-                                    // multi-megabyte transcript pushes out of any such
-                                    // tail. The replayed parser therefore reads primary
-                                    // even though the running child is genuinely on alt,
-                                    // so an adopted alt screen must force the repaint on
-                                    // the rebuilt flag alone, whatever the mirror reports.
-                                    // A size change without a rebuild still needs the live
-                                    // mirror's alt flag to choose: only an alt-screen TUI
-                                    // repaints on the SIGWINCH the nudge sends, and a
-                                    // primary-mode session (a kind running a plain child,
-                                    // say) has no such repaint to lean on and keeps the
-                                    // snapshot. The preamble echoes the mirror's state,
-                                    // but the child's own post-SIGWINCH repaint re-emits
-                                    // the correct alt entry, so a mismatched preamble byte
-                                    // on the adopted path is self-corrected.
-                                    let force_repaint =
-                                        repaints_on_resize && (rebuilt || (on_alt && size_changed));
-                                    // Atomically capture the screen snapshot and
-                                    // register the subscriber while holding this
-                                    // connection's writer lock so no live frame
-                                    // can interleave before StreamOpened or
-                                    // mid-snapshot, and no output is lost in a
-                                    // registration gap.
+                                    // When `rebuilt` is set (adopted after a daemon
+                                    // upgrade from a bounded history tail), force one
+                                    // spaced two-frame SIGWINCH nudge so differential
+                                    // TUIs repaint their complete screen. When only the
+                                    // size changed above, `session.resize` already sent
+                                    // a single real `TIOCSWINSZ` at `(req_cols, req_rows)`.
+                                    let force_repaint = repaints_on_resize && rebuilt;
                                     let opened_frame = Frame::json(
                                         FrameKind::OpenStream,
                                         frame.stream_id,
@@ -2965,13 +2924,28 @@ mod platform {
                                                 .screen
                                                 .lock()
                                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                            let snapshot_seq =
+                                                session.screen_seq.load(Ordering::Acquire);
                                             let inline = session
                                                 .inline
                                                 .lock()
                                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                            let title = session
+                                                .activity
+                                                .lock()
+                                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                                .title()
+                                                .map(str::to_string);
                                             let snapshot = ManagedSession::format_screen_snapshot(
-                                                &screen, &inline,
+                                                &screen,
+                                                &inline,
+                                                title.as_deref(),
                                             );
+                                            let initial_active_ms = if has_existing_subscribers {
+                                                0
+                                            } else {
+                                                now_ms()
+                                            };
                                             session
                                                 .subscribers
                                                 .lock()
@@ -2979,8 +2953,13 @@ mod platform {
                                                 .insert(
                                                     subscriber_id,
                                                     Subscriber {
+                                                        client_id,
                                                         stream_id: frame.stream_id,
                                                         writer: Arc::clone(&writer),
+                                                        after_seq: snapshot_seq,
+                                                        columns: req_cols,
+                                                        rows: req_rows,
+                                                        last_active_ms: initial_active_ms,
                                                     },
                                                 );
                                             snapshot
@@ -2999,27 +2978,36 @@ mod platform {
                                         }
                                     }
                                     if force_repaint {
-                                        // Clamp before computing the nudge, and
-                                        // nudge narrower (never wider than the
-                                        // client parser) so even if a fast child
-                                        // samples TIOCGWINSZ between the two
-                                        // ioctls, its frame never wraps past the
-                                        // client's right edge. Post-open nudge
-                                        // failures are best-effort: StreamOpened
-                                        // is already on the wire.
-                                        let effective_columns = columns.max(20);
-                                        let nudge_columns = if effective_columns > 20 {
-                                            effective_columns - 1
+                                        let active_cols =
+                                            session.columns.load(Ordering::Relaxed).max(20);
+                                        let active_rows =
+                                            session.rows.load(Ordering::Relaxed).max(5);
+                                        let nudge_columns = if active_cols > 20 {
+                                            active_cols - 1
                                         } else {
-                                            effective_columns + 1
+                                            active_cols + 1
                                         };
-                                        if let Err(error) = session
-                                            .resize(nudge_columns, rows)
-                                            .and_then(|()| session.resize(effective_columns, rows))
+                                        if let Err(error) =
+                                            session.resize(nudge_columns, active_rows)
                                         {
                                             eprintln!(
                                                 "muxloomd attach repaint nudge failed for {session_id}: {error:#}"
                                             );
+                                        } else {
+                                            let nudge_gen =
+                                                session.resize_gen.load(Ordering::Acquire);
+                                            thread::sleep(Duration::from_millis(15));
+                                            if session.resize_gen.load(Ordering::Acquire)
+                                                == nudge_gen
+                                            {
+                                                if let Err(error) =
+                                                    session.resize(active_cols, active_rows)
+                                                {
+                                                    eprintln!(
+                                                        "muxloomd attach repaint restore failed for {session_id}: {error:#}"
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     session.screen_rebuilt.store(false, Ordering::Relaxed);
@@ -3114,9 +3102,10 @@ mod platform {
                         if let Some(stream) = subscriptions.get_mut(&frame.stream_id) {
                             let payload = frame.decoded_payload()?;
                             match stream {
-                                ClientStream::Pty { session, .. } => {
-                                    session.write_input(&payload)?
-                                }
+                                ClientStream::Pty {
+                                    session,
+                                    subscriber_id,
+                                } => session.write_subscriber_input(*subscriber_id, &payload)?,
                                 ClientStream::Upload {
                                     file, remaining, ..
                                 } => {
@@ -3277,11 +3266,7 @@ mod platform {
                 session,
                 subscriber_id,
             } => {
-                session
-                    .subscribers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&subscriber_id);
+                session.remove_subscriber(subscriber_id);
                 Ok(())
             }
             ClientStream::Upload {
@@ -3318,11 +3303,7 @@ mod platform {
                 session,
                 subscriber_id,
             } => {
-                session
-                    .subscribers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&subscriber_id);
+                session.remove_subscriber(subscriber_id);
             }
             ClientStream::Upload { temporary_path, .. } => {
                 let _ = fs::remove_file(temporary_path);
@@ -3333,9 +3314,20 @@ mod platform {
         }
     }
 
+    #[cfg(test)]
     fn handle_request(
         writer: &Arc<Mutex<UnixStream>>,
         state: &Arc<DaemonState>,
+        request_id: u64,
+        request: DaemonRequest,
+    ) -> Result<()> {
+        handle_request_for_client(writer, state, 0, request_id, request)
+    }
+
+    fn handle_request_for_client(
+        writer: &Arc<Mutex<UnixStream>>,
+        state: &Arc<DaemonState>,
+        client_id: u64,
         request_id: u64,
         request: DaemonRequest,
     ) -> Result<()> {
@@ -3373,6 +3365,7 @@ mod platform {
                             "media-v1".into(),
                             FORWARD_CAPABILITY.into(),
                             LISTENERS_CAPABILITY.into(),
+                            MULTI_ATTACH_CAPABILITY.into(),
                             "handover-drain-v1".into(),
                             "triggers-v1".into(),
                             TALK_CAPABILITY.into(),
@@ -3611,7 +3604,7 @@ mod platform {
                 columns,
                 rows,
             } => {
-                daemon_session(state, &session_id)?.resize(columns, rows)?;
+                daemon_session(state, &session_id)?.resize_for_client(client_id, columns, rows)?;
                 write_response(writer, request_id, &DaemonResponse::Ack)
             }
             DaemonRequest::SendInput { session_id, bytes } => {
@@ -5679,6 +5672,7 @@ mod platform {
             line_count: AtomicUsize::new(0),
             columns: AtomicU16::new(columns.max(20)),
             rows: AtomicU16::new(rows.max(5)),
+            resize_gen: AtomicU64::new(0),
             live_output_heard: AtomicBool::new(false),
             live_composer_ready: AtomicBool::new(false),
             live_screen: Mutex::new(
@@ -7038,8 +7032,8 @@ mod platform {
                 match keeper::read_frame(&mut stream) {
                     Ok(Some((keeper::frame::DATA, payload))) => {
                         session.last_output.store(now_ms(), Ordering::Relaxed);
-                        session.record_output(&payload);
-                        session.broadcast(&payload);
+                        let seq = session.record_output(&payload);
+                        session.broadcast(seq, &payload);
                         // Every byte this session produces passes here, so a
                         // daemon nobody armed pays one relaxed load for it.
                         if state.armed.load(Ordering::Relaxed) > 0 {
@@ -7771,6 +7765,7 @@ mod platform {
             line_count: AtomicUsize::new(0),
             columns: AtomicU16::new(columns),
             rows: AtomicU16::new(rows),
+            resize_gen: AtomicU64::new(0),
             live_output_heard: AtomicBool::new(false),
             live_composer_ready: AtomicBool::new(false),
             live_screen: Mutex::new(None),
@@ -8732,6 +8727,7 @@ mod platform {
             {
                 return Ok(());
             }
+            self.resize_gen.fetch_add(1, Ordering::AcqRel);
             self.columns.store(columns, Ordering::Relaxed);
             self.rows.store(rows, Ordering::Relaxed);
             self.activity
@@ -8760,10 +8756,117 @@ mod platform {
             {
                 let _ = resize_parser(live_parser, rows, columns);
             }
+            // Announce the new PTY dimensions in-band to every attached viewer
+            // before delivering `SIGWINCH` to the keeper child so post-resize
+            // redraw frames are parsed at `(columns, rows)` everywhere.
+            self.broadcast(0, &muxloom_size_osc(columns, rows));
             let mut payload = [0u8; 4];
             payload[..2].copy_from_slice(&columns.to_be_bytes());
             payload[2..].copy_from_slice(&rows.to_be_bytes());
             self.keeper_frame(keeper::frame::RESIZE, &payload)
+        }
+
+        fn resize_for_client(&self, client_id: u64, columns: u16, rows: u16) -> Result<()> {
+            let cols = columns.max(20);
+            let rows = rows.max(5);
+            let now = now_ms();
+            let (yield_to_other, matching_streams) = {
+                let mut subscribers = self
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut my_latest = 0u64;
+                let mut other_latest = 0u64;
+                let mut streams = Vec::new();
+                for sub in subscribers.values_mut() {
+                    if sub.client_id == client_id {
+                        sub.columns = cols;
+                        sub.rows = rows;
+                        my_latest = my_latest.max(sub.last_active_ms);
+                        streams.push((sub.stream_id, Arc::clone(&sub.writer)));
+                    } else {
+                        other_latest = other_latest.max(sub.last_active_ms);
+                    }
+                }
+                let yield_to_other = other_latest > my_latest
+                    && now.saturating_sub(other_latest) < ACTIVE_VIEWER_LEASE_MS;
+                if !yield_to_other {
+                    for sub in subscribers.values_mut() {
+                        if sub.client_id == client_id {
+                            sub.last_active_ms = now;
+                        }
+                    }
+                }
+                (yield_to_other, streams)
+            };
+            if yield_to_other {
+                let cur_cols = self.columns.load(Ordering::Relaxed);
+                let cur_rows = self.rows.load(Ordering::Relaxed);
+                let osc = muxloom_size_osc(cur_cols, cur_rows);
+                for (stream_id, writer) in matching_streams {
+                    let _ = write_frame(&writer, &Frame::data(stream_id, 0, &osc, true));
+                }
+                return Ok(());
+            }
+            self.resize(cols, rows)
+        }
+
+        fn write_subscriber_input(&self, subscriber_id: u64, bytes: &[u8]) -> Result<()> {
+            let is_focus_event = bytes == b"\x1b[I" || bytes == b"\x1b[O";
+            if is_focus_event {
+                let multi = self
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len()
+                    > 1;
+                // Do not let a secondary viewer losing window focus tell the
+                // child TUI that focus was lost while another viewer is still
+                // watching it, and never treat passive focus events as typing.
+                if multi && bytes == b"\x1b[O" {
+                    return Ok(());
+                }
+                return self.write_input(bytes);
+            }
+            let target_size = {
+                let now = now_ms();
+                let mut subscribers = self
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                subscribers.get_mut(&subscriber_id).map(|sub| {
+                    sub.last_active_ms = now;
+                    (sub.columns, sub.rows)
+                })
+            };
+            if let Some((cols, rows)) = target_size
+                && (self.columns.load(Ordering::Relaxed) != cols
+                    || self.rows.load(Ordering::Relaxed) != rows)
+            {
+                let _ = self.resize(cols, rows);
+            }
+            self.write_input(bytes)
+        }
+
+        fn remove_subscriber(&self, subscriber_id: u64) {
+            let restore_size = {
+                let mut subscribers = self
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                subscribers.remove(&subscriber_id);
+                subscribers
+                    .iter()
+                    .max_by_key(|(id, sub)| (sub.last_active_ms, **id))
+                    .map(|(_, sub)| (sub.columns, sub.rows))
+            };
+            if let Some((cols, rows)) = restore_size
+                && !self.stopped()
+                && (self.columns.load(Ordering::Relaxed) != cols
+                    || self.rows.load(Ordering::Relaxed) != rows)
+            {
+                let _ = self.resize(cols, rows);
+            }
         }
 
         /// Note that something was just submitted to this session, which is
@@ -8935,8 +9038,14 @@ mod platform {
             out
         }
 
-        fn format_screen_snapshot(screen: &vt100::Parser, inline: &InlineScrollback) -> Vec<u8> {
+        fn format_screen_snapshot(
+            screen: &vt100::Parser,
+            inline: &InlineScrollback,
+            title: Option<&str>,
+        ) -> Vec<u8> {
             let view = screen.screen();
+            let (rows, cols) = view.size();
+            let size_osc = muxloom_size_osc(cols.max(20), rows.max(5));
             let mut out = Vec::new();
             if view.alternate_screen()
                 && let Some(primary) = inline.primary_snapshot()
@@ -8945,9 +9054,17 @@ mod platform {
                 // alt-screen after attaching on alt returns to the real
                 // primary screen rather than a blank buffer.
                 out.extend_from_slice(b"\x1b[?1049l\x1b[2J");
+                out.extend_from_slice(&size_osc);
                 out.extend_from_slice(primary);
             }
             out.extend_from_slice(&Self::screen_preamble(view));
+            out.extend_from_slice(&size_osc);
+            if let Some(title) = title {
+                let clean: String = title.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    out.extend_from_slice(format!("\x1b]0;{clean}\x07").as_bytes());
+                }
+            }
             out.extend_from_slice(&format_screen_state(view, inline));
             if let Some(region) = inline.region_sequence() {
                 out.extend_from_slice(b"\x1b7");
@@ -8976,7 +9093,13 @@ mod platform {
                 .inline
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Self::format_screen_snapshot(&screen, &inline)
+            let title = self
+                .activity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .title()
+                .map(str::to_string);
+            Self::format_screen_snapshot(&screen, &inline, title.as_deref())
         }
 
         /// Take in everything the session has just written: the screen the
@@ -9048,19 +9171,19 @@ mod platform {
         }
 
         /// `bytes` does not belong in it.
-        fn record_output(&self, bytes: &[u8]) {
-            self.record_output_at(bytes, now_ms());
+        fn record_output(&self, bytes: &[u8]) -> u64 {
+            self.record_output_at(bytes, now_ms())
         }
 
         /// [`Self::record_output`] for bytes heard at `at` — or replayed out
         /// of a record rather than heard, with `at == 0`: a replayed frame
         /// says what the session drew, not what it is doing.
-        fn record_output_at(&self, bytes: &[u8], at: u64) {
+        fn record_output_at(&self, bytes: &[u8], at: u64) -> u64 {
             self.line_count.fetch_add(
                 bytes.iter().filter(|&&byte| byte == b'\n').count(),
                 Ordering::Relaxed,
             );
-            {
+            let seq = {
                 let mut screen = self
                     .screen
                     .lock()
@@ -9072,12 +9195,13 @@ mod platform {
                 // Before the grid moves, so a reading that has not yet taken
                 // this lock cannot mistake the picture it is about to get for
                 // the one it already has.
-                self.screen_seq.fetch_add(1, Ordering::AcqRel);
+                let next_seq = self.screen_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 // Route through the same InlineScrollback the client uses so the
                 // daemon's screen state stays consistent with what a client
                 // would render (scroll-region rewriting included).
                 inline.process(&mut screen, bytes);
-            }
+                next_seq
+            };
             self.activity
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -9113,6 +9237,7 @@ mod platform {
                     }
                 }
             }
+            seq
         }
 
         /// Where a plain terminal's cursor sits, for reading whether the
@@ -9130,7 +9255,7 @@ mod platform {
             }
         }
 
-        fn broadcast(&self, bytes: &[u8]) {
+        fn broadcast(&self, seq: u64, bytes: &[u8]) {
             let subscribers = self
                 .subscribers
                 .lock()
@@ -9138,6 +9263,9 @@ mod platform {
                 .clone();
             let mut failed = Vec::new();
             for (subscriber_id, subscriber) in subscribers {
+                if seq != 0 && seq <= subscriber.after_seq {
+                    continue;
+                }
                 if write_frame(
                     &subscriber.writer,
                     &Frame::data(subscriber.stream_id, 0, bytes, true),
@@ -16536,8 +16664,13 @@ mod platform {
                 .insert(
                     1,
                     Subscriber {
+                        client_id: 1,
                         stream_id: 7,
                         writer: Arc::clone(&connection),
+                        after_seq: 0,
+                        columns: 80,
+                        rows: 24,
+                        last_active_ms: 0,
                     },
                 );
 
@@ -16556,7 +16689,7 @@ mod platform {
                 if !attached() {
                     break;
                 }
-                session.broadcast(&payload);
+                session.broadcast(1, &payload);
             }
             assert!(
                 !attached(),
@@ -20400,6 +20533,153 @@ mod platform {
             }
             drop(client);
             handle.join().unwrap().unwrap();
+            discard_root(paths.root);
+        }
+
+        #[test]
+        fn multi_attach_preserves_active_pty_geometry_syncs_viewers_and_prevents_duplicate_chunks()
+        {
+            let state = test_state("multiattach");
+            let paths = state.paths.clone();
+            let session_id = "muxloomd-agy-multiattach";
+            let session = launch_session(
+                &state,
+                session_id.into(),
+                "agy".into(),
+                "/tmp".into(),
+                "multiattach".into(),
+                false,
+                "/bin/cat".into(),
+                vec![],
+                vec![],
+                1,
+                110,
+                36,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            session.record_output(b"\x1b]0;Agy Working\x07\x1b[?1049h\x1b[1;1HHEADER-110");
+
+            // Viewer A attaches first at 110x36.
+            let (mut client_a, server_a) = UnixStream::pair().unwrap();
+            client_a
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let state_a = Arc::clone(&state);
+            let handle_a = thread::spawn(move || serve_client(server_a, state_a));
+            let snap_a = first_attach_payload(&mut client_a, session_id, 110, 36).unwrap();
+            assert!(snap_a.contains("\x1b]1337;MuxloomSize=110x36\x07"));
+            assert!(snap_a.contains("HEADER-110"));
+            assert_eq!(session.columns.load(Ordering::Relaxed), 110);
+            assert_eq!(session.rows.load(Ordering::Relaxed), 36);
+
+            // Simulate the `record_output` -> `OpenStream::Pty` -> `broadcast` race:
+            // `record_output` runs BEFORE Viewer B opens its stream, and `broadcast`
+            // with that `seq` runs AFTER Viewer B registers. Viewer B MUST NOT get
+            // `"ONCE-ONLY"` twice!
+            let raced_seq = session.record_output(b"\r\nONCE-ONLY");
+
+            // Viewer B passively attaches at 50x18 while Viewer A owns 110x36.
+            let (mut client_b, server_b) = UnixStream::pair().unwrap();
+            client_b
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .unwrap();
+            let state_b = Arc::clone(&state);
+            let handle_b = thread::spawn(move || serve_client(server_b, state_b));
+            let snap_b = first_attach_payload(&mut client_b, session_id, 50, 18).unwrap();
+
+            // 1. Passive Viewer B did NOT yank Viewer A's 110x36 PTY size, and
+            //    received 110x36 + window title in its snapshot!
+            assert_eq!(session.columns.load(Ordering::Relaxed), 110);
+            assert_eq!(session.rows.load(Ordering::Relaxed), 36);
+            assert!(
+                snap_b.contains("\x1b]1337;MuxloomSize=110x36\x07"),
+                "passive second viewer must learn the active 110x36 PTY size: {snap_b:?}"
+            );
+            assert!(
+                snap_b.contains("\x1b]0;Agy Working\x07"),
+                "late-joining viewer must receive the current window title: {snap_b:?}"
+            );
+            assert_eq!(snap_b.matches("ONCE-ONLY").count(), 1, "{snap_b:?}");
+
+            // Now fire the delayed `broadcast(raced_seq, ...)` from before Viewer B attached:
+            // Viewer A gets it once; Viewer B must skip it (`raced_seq <= after_seq`)!
+            session.broadcast(raced_seq, b"\r\nONCE-ONLY");
+            let mut extra_b = String::new();
+            while let Ok(Some(frame)) = Frame::read_from(&mut client_b) {
+                if frame.kind == FrameKind::Data && frame.stream_id == stream::PTY_BASE {
+                    extra_b.push_str(&String::from_utf8_lossy(&frame.decoded_payload().unwrap()));
+                }
+            }
+            assert!(
+                !extra_b.contains("ONCE-ONLY"),
+                "sequence gate must prevent duplicate post-snapshot broadcast on Viewer B: {extra_b:?}"
+            );
+
+            // 2. Passive focus-out `\x1b[O` from Viewer B must NOT steal PTY geometry!
+            Frame::data(stream::PTY_BASE, 0, b"\x1b[O", false)
+                .write_to(&mut client_b)
+                .unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(session.columns.load(Ordering::Relaxed), 110);
+            assert_eq!(session.rows.load(Ordering::Relaxed), 36);
+
+            // 3. Viewer B types real input -> PTY promotes to Viewer B's 50x18 and
+            //    broadcasts `OSC 1337;MuxloomSize=50x18` to Viewer A!
+            Frame::data(stream::PTY_BASE, 0, b"hi\r", false)
+                .write_to(&mut client_b)
+                .unwrap();
+            let mut stream_a = String::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !stream_a.contains("\x1b]1337;MuxloomSize=50x18\x07")
+            {
+                if let Ok(Some(frame)) = Frame::read_from(&mut client_a)
+                    && frame.kind == FrameKind::Data
+                    && frame.stream_id == stream::PTY_BASE
+                {
+                    stream_a.push_str(&String::from_utf8_lossy(&frame.decoded_payload().unwrap()));
+                }
+            }
+            assert_eq!(session.columns.load(Ordering::Relaxed), 50);
+            assert_eq!(session.rows.load(Ordering::Relaxed), 18);
+            assert!(
+                stream_a.contains("\x1b]1337;MuxloomSize=50x18\x07"),
+                "Viewer A must receive in-band 50x18 size notification: {stream_a:?}"
+            );
+
+            // 4. Viewer B closes its stream -> daemon automatically restores PTY
+            //    back to Viewer A's 110x36 and broadcasts `OSC 1337;MuxloomSize=110x36`!
+            Frame::new(FrameKind::CloseStream, stream::PTY_BASE, 0, Vec::new())
+                .write_to(&mut client_b)
+                .unwrap();
+            let mut restored_a = String::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline
+                && !restored_a.contains("\x1b]1337;MuxloomSize=110x36\x07")
+            {
+                if let Ok(Some(frame)) = Frame::read_from(&mut client_a)
+                    && frame.kind == FrameKind::Data
+                    && frame.stream_id == stream::PTY_BASE
+                {
+                    restored_a
+                        .push_str(&String::from_utf8_lossy(&frame.decoded_payload().unwrap()));
+                }
+            }
+            assert_eq!(session.columns.load(Ordering::Relaxed), 110);
+            assert_eq!(session.rows.load(Ordering::Relaxed), 36);
+            assert!(
+                restored_a.contains("\x1b]1337;MuxloomSize=110x36\x07"),
+                "Viewer A must be restored to 110x36 when Viewer B disconnects: {restored_a:?}"
+            );
+
+            session.stop().unwrap();
+            drop(client_b);
+            drop(client_a);
+            handle_b.join().unwrap().unwrap();
+            handle_a.join().unwrap().unwrap();
             discard_root(paths.root);
         }
 

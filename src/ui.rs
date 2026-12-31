@@ -2411,9 +2411,11 @@ fn render_vt_screen(
     };
     {
         let buffer = frame.buffer_mut();
-        for row in 0..area.height.min(rows - top) {
+        let draw_rows = area.height.min(rows.saturating_sub(top));
+        let draw_cols = area.width.min(cols);
+        for row in 0..draw_rows {
             let mut skip_next = false;
-            for col in 0..area.width.min(cols) {
+            for col in 0..draw_cols {
                 if skip_next {
                     skip_next = false;
                     continue;
@@ -2439,15 +2441,15 @@ fn render_vt_screen(
                         owned_contents.as_str()
                     }
                 };
-                let next_blank = col + 1 < area.width
+                let next_blank = col + 1 < draw_cols
                     && screen.cell(top + row, col + 1).is_none_or(|next| {
                         let c = next.contents();
                         c.is_empty() || c == " "
                     });
-                // A pane narrower than the grid ends where it ends: a wide
-                // glyph whose second half lies past it would be drawn over
-                // the border.
-                let clipped = source.is_wide() && col + 1 >= area.width;
+                // A pane narrower than the grid (or a narrower active PTY grid
+                // inside a wider pane) ends where `draw_cols` ends: a wide
+                // glyph whose second half lies past it must not spill over.
+                let clipped = source.is_wide() && col + 1 >= draw_cols;
                 let symbol = if contents.is_empty() || clipped {
                     " "
                 } else {
@@ -2456,7 +2458,7 @@ fn render_vt_screen(
                     // 1-cell slot and left the next cell blank, allow room=2 so
                     // the full glyph renders cleanly across both cells instead
                     // of being stripped or replaced by a dot.
-                    let can_span_next = !source.is_wide() && col + 1 < area.width && next_blank;
+                    let can_span_next = !source.is_wide() && col + 1 < draw_cols && next_blank;
                     let chosen = if override_grapheme.is_some()
                         && (source.is_wide() || can_span_next)
                         && UnicodeWidthStr::width(contents) <= 2
@@ -2485,7 +2487,7 @@ fn render_vt_screen(
                 buffer[(area.x + col, area.y + row)]
                     .set_symbol(symbol)
                     .set_style(style);
-                if (source.is_wide() || symbol_width > 1) && col + 1 < area.width {
+                if (source.is_wide() || symbol_width > 1) && col + 1 < draw_cols {
                     // Explicitly clear and style the continuation cell so a
                     // stale symbol or background never lingers when vt100 and
                     // ratatui disagree on width.

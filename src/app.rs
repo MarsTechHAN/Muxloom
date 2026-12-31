@@ -6145,7 +6145,8 @@ impl App {
             self.clear_pending_terminal();
             self.interactive = take_input;
             self.history_offset = 0;
-            if let Some(terminal) = self.terminal.as_mut()
+            if take_input
+                && let Some(terminal) = self.terminal.as_mut()
                 && let Err(error) = terminal.sync_daemon_size()
             {
                 debug::log("pty", format!("sync daemon size failed: {error:#}"));
@@ -6279,14 +6280,23 @@ impl App {
         }
         match outcome {
             Ok(mut terminal) => {
-                // Nudge managed agents so differential TUIs repaint cleanly;
-                // skip plain shells where a spurious SIGWINCH duplicates shell
-                // prompts and breaks prompt wrapping.
+                // Legacy tmux sessions still use a client-side refresh nudge;
+                // muxloomd sessions ship an authoritative live snapshot and
+                // handle adoption repaints on the daemon without forcing a
+                // passive second viewer to yank another viewer's PTY size.
                 let is_plain_terminal = self
                     .selected_session()
                     .is_some_and(|session| session.kind == AgentKind::Terminal);
-                if !is_plain_terminal && let Err(error) = terminal.refresh() {
+                if !terminal.is_daemon()
+                    && !is_plain_terminal
+                    && let Err(error) = terminal.refresh()
+                {
                     debug::log("pty", format!("attach refresh failed: {error:#}"));
+                }
+                if pending.take_input
+                    && let Err(error) = terminal.sync_daemon_size()
+                {
+                    debug::log("pty", format!("attach sync daemon size failed: {error:#}"));
                 }
                 self.pending_terminal = Some(terminal);
                 self.pending_terminal_session_id = Some(pending.session_id);
@@ -6376,8 +6386,17 @@ impl App {
         self.sync_terminal_size();
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.set_scrollback(0);
-            if !is_plain_terminal && let Err(error) = terminal.refresh() {
+            if !terminal.is_daemon()
+                && !is_plain_terminal
+                && let Err(error) = terminal.refresh()
+            {
                 debug::log("pty", format!("cached terminal refresh failed: {error:#}"));
+            }
+            if take_input && let Err(error) = terminal.sync_daemon_size() {
+                debug::log(
+                    "pty",
+                    format!("cached terminal sync daemon size failed: {error:#}"),
+                );
             }
         }
         self.refresh_terminal_screen();

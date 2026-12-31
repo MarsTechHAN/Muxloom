@@ -1188,6 +1188,7 @@ impl WebBackend {
         let mut attached_target: Option<Target> = None;
         let mut attached_session_id: Option<String> = None;
         let mut last_rows: Vec<Value> = Vec::new();
+        let mut last_cols: u16 = 0;
         let mut last_cursor: (u16, u16, bool) = (0, 0, false);
         let mut last_scrollback: usize = 0;
         let mut last_offset: usize = 0;
@@ -1394,14 +1395,16 @@ impl WebBackend {
                     let alt = term.screen().alternate_screen();
                     let cursor = frame.cursor;
 
+                    let shape_changed =
+                        frame.cols != last_cols || frame.rows.len() != last_rows.len();
                     let meta_changed = force_full
+                        || shape_changed
                         || cursor != last_cursor
                         || max_sb != last_scrollback
                         || offset != last_offset
-                        || alt != last_alt
-                        || frame.rows.len() != last_rows.len();
+                        || alt != last_alt;
 
-                    if force_full || frame.rows.len() != last_rows.len() {
+                    if force_full || shape_changed {
                         let msg = json!({
                             "type": "frame",
                             "full": true,
@@ -1416,6 +1419,7 @@ impl WebBackend {
                             break;
                         }
                         last_rows = frame.rows;
+                        last_cols = frame.cols;
                     } else {
                         let mut patches = BTreeMap::new();
                         for (idx, row) in frame.rows.iter().enumerate() {
