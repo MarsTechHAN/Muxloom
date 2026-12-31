@@ -36,6 +36,9 @@ use serde::{Deserialize, Serialize};
 /// What a daemon that keeps profiles says it can do.
 pub const CAPABILITY: &str = "profiles-v1";
 
+/// What a daemon that can rename an existing profile says it can do.
+pub const RENAME_CAPABILITY: &str = "profile-rename-v1";
+
 /// The name the user's own home goes by.
 pub const DEFAULT_PROFILE: &str = "default";
 
@@ -751,6 +754,39 @@ impl ProfileStore {
         }
         fs::create_dir_all(&home).with_context(|| format!("create {}", home.display()))?;
         self.prepare(Some(name))
+    }
+
+    /// Rename an existing non-default profile in place, preserving its account,
+    /// conversations, active status, and cached quota snapshot.
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        if from == DEFAULT_PROFILE {
+            bail!("the default profile is your own home and cannot be renamed");
+        }
+        if is_auto(Some(from)) {
+            bail!("`auto` is reserved for quota-aware load balancing and cannot be renamed");
+        }
+        let from_home = self.home(Some(from))?;
+        validate_name(to)?;
+        if from == to {
+            return Ok(());
+        }
+        let to_home = self.root.join(to);
+        if to_home.exists() {
+            bail!("profile {to:?} already exists");
+        }
+        let was_active = self.active().as_deref() == Some(from);
+        fs::rename(&from_home, &to_home)
+            .with_context(|| format!("rename {} to {}", from_home.display(), to_home.display()))?;
+        let _ = self.prepare(Some(to));
+        if was_active {
+            self.set_active(Some(to))?;
+        }
+        let mut cache = self.load_usage_cache();
+        if let Some(usage) = cache.remove(from) {
+            cache.insert(to.to_string(), usage);
+            self.save_usage_cache(&cache);
+        }
+        Ok(())
     }
 
     /// Remove a profile and everything only it held: its account and its
@@ -1571,6 +1607,74 @@ mod tests {
         let listed = store.list();
         assert!(!can_load_balance(&listed));
         assert!(listed[0].active);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_rename_preserves_account_conversations_active_flag_and_usage_cache() {
+        let (base, store) = store("rename");
+        let old_home = store.create("old_acct").unwrap();
+        fs::write(
+            old_home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+            "token-old",
+        )
+        .unwrap();
+        write_conversation(&old_home, "conv-rename-1", "preserved");
+        store.set_active(Some("old_acct")).unwrap();
+
+        let mut cache = HashMap::new();
+        cache.insert(
+            "old_acct".to_string(),
+            ProfileUsage {
+                gemini_5h_pct: Some(77),
+                gemini_weekly_pct: Some(88),
+                third_party_5h_pct: None,
+                third_party_weekly_pct: None,
+                reset_time: None,
+                updated_at: 42,
+            },
+        );
+        store.save_usage_cache(&cache);
+
+        // Reserved and invalid names are rejected cleanly.
+        assert!(store.rename("default", "something").is_err());
+        assert!(store.rename("auto", "something").is_err());
+        assert!(store.rename("old_acct", "default").is_err());
+        assert!(store.rename("old_acct", "auto").is_err());
+        assert!(store.rename("old_acct", "BadName").is_err());
+        assert!(store.rename("missing", "valid").is_err());
+
+        let _other = store.create("taken").unwrap();
+        assert!(store.rename("old_acct", "taken").is_err());
+
+        // Rename to `new_acct` moves the directory, active pointer, and usage cache.
+        store.rename("old_acct", "new_acct").unwrap();
+        assert!(!store.exists(Some("old_acct")));
+        assert!(store.exists(Some("new_acct")));
+        assert_eq!(store.active().as_deref(), Some("new_acct"));
+
+        let new_home = store.home(Some("new_acct")).unwrap();
+        assert_eq!(
+            fs::read_to_string(
+                new_home.join(".gemini/antigravity-cli/conversations/conv-rename-1.db")
+            )
+            .unwrap(),
+            "preserved"
+        );
+        let listed = store.list();
+        let renamed = listed
+            .iter()
+            .find(|p| p.name == "new_acct")
+            .expect("renamed profile listed");
+        assert!(renamed.active);
+        assert!(renamed.signed_in);
+        assert_eq!(
+            renamed.usage.as_ref().and_then(|u| u.gemini_5h_pct),
+            Some(77)
+        );
+        assert!(listed.iter().all(|p| p.name != "old_acct"));
+
         fs::remove_dir_all(base).unwrap();
     }
 }

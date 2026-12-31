@@ -6687,6 +6687,7 @@ fn draw_profiles_modal(
     if can_lb {
         let row_offset = lines.len() as u16;
         if form.creating.is_none()
+            && form.renaming.is_none()
             && let Some(row) = modal_row(inner, row_offset)
         {
             hits.push((ModalHit::ProfileAutoBalance, row));
@@ -6711,6 +6712,7 @@ fn draw_profiles_modal(
     for (index, profile) in form.profiles.iter().enumerate() {
         let row_offset = lines.len() as u16;
         if form.creating.is_none()
+            && form.renaming.is_none()
             && let Some(row) = modal_row(inner, row_offset)
         {
             hits.push((ModalHit::ProfileRow(index), row));
@@ -6761,6 +6763,15 @@ fn draw_profiles_modal(
             "Enter create    Esc cancel",
             Style::default().fg(MUTED),
         ));
+    } else if let Some((from, draft)) = &form.renaming {
+        lines.push(Line::from(vec![
+            Span::styled(format!("Rename '{from}' to: "), Style::default().fg(MUTED)),
+            Span::styled(draft.clone(), field_style(true)),
+        ]));
+        lines.push(Line::styled(
+            "Enter rename    Esc cancel",
+            Style::default().fg(MUTED),
+        ));
     } else if form.confirm_delete {
         lines.push(Line::styled(
             truncate(
@@ -6778,11 +6789,11 @@ fn draw_profiles_modal(
     lines.push(Line::styled(
         truncate(
             if form.session.is_some() {
-                "Enter move here   a make active   n new   d delete   Esc close"
+                "Enter move here   a activate   n new   r rename   d delete   Esc close"
             } else if can_lb {
-                "Enter/a activate   b auto LB   n new   d delete   Esc close"
+                "Enter/a activate   b auto LB   n new   r rename   d delete   Esc close"
             } else {
-                "Enter/a make active   n new   d delete   Esc close"
+                "Enter/a activate   n new   r rename   d delete   Esc close"
             },
             width,
         ),

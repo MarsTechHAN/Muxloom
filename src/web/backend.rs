@@ -272,6 +272,12 @@ impl WebBackend {
                 crate::profiles::validate_name(&name)?;
                 self.rpc_profiles(&params, ProfileOperation::Create(name))
             }
+            "profiles.rename" => {
+                let from = req_str(&params, "from")?;
+                let to = req_str(&params, "to")?;
+                crate::profiles::validate_name(&to)?;
+                self.rpc_profiles(&params, ProfileOperation::Rename { from, to })
+            }
             "profiles.delete" => {
                 let name = req_str(&params, "name")?;
                 self.rpc_profiles(&params, ProfileOperation::Delete(name))
@@ -726,6 +732,18 @@ impl WebBackend {
         let target_id = req_str(params, "target")?;
         let target = self.enabled_target(&target_id)?;
         let list = self.runtime.profiles(&target, &op)?;
+        if let ProfileOperation::Rename { from, to } = &op
+            && from != to
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(machine) = guard.machines.iter_mut().find(|m| m.target.id == target.id) {
+                for session in &mut machine.sessions {
+                    if session.profile.as_deref() == Some(from.as_str()) {
+                        session.profile = Some(to.clone());
+                    }
+                }
+            }
+        }
         let mut live_counts = HashMap::new();
         {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());

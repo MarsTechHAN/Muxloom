@@ -3196,6 +3196,7 @@ mod platform {
                             "triggers-v1".into(),
                             TALK_CAPABILITY.into(),
                             crate::profiles::CAPABILITY.into(),
+                            crate::profiles::RENAME_CAPABILITY.into(),
                             DIRECT_CAPABILITY.into(),
                             RELAY_CAPABILITY.into(),
                             CHANNELS_CAPABILITY.into(),
@@ -4028,6 +4029,30 @@ mod platform {
                     );
                 }
                 store.delete(name)?;
+                write_response(
+                    writer,
+                    request_id,
+                    &DaemonResponse::Profiles {
+                        profiles: store.list(),
+                    },
+                )
+            }
+            DaemonRequest::RenameProfile { from, to } => {
+                let store = profile_store(state)?;
+                let from = from.trim();
+                let to = to.trim();
+                if from != to
+                    && let Some(holder) = live_profile_holder(state, from)
+                {
+                    bail!(
+                        "profile {from:?} is in use by live session {holder}; \
+                         archive it or switch it to another profile first"
+                    );
+                }
+                store.rename(from, to)?;
+                if from != to {
+                    rename_profile_on_stopped_records(state, from, to);
+                }
                 write_response(
                     writer,
                     request_id,
@@ -5615,6 +5640,60 @@ mod platform {
                 !record.dead && !record.archived && record.profile.as_deref() == Some(name)
             })
             .map(|record| record.id)
+    }
+
+    /// Update stopped or archived session records pointing at `from` so a later
+    /// resume opens them in the renamed profile `to`.
+    fn rename_profile_on_stopped_records(state: &DaemonState, from: &str, to: &str) {
+        let stopped: Vec<Arc<ManagedSession>> = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|session| session.stopped())
+            .map(Arc::clone)
+            .collect();
+        for session in stopped {
+            let updated = {
+                let mut metadata = session
+                    .metadata
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if metadata.profile.as_deref() == Some(from) {
+                    metadata.profile = Some(to.to_string());
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
+                let _ = session.persist_metadata();
+            }
+        }
+        let persisted: Vec<Arc<PersistedSession>> = state
+            .persisted_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(Arc::clone)
+            .collect();
+        for session in persisted {
+            let next = {
+                let mut metadata = session
+                    .metadata
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if metadata.profile.as_deref() == Some(from) {
+                    metadata.profile = Some(to.to_string());
+                    Some(metadata.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(metadata) = next {
+                let _ = session.persist(&metadata);
+            }
+        }
     }
 
     /// Wait, a bounded while, for a process to be gone.
@@ -14389,6 +14468,95 @@ mod platform {
             );
 
             session.stop().unwrap();
+            discard_root(paths.root);
+        }
+
+        #[test]
+        fn renaming_a_profile_updates_stopped_records_and_refuses_live_holders() {
+            struct Home(Option<std::ffi::OsString>);
+            impl Drop for Home {
+                fn drop(&mut self) {
+                    // SAFETY: the suite runs one test at a time.
+                    unsafe {
+                        match &self.0 {
+                            Some(home) => std::env::set_var("HOME", home),
+                            None => std::env::remove_var("HOME"),
+                        }
+                    }
+                }
+            }
+            let state = test_state("agy-profile-rename");
+            let paths = state.paths.clone();
+            let home = paths.root.join("home");
+            fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+            let _home = Home(std::env::var_os("HOME"));
+            // SAFETY: the suite runs one test at a time.
+            unsafe { std::env::set_var("HOME", &home) };
+
+            let store = profile_store(&state).unwrap();
+            store.create("oldname").unwrap();
+
+            let session = launch_session(
+                &state,
+                "muxloomd-agy-ren-1".into(),
+                "agy".into(),
+                "/tmp".into(),
+                String::new(),
+                false,
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 30".into()],
+                vec![],
+                1,
+                80,
+                24,
+                None,
+                None,
+                None,
+                Some("oldname".into()),
+            )
+            .expect("launch");
+
+            // Live session holding `oldname` blocks renaming.
+            assert_eq!(
+                live_profile_holder(&state, "oldname").as_deref(),
+                Some("muxloomd-agy-ren-1")
+            );
+
+            // Once archived, renaming `oldname` -> `newname` succeeds and updates
+            // the stopped record so a subsequent revival with profile=None reopens
+            // in `newname`.
+            let pid = session.snapshot().pid;
+            archive_one(&state, "muxloomd-agy-ren-1").unwrap();
+            if let Some(pid) = pid {
+                wait_for_exit(pid, Duration::from_secs(5));
+            }
+            assert_eq!(live_profile_holder(&state, "oldname"), None);
+            store.rename("oldname", "newname").unwrap();
+            rename_profile_on_stopped_records(&state, "oldname", "newname");
+
+            assert_eq!(session.snapshot().profile.as_deref(), Some("newname"));
+            let revived = launch_session(
+                &state,
+                "muxloomd-agy-ren-1".into(),
+                "agy".into(),
+                "/tmp".into(),
+                String::new(),
+                false,
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 30".into()],
+                vec![],
+                1,
+                80,
+                24,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("revive in renamed profile");
+            assert_eq!(revived.snapshot().profile.as_deref(), Some("newname"));
+
+            revived.stop().unwrap();
             discard_root(paths.root);
         }
 

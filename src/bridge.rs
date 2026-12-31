@@ -1118,6 +1118,9 @@ impl BridgeConnection {
     /// list as it stands afterwards.
     pub fn profiles(&self, request: DaemonRequest) -> Result<Vec<crate::profiles::ProfileInfo>> {
         self.require_capability(crate::profiles::CAPABILITY)?;
+        if matches!(request, DaemonRequest::RenameProfile { .. }) {
+            self.require_capability(crate::profiles::RENAME_CAPABILITY)?;
+        }
         match self.request(request)?.response {
             DaemonResponse::Profiles { profiles } => Ok(profiles),
             response => bail!("unexpected profile response: {response:?}"),
@@ -1835,7 +1838,7 @@ fn local_companion_in(
 /// The search, run against this process's own environment.
 fn local_companion() -> Result<PathBuf, Vec<PathBuf>> {
     let exe = env::current_exe().ok();
-    let home = crate::config::home_dir_option();
+    let home = crate::config::real_home_dir_option();
     let data_home = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let stash = daemon_stash();
     let places = local_companion_places(
@@ -1856,7 +1859,7 @@ fn daemon_stash() -> Option<PathBuf> {
         Some(state) => PathBuf::from(state),
         None => match env::var_os("XDG_STATE_HOME") {
             Some(state_home) => PathBuf::from(state_home).join("muxloom"),
-            None => crate::config::home_dir_option()?.join(".local/state/muxloom"),
+            None => crate::config::real_home_dir_option()?.join(".local/state/muxloom"),
         },
     };
     Some(root.join("bin"))

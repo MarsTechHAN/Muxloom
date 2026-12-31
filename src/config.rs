@@ -628,10 +628,15 @@ pub(crate) fn home_dir_option() -> Option<PathBuf> {
 /// from inside a profiled agent inherits the longer profile path, which on
 /// macOS can push `keepers/<hash>.sock` past the 104-byte `sockaddr_un` limit.
 pub(crate) fn real_home_dir_option() -> Option<PathBuf> {
-    if let Some(real) = home_variable("MUXLOOM_REAL_HOME").and_then(usable_home) {
+    let home = home_dir_option()?;
+    let in_profile_dir = home
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        == Some("profiles");
+    if in_profile_dir && let Some(real) = home_variable("MUXLOOM_REAL_HOME").and_then(usable_home) {
         return Some(real);
     }
-    let home = home_dir_option()?;
     Some(unwrap_profile_home(&home).unwrap_or(home))
 }
 

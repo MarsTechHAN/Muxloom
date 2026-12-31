@@ -100,6 +100,8 @@ pub struct ProfilesForm {
     pub session: Option<ProfileSwitch>,
     /// A name being typed for a new profile.
     pub creating: Option<String>,
+    /// `(from, draft)` while renaming an existing profile.
+    pub renaming: Option<(String, String)>,
     /// Armed by a first `d`; the second one deletes.
     pub confirm_delete: bool,
 }
@@ -3937,10 +3939,13 @@ impl App {
                     let already = matches!(
                         self.modal.as_ref(),
                         Some(Modal::Profiles(form))
-                            if form.creating.is_none() && form.selected == index
+                            if form.creating.is_none()
+                                && form.renaming.is_none()
+                                && form.selected == index
                     );
                     if let Some(Modal::Profiles(form)) = self.modal.as_mut()
                         && form.creating.is_none()
+                        && form.renaming.is_none()
                         && index < form.profiles.len()
                     {
                         form.selected = index;
@@ -5570,6 +5575,7 @@ impl App {
             error: None,
             session,
             creating: None,
+            renaming: None,
             confirm_delete: false,
         }));
     }
@@ -5602,6 +5608,14 @@ impl App {
                     "{target_id}: profile {name} created — start an Agy session in it to sign in"
                 );
             }
+            ProfileOperation::Rename { from, to } => {
+                for session in &mut self.sessions {
+                    if session.target_id == target_id && session.profile.as_deref() == Some(from) {
+                        session.profile = Some(to.clone());
+                    }
+                }
+                self.status_message = format!("{target_id}: profile {from} renamed to {to}");
+            }
             ProfileOperation::Delete(name) => {
                 self.status_message = format!("{target_id}: profile {name} removed");
             }
@@ -5619,8 +5633,11 @@ impl App {
                 let was_empty = form.profiles.is_empty();
                 form.loading = false;
                 form.error = None;
-                if let ProfileOperation::Create(name) = &operation
-                    && let Some(index) = profiles.iter().position(|profile| profile.name == *name)
+                if let Some(name) = match &operation {
+                    ProfileOperation::Create(name) => Some(name.as_str()),
+                    ProfileOperation::Rename { to, .. } => Some(to.as_str()),
+                    _ => None,
+                } && let Some(index) = profiles.iter().position(|profile| profile.name == name)
                 {
                     form.selected = index;
                 } else if was_empty {
@@ -5634,10 +5651,21 @@ impl App {
                         .or_else(|| profiles.iter().position(|profile| profile.active))
                         .unwrap_or(0);
                 }
+                if let ProfileOperation::Rename { from, to } = &operation
+                    && let Some(switch) = form.session.as_mut()
+                    && switch.profile.as_deref() == Some(from.as_str())
+                {
+                    switch.profile = Some(to.clone());
+                }
                 form.selected = form.selected.min(profiles.len().saturating_sub(1));
                 form.profiles = profiles;
             }
             Some(Modal::Launch(form)) if form.target.id == target_id => {
+                if let ProfileOperation::Rename { from, to } = &operation
+                    && form.profile.as_deref() == Some(from.as_str())
+                {
+                    form.profile = Some(to.clone());
+                }
                 form.profiles = profiles;
                 if form.profile.is_none()
                     || (crate::profiles::is_auto(form.profile.as_deref())
@@ -5647,9 +5675,19 @@ impl App {
                 }
             }
             Some(Modal::ConfirmArchivedResume { launch, .. }) if launch.target.id == target_id => {
-                launch.profiles = profiles
+                if let ProfileOperation::Rename { from, to } = &operation
+                    && launch.profile.as_deref() == Some(from.as_str())
+                {
+                    launch.profile = Some(to.clone());
+                }
+                launch.profiles = profiles;
             }
             Some(Modal::Resume(form)) if form.launch.target.id == target_id => {
+                if let ProfileOperation::Rename { from, to } = &operation
+                    && form.launch.profile.as_deref() == Some(from.as_str())
+                {
+                    form.launch.profile = Some(to.clone());
+                }
                 form.launch.profiles = profiles;
                 if form.launch.profile.is_none()
                     || (crate::profiles::is_auto(form.launch.profile.as_deref())
@@ -5770,6 +5808,47 @@ impl App {
             self.modal = Some(Modal::Profiles(form));
             return;
         }
+        if let Some((from, mut draft)) = form.renaming.take() {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let to = draft.trim().to_string();
+                    if to == from {
+                        form.error = None;
+                    } else {
+                        match crate::profiles::validate_name(&to) {
+                            Ok(()) => {
+                                form.loading = true;
+                                form.error = None;
+                                self.request_profiles(
+                                    &form.target,
+                                    ProfileOperation::Rename { from, to },
+                                );
+                            }
+                            Err(error) => {
+                                form.error = Some(format!("{error:#}"));
+                                form.renaming = Some((from, draft));
+                            }
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    draft.pop();
+                    form.renaming = Some((from, draft));
+                }
+                KeyCode::Char(character)
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+                {
+                    draft.push(character);
+                    form.renaming = Some((from, draft));
+                }
+                _ => form.renaming = Some((from, draft)),
+            }
+            self.modal = Some(Modal::Profiles(form));
+            return;
+        }
         let armed = std::mem::take(&mut form.confirm_delete);
         let highlighted = form
             .profiles
@@ -5787,6 +5866,17 @@ impl App {
                 form.error = None;
                 form.creating = Some(String::new());
             }
+            KeyCode::Char('r') => match highlighted {
+                Some(name) if name == crate::profiles::DEFAULT_PROFILE => {
+                    form.error =
+                        Some("the default profile is your own home and cannot be renamed".into());
+                }
+                Some(name) => {
+                    form.error = None;
+                    form.renaming = Some((name.clone(), name));
+                }
+                None => {}
+            },
             KeyCode::Char('a') => {
                 if let Some(name) = highlighted {
                     form.loading = true;
@@ -16144,6 +16234,135 @@ mod tests {
                 assert_eq!(request.profile.as_deref(), Some("work"));
             }
             other => panic!("expected SwitchProfile to sync stragglers, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn profiles_panel_supports_inline_rename_and_updates_sessions() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<Request>();
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+        let worker = Worker {
+            requests: request_tx,
+            events: event_rx,
+            bridges: crate::bridge::BridgePool::default(),
+        };
+        let scratch = std::env::temp_dir().join(format!(
+            "muxloom-profile-rename-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = App::new(
+            Config::default(),
+            PathBuf::from("unused-config.toml"),
+            State::default(),
+            scratch.join("state.json"),
+            vec![Target::local()],
+            worker,
+        );
+        app.targets[0].enabled = true;
+        app.sessions.push(AgentSession {
+            id: "muxloomd-agy-arch".into(),
+            target_id: "local".into(),
+            kind: AgentKind::Agy,
+            path: "/work/demo".into(),
+            label: "demo".into(),
+            created_at: 1,
+            archived_at: Some(2),
+            dead: true,
+            pid: None,
+            working: false,
+            needs_attention: false,
+            attention_reason: None,
+            recap: None,
+            title: None,
+            thread: Some("conv-1".into()),
+            parent: None,
+            used_at: None,
+            profile: Some("work".into()),
+        });
+        app.open_profiles();
+        let _ = receive_request(&request_rx);
+        app.handle_worker_event(Event::Profiles {
+            target_id: "local".into(),
+            operation: ProfileOperation::List,
+            result: Ok(vec![
+                crate::profiles::ProfileInfo {
+                    name: "default".into(),
+                    active: true,
+                    signed_in: true,
+                    usage: None,
+                },
+                crate::profiles::ProfileInfo {
+                    name: "work".into(),
+                    active: false,
+                    signed_in: true,
+                    usage: None,
+                },
+            ]),
+        });
+
+        // Pressing `r` on `default` is refused with an inline error.
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        if let Some(Modal::Profiles(form)) = &app.modal {
+            assert!(form.renaming.is_none());
+            assert!(
+                form.error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("default")
+            );
+        } else {
+            panic!("expected profiles modal");
+        }
+
+        // Move down to `work`, press `r`, append `2` -> `work2`, press Enter.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match receive_request(&request_rx) {
+            Request::Profiles {
+                target,
+                operation: ProfileOperation::Rename { from, to },
+            } => {
+                assert_eq!(target.id, "local");
+                assert_eq!(from, "work");
+                assert_eq!(to, "work2");
+            }
+            other => panic!("expected Rename profile request, got {other:?}"),
+        }
+
+        app.handle_worker_event(Event::Profiles {
+            target_id: "local".into(),
+            operation: ProfileOperation::Rename {
+                from: "work".into(),
+                to: "work2".into(),
+            },
+            result: Ok(vec![
+                crate::profiles::ProfileInfo {
+                    name: "default".into(),
+                    active: true,
+                    signed_in: true,
+                    usage: None,
+                },
+                crate::profiles::ProfileInfo {
+                    name: "work2".into(),
+                    active: false,
+                    signed_in: true,
+                    usage: None,
+                },
+            ]),
+        });
+        assert_eq!(app.sessions[0].profile.as_deref(), Some("work2"));
+        if let Some(Modal::Profiles(form)) = &app.modal {
+            assert_eq!(form.selected, 1);
+            assert_eq!(form.profiles[1].name, "work2");
+        } else {
+            panic!("expected profiles modal");
         }
         let _ = std::fs::remove_dir_all(scratch);
     }

@@ -442,6 +442,11 @@ pub enum DaemonRequest {
     DeleteProfile {
         name: String,
     },
+    /// Rename an existing non-default profile no live session runs in.
+    RenameProfile {
+        from: String,
+        to: String,
+    },
     /// Choose the profile new Agy sessions start in; `default` for the user's
     /// own home.
     SetActiveProfile {

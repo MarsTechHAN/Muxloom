@@ -150,6 +150,7 @@ struct UnattendedMode {
 pub enum ProfileOperation {
     List,
     Create(String),
+    Rename { from: String, to: String },
     Delete(String),
     Activate(String),
 }
@@ -3256,6 +3257,10 @@ END {
         let request = match operation {
             ProfileOperation::List => DaemonRequest::ListProfiles,
             ProfileOperation::Create(name) => DaemonRequest::CreateProfile { name: name.clone() },
+            ProfileOperation::Rename { from, to } => DaemonRequest::RenameProfile {
+                from: from.clone(),
+                to: to.clone(),
+            },
             ProfileOperation::Delete(name) => DaemonRequest::DeleteProfile { name: name.clone() },
             ProfileOperation::Activate(name) => {
                 DaemonRequest::SetActiveProfile { name: name.clone() }

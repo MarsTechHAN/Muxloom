@@ -1667,8 +1667,16 @@
                 ${m.session
                   ? `<button class="btn btn-sm btn-primary" data-prof-switch="${escapeHtml(p.name)}">Move Here</button>`
                   : `<button class="btn btn-sm ${p.active ? '' : 'btn-primary'}" data-prof-act="${escapeHtml(p.name)}">${p.active ? 'Active' : 'Use'}</button>`}
+                ${p.name !== 'default' ? `<button class="btn btn-sm" data-prof-ren="${escapeHtml(p.name)}">Rename</button>` : ''}
                 ${p.name !== 'default' ? `<button class="btn btn-sm btn-danger" data-prof-del="${escapeHtml(p.name)}">Del</button>` : ''}
               </div>
+              ${m.renamingFrom === p.name ? `
+              <form class="search-row" data-prof-ren-form="${escapeHtml(p.name)}" style="padding:4px 8px 10px">
+                <input class="input" data-prof-ren-input="${escapeHtml(p.name)}" value="${escapeHtml(m.renameDraft ?? p.name)}" placeholder="New profile name…">
+                <button type="submit" class="btn btn-primary btn-sm">Save</button>
+                <button type="button" class="btn btn-sm" data-prof-ren-cancel>Cancel</button>
+              </form>
+              ` : ''}
             `;
             }).join('')}
           </div>
@@ -2268,6 +2276,39 @@
             const moved = state.snapshot?.sessions?.find((x) => x.id === res.session_id);
             if (moved) openSession(moved);
             else render();
+          } catch (err) { m.error = err.message; render(); }
+        };
+      });
+      document.querySelectorAll('[data-prof-ren]').forEach((b) => {
+        b.onclick = () => {
+          const name = b.dataset.profRen;
+          m.renamingFrom = m.renamingFrom === name ? null : name;
+          m.renameDraft = name;
+          m.error = '';
+          render();
+          const inp = document.querySelector(`[data-prof-ren-input="${CSS.escape(name)}"]`);
+          if (inp) { inp.focus(); inp.select(); }
+        };
+      });
+      document.querySelectorAll('[data-prof-ren-cancel]').forEach((b) => {
+        b.onclick = () => { m.renamingFrom = null; m.renameDraft = ''; m.error = ''; render(); };
+      });
+      document.querySelectorAll('[data-prof-ren-form]').forEach((formEl) => {
+        formEl.onsubmit = async (e) => {
+          e.preventDefault();
+          const from = formEl.dataset.profRenForm;
+          const inp = formEl.querySelector('input');
+          const to = (inp ? inp.value : '').trim();
+          if (!to || to === from) { m.renamingFrom = null; render(); return; }
+          try {
+            const res = await client.rpc('profiles.rename', { target: m.target, from, to });
+            applyProfileRes(res);
+            m.renamingFrom = null;
+            m.renameDraft = '';
+            m.error = '';
+            showToast(`Renamed profile ${from} → ${to}`);
+            refreshSnapshot();
+            render();
           } catch (err) { m.error = err.message; render(); }
         };
       });
