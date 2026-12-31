@@ -237,12 +237,17 @@ struct ConnectionState {
     /// tells two builds of one version apart. Empty from a daemon too old to
     /// send one; the indicator falls back to the version there.
     daemon_generation: Mutex<Option<String>>,
+    /// Smoothed round-trip latency in milliseconds measured across lightweight
+    /// bridge RPCs, used by the viewer to scale background polling on slow SSH
+    /// links without adding extra ping traffic.
+    smoothed_rtt_ms: AtomicU64,
 }
 
-/// Outbound side of one bridge connection. Frames are queued here and written
-/// by a dedicated thread, so a slow or stalled link never blocks the caller —
-/// keystrokes, resizes, and stream teardown are all issued from the render
-/// loop, where a blocking `write` would freeze the whole dashboard.
+/// Outbound side of one bridge connection. Frames are queued into a high-priority
+/// interactive lane (PTY keystrokes, stream control, heartbeats, and directory /
+/// profile lookups) and a bulk lane (file uploads and background syncs) drained
+/// with fair 8:1 priority so typing and path browsing never stall behind bulk
+/// transfers on weak networks.
 #[derive(Debug, Default)]
 struct FrameWriter {
     queue: Mutex<FrameQueue>,
@@ -254,15 +259,75 @@ struct FrameWriter {
 
 #[derive(Debug, Default)]
 struct FrameQueue {
-    frames: VecDeque<Frame>,
+    high: VecDeque<Frame>,
+    bulk: VecDeque<Frame>,
+    high_streak: u8,
     bytes: usize,
     closed: bool,
 }
 
+fn is_interactive_frame(frame: &Frame) -> bool {
+    match frame.kind {
+        FrameKind::Heartbeat
+        | FrameKind::WindowUpdate
+        | FrameKind::CloseStream
+        | FrameKind::OpenStream => true,
+        FrameKind::Data => {
+            frame.stream_id >= stream::PTY_BASE && frame.stream_id < stream::FILE_BASE
+        }
+        FrameKind::Request | FrameKind::Response | FrameKind::Error => false,
+    }
+}
+
+fn is_interactive_request(request: &DaemonRequest) -> bool {
+    matches!(
+        request,
+        DaemonRequest::Hello { .. }
+            | DaemonRequest::Ping
+            | DaemonRequest::Status
+            | DaemonRequest::SendInput { .. }
+            | DaemonRequest::Resize { .. }
+            | DaemonRequest::Launch { .. }
+            | DaemonRequest::ListDirectory { .. }
+            | DaemonRequest::ListFiles { .. }
+            | DaemonRequest::PreviewFile { .. }
+            | DaemonRequest::ListThreads { .. }
+            | DaemonRequest::ListProfiles { refresh: false }
+            | DaemonRequest::RenameProfile { .. }
+            | DaemonRequest::CreateProfile { .. }
+            | DaemonRequest::DeleteProfile { .. }
+            | DaemonRequest::SetActiveProfile { .. }
+            | DaemonRequest::SetSessionProfileAuto { .. }
+            | DaemonRequest::SetLabel { .. }
+    )
+}
+
+fn request_measures_rtt(request: &DaemonRequest) -> bool {
+    matches!(
+        request,
+        DaemonRequest::Hello { .. }
+            | DaemonRequest::Ping
+            | DaemonRequest::Status
+            | DaemonRequest::ListSessions { .. }
+            | DaemonRequest::Lineage
+            | DaemonRequest::ListDirectory { .. }
+            | DaemonRequest::ListFiles { .. }
+            | DaemonRequest::DrainAlerts
+            | DaemonRequest::RelayPoll { .. }
+            | DaemonRequest::TalkStatus { .. }
+    )
+}
+
 impl FrameWriter {
-    /// Queue one frame. Returns once it is accepted for writing, not once it
-    /// reaches the peer.
+    /// Queue one frame using its default lane classification.
     fn send(&self, frame: Frame) -> Result<()> {
+        let high = is_interactive_frame(&frame);
+        self.send_priority(frame, high)
+    }
+
+    /// Queue one frame onto either the `high` interactive lane or the `bulk`
+    /// background lane. Returns once accepted for writing.
+    fn send_priority(&self, frame: Frame, high_priority: bool) -> Result<()> {
         let size = frame.payload.len() + crate::daemon_protocol::HEADER_LEN;
         let deadline = Instant::now() + WRITE_QUEUE_TIMEOUT;
         let mut queue = self
@@ -286,7 +351,11 @@ impl FrameWriter {
             bail!("muxloomd bridge writer has stopped");
         }
         queue.bytes += size;
-        queue.frames.push_back(frame);
+        if high_priority {
+            queue.high.push_back(frame);
+        } else {
+            queue.bulk.push_back(frame);
+        }
         self.pending.notify_one();
         Ok(())
     }
@@ -307,7 +376,18 @@ impl FrameWriter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if let Some(frame) = queue.frames.pop_front() {
+            let take_high =
+                !queue.high.is_empty() && (queue.bulk.is_empty() || queue.high_streak < 8);
+            if take_high {
+                queue.high_streak = queue.high_streak.saturating_add(1);
+                return queue.high.pop_front();
+            }
+            if let Some(frame) = queue.bulk.pop_front() {
+                queue.high_streak = 0;
+                return Some(frame);
+            }
+            if let Some(frame) = queue.high.pop_front() {
+                queue.high_streak = 1;
                 return Some(frame);
             }
             if queue.closed {
@@ -503,6 +583,8 @@ impl BridgeConnection {
             "-o",
             "RequestTTY=no",
             "-o",
+            "IPQoS=lowdelay",
+            "-o",
             &format!("ConnectTimeout={}", options.connect_timeout_secs),
             "-o",
             "ServerAliveInterval=15",
@@ -632,6 +714,7 @@ impl BridgeConnection {
         match connection.request(DaemonRequest::Hello {
             client_version: env!("CARGO_PKG_VERSION").into(),
             protocol_version: PROTOCOL_VERSION,
+            capabilities: vec![crate::daemon_protocol::JSON_LZ4_CAPABILITY.into()],
         })? {
             BridgeReply {
                 response:
@@ -695,6 +778,7 @@ impl BridgeConnection {
             capabilities: Mutex::new(HashSet::new()),
             daemon_version: Mutex::new(None),
             daemon_generation: Mutex::new(None),
+            smoothed_rtt_ms: AtomicU64::new(0),
         });
         spawn_writer(frames, Arc::downgrade(&state), writer);
         spawn_reader(Arc::clone(&state), reader);
@@ -706,6 +790,10 @@ impl BridgeConnection {
         if !self.state.alive.load(Ordering::Acquire) {
             bail!("muxloomd bridge to {} is closed", self.state.target);
         }
+        let high_priority = is_interactive_request(&request);
+        let measure_rtt = request_measures_rtt(&request);
+        let compress_json = !matches!(request, DaemonRequest::Hello { .. })
+            && self.has_capability(crate::daemon_protocol::JSON_LZ4_CAPABILITY);
         let request_id = self.state.next_request.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel();
         self.state
@@ -721,8 +809,15 @@ impl BridgeConnection {
                     sender,
                 },
             );
-        let frame = Frame::json(FrameKind::Request, 0, request_id, &request)?;
-        if let Err(error) = self.write_frame(frame) {
+        let started = Instant::now();
+        let frame = Frame::json_with_compression(
+            FrameKind::Request,
+            0,
+            request_id,
+            &request,
+            compress_json,
+        )?;
+        if let Err(error) = self.state.writer.send_priority(frame, high_priority) {
             self.state
                 .pending
                 .lock()
@@ -732,7 +827,21 @@ impl BridgeConnection {
             return Err(error);
         }
         match receiver.recv_timeout(REQUEST_TIMEOUT) {
-            Ok(Ok(reply)) => Ok(reply),
+            Ok(Ok(reply)) => {
+                if measure_rtt {
+                    let sample = (started.elapsed().as_millis() as u64).max(1);
+                    let prev = self.state.smoothed_rtt_ms.load(Ordering::Relaxed);
+                    let next = if prev == 0 {
+                        sample
+                    } else {
+                        ((prev * 7) + sample) / 8
+                    };
+                    self.state
+                        .smoothed_rtt_ms
+                        .store(next.max(1), Ordering::Relaxed);
+                }
+                Ok(reply)
+            }
             Ok(Err(RequestError::Daemon(message))) => {
                 Err(anyhow::Error::new(DaemonRefusal(message)))
             }
@@ -1446,16 +1555,19 @@ impl BridgeConnection {
     /// ignores nothing: only our own reply handling is skipped.
     fn resize_detached(&self, session_id: String, columns: u16, rows: u16) -> Result<()> {
         let request_id = self.state.next_request.fetch_add(1, Ordering::Relaxed);
-        self.write_frame(Frame::json(
-            FrameKind::Request,
-            0,
-            request_id,
-            &DaemonRequest::Resize {
-                session_id,
-                columns,
-                rows,
-            },
-        )?)
+        self.state.writer.send_priority(
+            Frame::json(
+                FrameKind::Request,
+                0,
+                request_id,
+                &DaemonRequest::Resize {
+                    session_id,
+                    columns,
+                    rows,
+                },
+            )?,
+            true,
+        )
     }
 
     fn expect_ack(&self, request: DaemonRequest) -> Result<()> {
@@ -3952,6 +4064,18 @@ impl BridgePool {
             .clone()
     }
 
+    /// Smoothed round-trip time in milliseconds measured on this target's live
+    /// bridge, or `None` when no bridge is connected yet. Safe on the render
+    /// loop (atomic load, never dials).
+    pub fn target_rtt_ms(&self, target_id: &str) -> Option<u64> {
+        let rtt = self
+            .live_connection(target_id)?
+            .state
+            .smoothed_rtt_ms
+            .load(Ordering::Relaxed);
+        (rtt > 0).then_some(rtt)
+    }
+
     /// The target's established bridge, if it has one. Unlike
     /// [`Self::connection_for_target`] this never connects and never waits on
     /// the per-target connect lock, so callers on the render loop stay
@@ -5428,6 +5552,75 @@ mod tests {
         assert_eq!(
             daemon_stash(),
             Some(profile.join(".local/state/muxloom/bin"))
+        );
+    }
+
+    #[test]
+    fn frame_writer_prioritizes_interactive_pty_and_directory_frames_over_bulk_transfers() {
+        let writer = FrameWriter::default();
+
+        // Queue 10 bulk file-upload data frames first.
+        for idx in 0..10u64 {
+            writer
+                .send(Frame::new(
+                    FrameKind::Data,
+                    stream::FILE_BASE + 1,
+                    idx,
+                    vec![b'B'; 64],
+                ))
+                .unwrap();
+        }
+        // Now queue an interactive PTY keystroke and an interactive ListDirectory RPC.
+        writer
+            .send(Frame::new(
+                FrameKind::Data,
+                stream::PTY_BASE,
+                100,
+                b"ls\r".to_vec(),
+            ))
+            .unwrap();
+        writer
+            .send_priority(
+                Frame::json(
+                    FrameKind::Request,
+                    0,
+                    101,
+                    &DaemonRequest::ListDirectory {
+                        path: "/workspace".into(),
+                    },
+                )
+                .unwrap(),
+                true,
+            )
+            .unwrap();
+
+        // Both interactive frames MUST jump straight ahead of the 10 queued bulk frames!
+        let first = writer.next_frame().unwrap();
+        assert_eq!(first.request_id, 100);
+        assert_eq!(first.stream_id, stream::PTY_BASE);
+
+        let second = writer.next_frame().unwrap();
+        assert_eq!(second.request_id, 101);
+        assert_eq!(second.kind, FrameKind::Request);
+
+        // And fair 8:1 anti-starvation ensures bulk still drains even under a flood of high frames.
+        for idx in 200..212u64 {
+            writer
+                .send(Frame::new(
+                    FrameKind::Data,
+                    stream::PTY_BASE,
+                    idx,
+                    b"x".to_vec(),
+                ))
+                .unwrap();
+        }
+        let mut drained_ids = Vec::new();
+        for _ in 0..9 {
+            drained_ids.push(writer.next_frame().unwrap().request_id);
+        }
+        assert!(
+            drained_ids.contains(&0),
+            "bulk queue must receive a fair slot after 8 consecutive high-priority frames: {drained_ids:?}"
         );
     }
 }

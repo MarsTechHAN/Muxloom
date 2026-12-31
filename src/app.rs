@@ -2241,6 +2241,16 @@ pub struct App {
     pointer_hovered: bool,
     last_refresh: Instant,
     last_activity_refresh: Instant,
+    /// Per-target last activity refresh timestamp for RTT-adaptive remote polling.
+    last_target_activity_refresh: HashMap<String, Instant>,
+    /// Per-target last interactive terminal input timestamp so background polls
+    /// back off briefly while the user is actively typing over a weak SSH link.
+    last_remote_input_at: HashMap<String, Instant>,
+    /// Stale-while-revalidate `(target_id, path)` directory listing cache so
+    /// `PathPicker` opens and navigates previously visited or prefetched folders
+    /// with 0ms latency while refreshing in the background.
+    directory_listing_cache: HashMap<(String, String), DirectoryListing>,
+    prefetched_directories: HashSet<(String, String)>,
     last_backup_sync: Option<Instant>,
     backup_in_flight: bool,
     last_talk_sync: Option<Instant>,
@@ -2453,6 +2463,10 @@ impl App {
             pointer_hovered: false,
             last_refresh: Instant::now(),
             last_activity_refresh: Instant::now(),
+            last_target_activity_refresh: HashMap::new(),
+            last_remote_input_at: HashMap::new(),
+            directory_listing_cache: HashMap::new(),
+            prefetched_directories: HashSet::new(),
             last_backup_sync: None,
             backup_in_flight: false,
             last_talk_sync: None,
@@ -4881,6 +4895,8 @@ impl App {
         // otherwise lands the text somewhere off screen.
         if let Err(error) = terminal.write_paste(&text) {
             self.set_error(format!("Paste failed: {}", short_error(&error.to_string())));
+        } else {
+            self.note_active_terminal_input();
         }
         self.history_offset = 0;
     }
@@ -5315,13 +5331,29 @@ impl App {
         if self.history_offset > 0 {
             self.history_offset = 0;
         }
-        if let Some(terminal) = self.terminal.as_mut()
-            && let Err(error) = terminal.write_key(key)
-        {
-            self.status_message =
-                format!("Agent input failed: {}", short_error(&error.to_string()));
+        if let Some(terminal) = self.terminal.as_mut() {
+            if let Err(error) = terminal.write_key(key) {
+                self.status_message =
+                    format!("Agent input failed: {}", short_error(&error.to_string()));
+            } else {
+                self.note_active_terminal_input();
+            }
         }
         Action::Continue
+    }
+
+    fn note_active_terminal_input(&mut self) {
+        let Some(target_id) = self
+            .terminal_session_id
+            .as_deref()
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .map(|s| s.target_id.clone())
+        else {
+            return;
+        };
+        if target_id != LOCAL_TARGET_ID {
+            self.last_remote_input_at.insert(target_id, Instant::now());
+        }
     }
 
     /// Whether muxloom's own scrollback should claim PageUp/PageDown for the
@@ -7405,20 +7437,43 @@ impl App {
                 requested_path,
                 result,
             } => {
+                let req_key = (target_id.clone(), normalize_dir_cache_key(&requested_path));
+                self.prefetched_directories.remove(&req_key);
+                if let Ok(listing) = &result {
+                    let canon_key = (target_id.clone(), normalize_dir_cache_key(&listing.path));
+                    self.prefetched_directories.remove(&canon_key);
+                    self.store_cached_directory(&target_id, &requested_path, listing.clone());
+                    let parent = parent_path(&listing.path);
+                    if parent != listing.path
+                        && self.worker.bridges.is_connected(&target_id)
+                        && let Some(target) = self.target(&target_id).cloned()
+                    {
+                        self.prefetch_directory(&target, &parent);
+                    }
+                }
                 if let Some(Modal::PathPicker(form)) = self.modal.as_mut()
                     && form.launch.target.id == target_id
-                    && form.path == requested_path
+                    && (form.path == requested_path
+                        || normalize_dir_cache_key(&form.path)
+                            == normalize_dir_cache_key(&requested_path))
                 {
                     form.loading = false;
                     match result {
                         Ok(DirectoryListing { path, directories }) => {
+                            let prev_selected =
+                                matched_directories(form).get(form.selected).cloned();
                             form.path = path;
                             form.directories = directories;
-                            form.selected = 0;
+                            let matched = matched_directories(form);
+                            form.selected = prev_selected
+                                .and_then(|name| matched.iter().position(|d| d == &name))
+                                .unwrap_or(0);
                             form.error = None;
                         }
                         Err(error) => {
-                            form.error = Some(short_error(&error));
+                            if form.directories.is_empty() {
+                                form.error = Some(short_error(&error));
+                            }
                         }
                     }
                 }
@@ -7586,6 +7641,21 @@ impl App {
                     self.file_monitor_in_flight = false;
                     match result {
                         Ok(FileListing { path, entries, .. }) => {
+                            let mut subdirs: Vec<String> = entries
+                                .iter()
+                                .filter(|entry| entry.kind == FileEntryKind::Directory)
+                                .map(|entry| entry.name.clone())
+                                .collect();
+                            subdirs.sort_by_key(|name| name.to_lowercase());
+                            subdirs.dedup();
+                            self.store_cached_directory(
+                                &target_id,
+                                &requested_path,
+                                DirectoryListing {
+                                    path: path.clone(),
+                                    directories: subdirs,
+                                },
+                            );
                             form.directory_cache.insert(path.clone(), entries.clone());
                             form.path = path;
                             // Every listing doubles as a freshness check for the
@@ -8489,9 +8559,21 @@ impl App {
         if self.relay_in_flight {
             return;
         }
+        let max_remote_rtt = self
+            .targets
+            .iter()
+            .filter(|status| status.enabled && status.target.id != LOCAL_TARGET_ID)
+            .filter_map(|status| self.worker.bridges.target_rtt_ms(&status.target.id))
+            .max()
+            .unwrap_or(0);
+        let interval = if max_remote_rtt == 0 {
+            RELAY_PUMP_INTERVAL
+        } else {
+            Duration::from_millis((max_remote_rtt.saturating_mul(3)).clamp(200, 2_000))
+        };
         let due = self
             .last_relay_pump
-            .is_none_or(|at| at.elapsed() >= RELAY_PUMP_INTERVAL);
+            .is_none_or(|at| at.elapsed() >= interval);
         if !due {
             return;
         }
@@ -9181,17 +9263,45 @@ impl App {
         self.refresh_enabled();
     }
 
+    fn target_activity_refresh_interval(&self, target_id: &str) -> Duration {
+        if target_id == LOCAL_TARGET_ID {
+            return ACTIVITY_REFRESH_INTERVAL;
+        }
+        let rtt_ms = self.worker.bridges.target_rtt_ms(target_id).unwrap_or(0);
+        let mut interval_ms = if rtt_ms == 0 {
+            ACTIVITY_REFRESH_INTERVAL.as_millis() as u64
+        } else {
+            (rtt_ms.saturating_mul(3)).clamp(350, 3_000)
+        };
+        if self
+            .last_remote_input_at
+            .get(target_id)
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(1_200))
+        {
+            interval_ms = interval_ms.max(1_500);
+        }
+        Duration::from_millis(interval_ms)
+    }
+
     fn refresh_daemon_activity(&mut self) {
+        let now = Instant::now();
         let targets: Vec<_> = self
             .targets
             .iter()
             .filter(|status| {
-                status.enabled
+                let target_id = &status.target.id;
+                let interval = self.target_activity_refresh_interval(target_id);
+                let target_due = self
+                    .last_target_activity_refresh
+                    .get(target_id)
+                    .is_none_or(|last| now.saturating_duration_since(*last) >= interval);
+                target_due
+                    && status.enabled
                     && status.state == ConnectionState::Online
-                    && !self.pending_scans.contains(&status.target.id)
-                    && !self.pending_activity_refreshes.contains(&status.target.id)
+                    && !self.pending_scans.contains(target_id)
+                    && !self.pending_activity_refreshes.contains(target_id)
                     && self.sessions.iter().any(|session| {
-                        session.target_id == status.target.id
+                        session.target_id == *target_id
                             && !session.dead
                             && crate::runtime::is_daemon_session_id(&session.id)
                     })
@@ -9206,10 +9316,12 @@ impl App {
                 .send(Request::RefreshActivity { target })
                 .is_ok()
             {
+                self.last_target_activity_refresh
+                    .insert(target_id.clone(), now);
                 self.pending_activity_refreshes.insert(target_id);
             }
         }
-        self.last_activity_refresh = Instant::now();
+        self.last_activity_refresh = now;
     }
 
     fn apply_activity_refresh(&mut self, target_id: &str, refreshed: &[AgentSession]) {
@@ -10490,6 +10602,9 @@ impl App {
             });
         let kind = self.default_kind(&target.id, false);
         self.request_profiles(&target, ProfileOperation::List);
+        if self.worker.bridges.is_connected(&target.id) {
+            self.prefetch_directory(&target, &path);
+        }
         let profiles = self.profiles.get(&target.id).cloned().unwrap_or_default();
         let profile = default_launch_profile(&profiles);
         self.modal = Some(Modal::Launch(LaunchForm {
@@ -11734,6 +11849,50 @@ impl App {
         self.modal = Some(Modal::PortForward(form));
     }
 
+    fn store_cached_directory(
+        &mut self,
+        target_id: &str,
+        requested_path: &str,
+        listing: DirectoryListing,
+    ) {
+        const MAX_DIR_CACHE_ENTRIES: usize = 256;
+        if self.directory_listing_cache.len() >= MAX_DIR_CACHE_ENTRIES {
+            self.directory_listing_cache.clear();
+        }
+        let req_key = (
+            target_id.to_string(),
+            normalize_dir_cache_key(requested_path),
+        );
+        let canon_key = (
+            target_id.to_string(),
+            normalize_dir_cache_key(&listing.path),
+        );
+        self.directory_listing_cache
+            .insert(req_key, listing.clone());
+        self.directory_listing_cache.insert(canon_key, listing);
+    }
+
+    fn prefetch_directory(&mut self, target: &Target, path: &str) {
+        let norm = normalize_dir_cache_key(path);
+        let key = (target.id.clone(), norm);
+        if self.directory_listing_cache.contains_key(&key)
+            || !self.prefetched_directories.insert(key.clone())
+        {
+            return;
+        }
+        let request = Request::ListDirectory {
+            target: target.clone(),
+            path: if path.trim().is_empty() {
+                ".".into()
+            } else {
+                path.to_string()
+            },
+        };
+        if self.worker.requests.send(request).is_err() {
+            self.prefetched_directories.remove(&key);
+        }
+    }
+
     fn open_path_picker(&mut self, launch: LaunchForm) {
         let path = if launch.path.trim().is_empty() {
             ".".into()
@@ -11752,13 +11911,27 @@ impl App {
     }
 
     fn request_directory(&mut self, mut form: PathPickerForm) {
-        form.loading = true;
-        form.error = None;
+        let cache_key = (
+            form.launch.target.id.clone(),
+            normalize_dir_cache_key(&form.path),
+        );
+        let served_from_cache =
+            if let Some(cached) = self.directory_listing_cache.get(&cache_key).cloned() {
+                form.path = cached.path;
+                form.directories = cached.directories;
+                form.loading = false;
+                form.error = None;
+                true
+            } else {
+                form.loading = true;
+                form.error = None;
+                false
+            };
         let request = Request::ListDirectory {
             target: form.launch.target.clone(),
             path: form.path.clone(),
         };
-        if self.worker.requests.send(request).is_err() {
+        if self.worker.requests.send(request).is_err() && !served_from_cache {
             form.loading = false;
             form.error = Some("Directory worker is unavailable".into());
         }
@@ -15964,6 +16137,17 @@ fn matched_directories(form: &PathPickerForm) -> Vec<String> {
         .into_iter()
         .map(|(_, directory)| directory)
         .collect()
+}
+
+fn normalize_dir_cache_key(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return ".".into();
+    }
+    if trimmed == "/" {
+        return "/".into();
+    }
+    trimmed.trim_end_matches('/').to_string()
 }
 
 /// Put a session on the list, then everything it started, indented under it.
@@ -27122,5 +27306,119 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(state_path);
+    }
+
+    #[test]
+    fn path_picker_serves_cached_directories_instantly_and_backs_off_remote_polling_while_typing() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<Request>();
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+        let worker = Worker {
+            requests: request_tx,
+            events: event_rx,
+            bridges: crate::bridge::BridgePool::default(),
+        };
+        let scratch = std::env::temp_dir().join(format!(
+            "muxloom-weak-net-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = App::new(
+            Config::default(),
+            PathBuf::from("unused-config.toml"),
+            State::default(),
+            scratch.join("state.json"),
+            vec![Target::local(), Target::ssh("gpu")],
+            worker,
+        );
+
+        // 1. Remote typing backoff: typing into an attached remote session
+        //    stretches background activity polling on that remote target to >=1.5s,
+        //    while keeping `local` at snappy 350ms.
+        assert_eq!(
+            app.target_activity_refresh_interval("local"),
+            ACTIVITY_REFRESH_INTERVAL
+        );
+        app.last_remote_input_at
+            .insert("gpu".into(), Instant::now());
+        assert!(
+            app.target_activity_refresh_interval("gpu") >= Duration::from_millis(1_500),
+            "remote activity polling must back off while user is actively typing"
+        );
+        assert_eq!(
+            app.target_activity_refresh_interval("local"),
+            ACTIVITY_REFRESH_INTERVAL
+        );
+
+        // 2. Stale-while-revalidate directory cache: first visit loads over worker,
+        //    revisit renders cached directories in 0ms (`loading == false`) while
+        //    revalidating in the background and preserving user selection!
+        let launch = LaunchForm {
+            target: Target::ssh("gpu"),
+            kind: AgentKind::Agy,
+            path: "/work/repos".into(),
+            label: String::new(),
+            temporary: false,
+            field: LaunchField::Path,
+            profile: None,
+            profiles: Vec::new(),
+        };
+        app.open_path_picker(launch.clone());
+        match &app.modal {
+            Some(Modal::PathPicker(form)) => assert!(form.loading && form.directories.is_empty()),
+            other => panic!("expected PathPicker, got {other:?}"),
+        }
+        assert!(matches!(
+            receive_request(&request_rx),
+            Request::ListDirectory { ref path, .. } if path == "/work/repos"
+        ));
+
+        app.handle_worker_event(Event::DirectoryListed {
+            target_id: "gpu".into(),
+            requested_path: "/work/repos".into(),
+            result: Ok(DirectoryListing {
+                path: "/work/repos".into(),
+                directories: vec!["alpha".into(), "beta".into()],
+            }),
+        });
+
+        // Reopen PathPicker on `/work/repos`: instant 0ms hit (`!loading`) + background revalidate!
+        app.open_path_picker(launch);
+        match &app.modal {
+            Some(Modal::PathPicker(form)) => {
+                assert!(
+                    !form.loading,
+                    "cached directory must render immediately without blocking navigation"
+                );
+                assert_eq!(form.directories, vec!["alpha", "beta"]);
+            }
+            other => panic!("expected PathPicker, got {other:?}"),
+        }
+        assert!(matches!(
+            receive_request(&request_rx),
+            Request::ListDirectory { ref path, .. } if path == "/work/repos"
+        ));
+
+        // User moves down to `beta` BEFORE background revalidation arrives;
+        // arriving revalidation adds `gamma` while keeping `beta` selected!
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_worker_event(Event::DirectoryListed {
+            target_id: "gpu".into(),
+            requested_path: "/work/repos".into(),
+            result: Ok(DirectoryListing {
+                path: "/work/repos".into(),
+                directories: vec!["alpha".into(), "beta".into(), "gamma".into()],
+            }),
+        });
+        match &app.modal {
+            Some(Modal::PathPicker(form)) => {
+                assert_eq!(form.directories, vec!["alpha", "beta", "gamma"]);
+                assert_eq!(form.selected, 1, "selected entry `beta` must be preserved");
+            }
+            other => panic!("expected PathPicker, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(scratch);
     }
 }

@@ -1271,6 +1271,18 @@ impl WebBackend {
                                 let _ = term.write_paste(text);
                             }
                         }
+                        "submit" => {
+                            if let Some(term) = terminal.as_mut() {
+                                let text =
+                                    msg.get("text").and_then(Value::as_str).unwrap_or_default();
+                                if !text.is_empty() {
+                                    let _ = term.write_paste(text);
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                                let _ = term
+                                    .write_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            }
+                        }
                         "key" => {
                             if let Some(term) = terminal.as_mut()
                                 && let Some(name) = msg.get("key").and_then(Value::as_str)

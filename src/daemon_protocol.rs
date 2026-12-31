@@ -32,11 +32,16 @@ pub const THREADS_CAPABILITY: &str = "threads-v1";
 /// A daemon whose `ListThreads` also answers `opencode` conversations without
 /// falling back to an SSH shell query.
 pub const OPENCODE_THREADS_CAPABILITY: &str = "threads-opencode";
+/// Negotiated LZ4 compression for JSON request/response frames (`>= 1 KiB`),
+/// cutting `ListSessions`, `ListDirectory`, `ListFiles`, `ListThreads`, and
+/// `TalkFetch` wire size 4x-8x over high-latency or low-bandwidth SSH links.
+pub const JSON_LZ4_CAPABILITY: &str = "json-lz4-v1";
 pub const HEADER_LEN: usize = 28;
 pub const MAX_FRAME_PAYLOAD: usize = 8 * 1024 * 1024;
 pub const DATA_CHUNK_SIZE: usize = 64 * 1024;
 pub const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
 pub const COMPRESSION_THRESHOLD: usize = 4 * 1024;
+pub const JSON_COMPRESSION_THRESHOLD: usize = 1024;
 
 const MAGIC: [u8; 4] = *b"MXL1";
 const FLAG_COMPRESSED_LZ4: u8 = 1;
@@ -146,15 +151,42 @@ impl Frame {
         request_id: u64,
         value: &T,
     ) -> Result<Self> {
+        Self::json_with_compression(kind, stream_id, request_id, value, false)
+    }
+
+    pub fn json_with_compression<T: Serialize>(
+        kind: FrameKind,
+        stream_id: u32,
+        request_id: u64,
+        value: &T,
+        compress: bool,
+    ) -> Result<Self> {
         let payload = serde_json::to_vec(value).context("failed to encode daemon message")?;
         if payload.len() > MAX_FRAME_PAYLOAD {
             bail!("daemon message exceeds maximum frame size");
+        }
+        if compress && payload.len() >= JSON_COMPRESSION_THRESHOLD {
+            let compressed = lz4_flex::compress_prepend_size(&payload);
+            if compressed.len() < payload.len() {
+                return Ok(Self {
+                    kind,
+                    flags: FLAG_COMPRESSED_LZ4,
+                    stream_id,
+                    request_id,
+                    payload: compressed,
+                });
+            }
         }
         Ok(Self::new(kind, stream_id, request_id, payload))
     }
 
     pub fn decode_json<T: DeserializeOwned>(&self) -> Result<T> {
-        serde_json::from_slice(&self.payload).context("failed to decode daemon message")
+        if self.flags == 0 {
+            return serde_json::from_slice(&self.payload)
+                .context("failed to decode daemon message");
+        }
+        let decoded = self.decoded_payload()?;
+        serde_json::from_slice(&decoded).context("failed to decode compressed daemon message")
     }
 
     pub fn read_from(reader: &mut impl Read) -> Result<Option<Self>> {
@@ -238,6 +270,8 @@ pub enum DaemonRequest {
     Hello {
         client_version: String,
         protocol_version: u16,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     Ping,
     Status,
@@ -1165,9 +1199,32 @@ mod tests {
         let request = DaemonRequest::Hello {
             client_version: "0.3.0".into(),
             protocol_version: PROTOCOL_VERSION,
+            capabilities: Vec::new(),
         };
         let frame = Frame::json(FrameKind::Request, 0, 7, &request).unwrap();
         assert_eq!(frame.decode_json::<DaemonRequest>().unwrap(), request);
+
+        // Large JSON payloads compress cleanly with LZ4 when negotiated and
+        // round-trip through `decode_json`.
+        let big = DaemonResponse::Directory {
+            listing: DirectoryListing {
+                path: "/workspace/muxloom".into(),
+                directories: (0..120)
+                    .map(|idx| format!("subdirectory-entry-{idx:03}"))
+                    .collect(),
+            },
+        };
+        let raw_frame = Frame::json(FrameKind::Response, 0, 8, &big).unwrap();
+        let lz4_frame =
+            Frame::json_with_compression(FrameKind::Response, 0, 8, &big, true).unwrap();
+        assert_ne!(lz4_frame.flags & FLAG_COMPRESSED_LZ4, 0);
+        assert!(
+            lz4_frame.payload.len() * 2 < raw_frame.payload.len(),
+            "LZ4 JSON compression should shrink directory listing by >2x ({} vs {})",
+            lz4_frame.payload.len(),
+            raw_frame.payload.len()
+        );
+        assert_eq!(lz4_frame.decode_json::<DaemonResponse>().unwrap(), big);
     }
 
     #[test]

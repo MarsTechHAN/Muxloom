@@ -181,9 +181,10 @@ mod platform {
         daemon_protocol::{
             DATA_CHUNK_SIZE, DaemonHistoryMatch, DaemonHistorySearchHit, DaemonRequest,
             DaemonResponse, DaemonSession, DaemonThread, Frame, FrameKind,
-            HISTORY_SEARCH_CAPABILITY, INITIAL_STREAM_WINDOW, LINEAGE_CAPABILITY,
-            OPENCODE_THREADS_CAPABILITY, OpenStream, PARENT_ALERT_CAPABILITY, PROTOCOL_VERSION,
-            ParentAlert, StreamOpened, THREADS_CAPABILITY, Trigger, TriggerAction, stream,
+            HISTORY_SEARCH_CAPABILITY, INITIAL_STREAM_WINDOW, JSON_LZ4_CAPABILITY,
+            LINEAGE_CAPABILITY, OPENCODE_THREADS_CAPABILITY, OpenStream, PARENT_ALERT_CAPABILITY,
+            PROTOCOL_VERSION, ParentAlert, StreamOpened, THREADS_CAPABILITY, Trigger,
+            TriggerAction, stream,
         },
         keeper,
         model::{
@@ -2798,6 +2799,7 @@ mod platform {
         let writer = Arc::new(Mutex::new(outbound));
         let flow = Arc::new(StreamFlow::default());
         let client_id = state.next_subscriber.fetch_add(1, Ordering::Relaxed);
+        let client_json_lz4 = Arc::new(AtomicBool::new(false));
         let mut subscriptions: HashMap<u32, ClientStream> = HashMap::new();
         let result = (|| -> Result<()> {
             while let Some(frame) = Frame::read_from(&mut stream)? {
@@ -2827,6 +2829,7 @@ mod platform {
                         };
                         let writer = Arc::clone(&writer);
                         let state = Arc::clone(&state);
+                        let json_lz4 = Arc::clone(&client_json_lz4);
                         state.in_flight.fetch_add(1, Ordering::AcqRel);
                         thread::spawn(move || {
                             let _in_flight = RequestGuard(Arc::clone(&state));
@@ -2834,6 +2837,7 @@ mod platform {
                                 &writer,
                                 &state,
                                 client_id,
+                                &json_lz4,
                                 frame.request_id,
                                 request,
                             ) {
@@ -2987,27 +2991,13 @@ mod platform {
                                         } else {
                                             active_cols + 1
                                         };
-                                        if let Err(error) =
-                                            session.resize(nudge_columns, active_rows)
+                                        if let Err(error) = session
+                                            .resize(nudge_columns, active_rows)
+                                            .and_then(|()| session.resize(active_cols, active_rows))
                                         {
                                             eprintln!(
                                                 "muxloomd attach repaint nudge failed for {session_id}: {error:#}"
                                             );
-                                        } else {
-                                            let nudge_gen =
-                                                session.resize_gen.load(Ordering::Acquire);
-                                            thread::sleep(Duration::from_millis(15));
-                                            if session.resize_gen.load(Ordering::Acquire)
-                                                == nudge_gen
-                                            {
-                                                if let Err(error) =
-                                                    session.resize(active_cols, active_rows)
-                                                {
-                                                    eprintln!(
-                                                        "muxloomd attach repaint restore failed for {session_id}: {error:#}"
-                                                    );
-                                                }
-                                            }
                                         }
                                     }
                                     session.screen_rebuilt.store(false, Ordering::Relaxed);
@@ -3321,19 +3311,29 @@ mod platform {
         request_id: u64,
         request: DaemonRequest,
     ) -> Result<()> {
-        handle_request_for_client(writer, state, 0, request_id, request)
+        let json_lz4 = AtomicBool::new(false);
+        handle_request_for_client(writer, state, 0, &json_lz4, request_id, request)
     }
 
     fn handle_request_for_client(
         writer: &Arc<Mutex<UnixStream>>,
         state: &Arc<DaemonState>,
         client_id: u64,
+        client_json_lz4: &AtomicBool,
         request_id: u64,
         request: DaemonRequest,
     ) -> Result<()> {
+        let write_response =
+            |writer: &Arc<Mutex<UnixStream>>, request_id: u64, response: &DaemonResponse| {
+                let compress = !matches!(response, DaemonResponse::Hello { .. })
+                    && client_json_lz4.load(Ordering::Acquire);
+                write_response_compressed(writer, request_id, response, compress)
+            };
         match request {
             DaemonRequest::Hello {
-                protocol_version, ..
+                protocol_version,
+                capabilities,
+                ..
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return write_response(
@@ -3346,6 +3346,9 @@ mod platform {
                         },
                     );
                 }
+                if capabilities.iter().any(|cap| cap == JSON_LZ4_CAPABILITY) {
+                    client_json_lz4.store(true, Ordering::Release);
+                }
                 write_response(
                     writer,
                     request_id,
@@ -3357,6 +3360,7 @@ mod platform {
                         capabilities: vec![
                             "multiplex-v1".into(),
                             "compression-lz4-v1".into(),
+                            JSON_LZ4_CAPABILITY.into(),
                             "shell-compat-v1".into(),
                             "pty-v1".into(),
                             "send-input-v1".into(),
@@ -10251,9 +10255,18 @@ mod platform {
         request_id: u64,
         response: &DaemonResponse,
     ) -> Result<()> {
+        write_response_compressed(writer, request_id, response, false)
+    }
+
+    fn write_response_compressed<W: Write>(
+        writer: &Arc<Mutex<W>>,
+        request_id: u64,
+        response: &DaemonResponse,
+        compress: bool,
+    ) -> Result<()> {
         write_frame(
             writer,
-            &Frame::json(FrameKind::Response, 0, request_id, response)?,
+            &Frame::json_with_compression(FrameKind::Response, 0, request_id, response, compress)?,
         )
     }
 
@@ -14573,6 +14586,7 @@ mod platform {
                 &DaemonRequest::Hello {
                     client_version: env!("CARGO_PKG_VERSION").into(),
                     protocol_version: PROTOCOL_VERSION,
+                    capabilities: Vec::new(),
                 },
             )
             .unwrap()
@@ -17084,6 +17098,7 @@ mod platform {
                 DaemonRequest::Hello {
                     client_version: env!("CARGO_PKG_VERSION").into(),
                     protocol_version: PROTOCOL_VERSION,
+                    capabilities: Vec::new(),
                 },
             )
             .unwrap();
@@ -17254,6 +17269,7 @@ mod platform {
                 DaemonRequest::Hello {
                     client_version: env!("CARGO_PKG_VERSION").into(),
                     protocol_version: PROTOCOL_VERSION,
+                    capabilities: Vec::new(),
                 },
             )
             .unwrap();

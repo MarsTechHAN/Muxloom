@@ -277,6 +277,14 @@
     termFontSize: 13,
     termMode: 'compose', // compose | direct
     termHistoryText: null,
+    sentTermCols: 0,
+    sentTermRows: 0,
+    directInputBuf: '',
+    directInputTimer: null,
+
+    // Files & directory caches (stale-while-revalidate for weak networks)
+    dirCache: new Map(),
+    filesCache: new Map(),
 
     // Files browser
     filesTarget: 'local',
@@ -669,8 +677,35 @@
     }
   }
 
+  function flushDirectInput() {
+    if (state.directInputTimer) {
+      clearTimeout(state.directInputTimer);
+      state.directInputTimer = null;
+    }
+    if (state.directInputBuf && state.ws) {
+      const payload = state.directInputBuf;
+      state.directInputBuf = '';
+      state.ws.send({ type: 'input', data: payload });
+    } else {
+      state.directInputBuf = '';
+    }
+  }
+
+  function queueDirectInput(chunk) {
+    if (!chunk || !state.ws) return;
+    state.directInputBuf += chunk;
+    if (state.directInputBuf.length >= 32) {
+      flushDirectInput();
+      return;
+    }
+    if (!state.directInputTimer) {
+      state.directInputTimer = setTimeout(flushDirectInput, 16);
+    }
+  }
+
   function sendTermKey(name) {
     if (!state.ws) return;
+    flushDirectInput();
     state.ws.send({ type: 'key', key: name });
   }
 
@@ -678,15 +713,47 @@
     const ta = document.getElementById('term-composer-input');
     if (!ta || !state.ws) return;
     const text = ta.value;
+    if (withEnter) {
+      ta.value = '';
+      ta.style.height = '38px';
+      if (text.length > 0) {
+        // Single WebSocket packet: server pastes + settles + submits Enter
+        // atomically next to the bridge, eliminating extra client RTTs on weak networks.
+        state.ws.send({ type: 'submit', text });
+      } else {
+        state.ws.send({ type: 'key', key: 'Enter' });
+      }
+      return;
+    }
     if (text.length > 0) {
       if (text.includes('\n')) state.ws.send({ type: 'paste', text });
       else state.ws.send({ type: 'input', data: text });
       ta.value = '';
       ta.style.height = '38px';
     }
-    if (withEnter) {
-      setTimeout(() => state.ws && state.ws.send({ type: 'key', key: 'Enter' }), text.length > 0 ? 45 : 0);
+  }
+
+  function normCachePath(p) {
+    const t = String(p || '').trim();
+    if (!t) return '.';
+    if (t === '/') return '/';
+    return t.replace(/\/+$/, '');
+  }
+
+  async function fetchDirsCached(target, path, onUpdate) {
+    const key = `${target}:${normCachePath(path)}`;
+    const cached = state.dirCache.get(key);
+    if (cached && onUpdate) {
+      onUpdate(cached, true);
     }
+    const res = await client.rpc('files.dirs', { target, path: path || '' });
+    const entry = { path: res.path, directories: res.directories || [] };
+    state.dirCache.set(key, entry);
+    state.dirCache.set(`${target}:${normCachePath(res.path)}`, entry);
+    if (onUpdate) {
+      onUpdate(entry, false);
+    }
+    return entry;
   }
 
   // -------------------------------------------------------------------------
@@ -694,16 +761,32 @@
   // -------------------------------------------------------------------------
   async function loadFiles(target, path) {
     state.filesTarget = target || state.filesTarget || 'local';
-    state.filesLoading = true;
+    const key = `${state.filesTarget}:${normCachePath(path || state.filesPath)}`;
+    const cached = state.filesCache.get(key);
     state.filesError = '';
     state.filePreview = null;
+    if (cached) {
+      state.filesPath = cached.path;
+      state.filesEntries = cached.entries;
+      state.filesLoading = false;
+    } else {
+      state.filesLoading = true;
+    }
     render();
     try {
       const res = await client.rpc('files.list', { target: state.filesTarget, path: path || '' });
-      state.filesPath = res.path;
-      state.filesEntries = res.entries || [];
+      const entry = { path: res.path, entries: res.entries || [] };
+      state.filesCache.set(key, entry);
+      state.filesCache.set(`${state.filesTarget}:${normCachePath(res.path)}`, entry);
+      const dirsOnly = entry.entries.filter((e) => e.kind === 'directory').map((e) => e.name);
+      state.dirCache.set(`${state.filesTarget}:${normCachePath(res.path)}`, {
+        path: res.path,
+        directories: dirsOnly,
+      });
+      state.filesPath = entry.path;
+      state.filesEntries = entry.entries;
     } catch (err) {
-      state.filesError = err.message;
+      if (!cached) state.filesError = err.message;
     } finally {
       state.filesLoading = false;
       render();
@@ -858,12 +941,16 @@
     const target = opts.target || (state.machineFilter !== 'all' ? state.machineFilter : machines[0].id);
     const m = machines.find((x) => x.id === target) || machines[0];
     const runtimes = m.runtimes?.length ? m.runtimes : ['codex', 'claude', 'agy', 'terminal'];
+    const recentOnTarget = (state.snapshot?.sessions || [])
+      .filter((s) => s.target_id === m.id && !s.temporary && s.path)
+      .sort((a, b) => (b.used_at || b.created_at || 0) - (a.used_at || a.created_at || 0));
+    const seededPath = opts.path || (recentOnTarget[0]?.path || state.dirCache.get(`${m.id}:.`)?.path || '');
     state.modal = {
       type: 'launch',
       temporary: !!opts.temporary,
       target: m.id,
       kind: opts.kind || (runtimes.includes('agy') ? 'agy' : runtimes[0]),
-      path: opts.path || '',
+      path: seededPath,
       label: '',
       profile: '',
       profiles: [],
@@ -877,14 +964,13 @@
       error: '',
     };
     render();
-    if (!opts.temporary && !opts.path) {
-      try {
-        const res = await client.rpc('files.dirs', { target: m.id, path: '' });
-        if (state.modal?.type === 'launch' && !state.modal.path) {
-          state.modal.path = res.path;
+    if (!opts.temporary) {
+      fetchDirsCached(m.id, seededPath, (entry) => {
+        if (state.modal?.type === 'launch' && state.modal.target === m.id && !state.modal.path) {
+          state.modal.path = entry.path;
           render();
         }
-      } catch (_) {}
+      }).catch(() => {});
     }
     loadLaunchProfiles(m.id);
   }
@@ -2118,6 +2204,7 @@
           const code = e.key.toLowerCase().charCodeAt(0) - 96;
           if (code >= 1 && code <= 26) {
             e.preventDefault();
+            flushDirectInput();
             state.ws && state.ws.send({ type: 'input', data: String.fromCharCode(code) });
             return;
           }
@@ -2129,8 +2216,9 @@
       };
       direct.oninput = () => {
         if (direct.value && state.ws) {
-          state.ws.send({ type: 'input', data: direct.value });
+          const chunk = direct.value;
           direct.value = '';
+          queueDirectInput(chunk);
         }
       };
     }
@@ -2286,11 +2374,20 @@
 
       onClick('launch-browse', async () => {
         try {
-          const res = await client.rpc('files.dirs', { target: m.target, path: m.path });
-          m.path = res.path;
-          m.browsingDirs = res.directories || [];
+          await fetchDirsCached(m.target, m.path, (entry) => {
+            if (state.modal !== m) return;
+            m.path = entry.path;
+            m.browsingDirs = entry.directories;
+            render();
+          });
+          const up = parentPath(m.path);
+          if (up && up !== m.path) {
+            fetchDirsCached(m.target, up).catch(() => {});
+          }
+        } catch (err) {
+          if (!m.browsingDirs) m.error = err.message;
           render();
-        } catch (err) { m.error = err.message; render(); }
+        }
       });
       document.querySelectorAll('[data-bdir]').forEach((b) => {
         b.onclick = async () => {
@@ -2298,11 +2395,20 @@
             ? parentPath(m.path)
             : (m.path.replace(/\/+$/, '') + '/' + b.dataset.bdir);
           try {
-            const res = await client.rpc('files.dirs', { target: m.target, path: next });
-            m.path = res.path;
-            m.browsingDirs = res.directories || [];
+            await fetchDirsCached(m.target, next, (entry) => {
+              if (state.modal !== m) return;
+              m.path = entry.path;
+              m.browsingDirs = entry.directories;
+              render();
+            });
+            const up = parentPath(m.path);
+            if (up && up !== m.path) {
+              fetchDirsCached(m.target, up).catch(() => {});
+            }
+          } catch (err) {
+            m.error = err.message;
             render();
-          } catch (err) { m.error = err.message; render(); }
+          }
         };
       });
       onClick('launch-scan-resumes', async () => {
