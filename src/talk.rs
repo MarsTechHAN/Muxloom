@@ -1871,6 +1871,11 @@ pub struct TalkQueued {
     /// Whether to press Enter after typing the body into the recipient's prompt.
     #[serde(default = "default_true")]
     pub submit: bool,
+    /// Wait until the target session's newly spawned process has emitted live
+    /// output and drawn a ready composer of its own (ignoring replayed history
+    /// from an earlier run on the same session id).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_live_output: bool,
 }
 
 fn default_true() -> bool {
@@ -4214,6 +4219,7 @@ mod tests {
             text: "the parser is yours".into(),
             channel: None,
             session_label: None,
+            require_live_output: false,
         };
         // The turn in progress is beside the point: the prompt is empty, so the
         // message lands whole and is read when the turn ends.
@@ -4240,6 +4246,7 @@ mod tests {
             text: "the parser is yours".into(),
             channel: None,
             session_label: None,
+            require_live_output: false,
         };
         // A runtime that has not drawn its prompt is usually still starting up.
         assert!(waiting.due(Composer::Absent, false, false, 1_000 + DELIVER_ABSENT_MS));
@@ -4281,6 +4288,7 @@ mod tests {
             text: "can you take the lexer?".into(),
             channel: None,
             session_label: None,
+            require_live_output: false,
         };
 
         let bounce = render_bounce(&queued, &TalkUndelivered::Ended);
@@ -4329,6 +4337,7 @@ mod tests {
             text: "can you take the lexer?".into(),
             channel: Some("lark-1".into()),
             session_label: Some("lexer".into()),
+            require_live_output: false,
         };
 
         let bounce = render_channel_bounce(&queued, &TalkUndelivered::Ended);

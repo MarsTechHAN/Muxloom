@@ -870,6 +870,36 @@ impl ProfileStore {
         }
     }
 
+    /// Record in the local usage cache that `profile` just hit a quota limit,
+    /// so subsequent `auto` picks and subagent launches steer away from it
+    /// until a later probe observes recovered quota.
+    pub fn mark_profile_exhausted(&self, profile: Option<&str>, now_secs: u64) {
+        let key = display(profile).to_string();
+        let mut cache = self.load_usage_cache();
+        let entry = cache.entry(key).or_default();
+        if entry.effective_remaining_pct() != Some(0) {
+            let mut clamped_any = false;
+            for slot in [
+                &mut entry.gemini_5h_pct,
+                &mut entry.gemini_weekly_pct,
+                &mut entry.third_party_5h_pct,
+                &mut entry.third_party_weekly_pct,
+            ] {
+                if let Some(pct) = slot
+                    && *pct <= 5
+                {
+                    *pct = 0;
+                    clamped_any = true;
+                }
+            }
+            if !clamped_any {
+                entry.gemini_5h_pct = Some(0);
+            }
+            entry.updated_at = now_secs;
+            self.save_usage_cache(&cache);
+        }
+    }
+
     /// Where a profile's home is, whether or not it has been made.
     fn home_path(&self, profile: Option<&str>) -> PathBuf {
         match normalize(profile) {

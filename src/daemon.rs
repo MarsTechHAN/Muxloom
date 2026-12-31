@@ -272,7 +272,14 @@ mod platform {
     /// oldest of them are already stale.
     const OUTBOX_LIMIT: usize = 128;
     /// How often a queued message looks at whether its session has finished.
-    const OUTBOX_POLL: Duration = Duration::from_secs(1);
+    const OUTBOX_POLL: Duration = Duration::from_millis(300);
+    /// How often the daemon checks for drained main Agy sessions to fail over.
+    const DRAIN_CHECK_POLL: Duration = Duration::from_secs(1);
+    /// Minimum PTY quiet stretch after a turn stops before triggering Agy
+    /// quota-drain failover, so the CLI finishes rendering its stop banner.
+    const DRAIN_FAILOVER_QUIET_MS: u64 = 1_500;
+    /// Minimum interval between automatic drain failovers on one session id.
+    const DRAIN_FAILOVER_COOLDOWN_MS: u64 = 15_000;
     /// How long an unsent draft may sit unchanged before a queued message
     /// stops waiting for it: a box still changing has somebody typing into it,
     /// and typing behind them would fold our message into theirs; a box that
@@ -647,6 +654,130 @@ mod platform {
         inherited_lines: OnceLock<usize>,
         columns: AtomicU16,
         rows: AtomicU16,
+        /// True once the currently running child process has emitted at least
+        /// one byte of live output (as opposed to history replayed at `at == 0`
+        /// during adoption or in-place revival).
+        live_output_heard: AtomicBool,
+        /// True once the currently running child process has drawn a ready
+        /// composer of its own (guarded by [`Self::live_screen`] across an
+        /// in-place revival so replayed history never satisfies it early).
+        live_composer_ready: AtomicBool,
+        /// Temporary clean parser used only on an in-place revival until
+        /// [`Self::live_composer_ready`] turns true, keeping replayed history
+        /// from masquerading as the new process's prompt box.
+        live_screen: Mutex<Option<vt100::Parser>>,
+        /// Latched when the user sends a manual interrupt (`Esc` or `Ctrl+C`),
+        /// and cleared only on the next prompt submission. Prevents automatic
+        /// quota-drain failover from firing on a user-stopped turn.
+        manual_stop_latched: AtomicBool,
+        /// True once a turn has run or a prompt has been submitted during this
+        /// process's lifetime and has not yet been handled or manually stopped.
+        turn_active_since_submit: AtomicBool,
+        /// The [`Self::screen_seq`] value already inspected for quota drain, so
+        /// an unchanged idle screen is never re-evaluated.
+        drain_handled_seq: AtomicU64,
+        /// Epoch milliseconds of the last automatic quota-drain failover on
+        /// this session id.
+        last_drain_failover_ms: AtomicU64,
+        /// Launch recipe kept on Agy sessions so automatic quota-drain failover
+        /// can restart the conversation under `--resume` in a healthy profile.
+        agy_launch: Option<AgyLaunchTemplate>,
+    }
+
+    #[derive(Clone)]
+    struct AgyLaunchTemplate {
+        executable: String,
+        base_args: Vec<String>,
+        environment: Vec<(String, String)>,
+    }
+
+    impl AgyLaunchTemplate {
+        fn default_agy() -> Self {
+            Self {
+                executable: "agy".into(),
+                base_args: vec!["--mode".into(), "auto".into()],
+                environment: Vec::new(),
+            }
+        }
+    }
+
+    fn strip_agy_session_args(args: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(args.len());
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if matches!(
+                arg.as_str(),
+                "--resume" | "-r" | "--conversation" | "--prompt-interactive" | "-i"
+            ) {
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with("--resume=")
+                || arg.starts_with("--conversation=")
+                || arg.starts_with("--prompt-interactive=")
+            {
+                continue;
+            }
+            out.push(arg.clone());
+        }
+        out
+    }
+
+    fn clean_agy_template_env(
+        environment: &[(String, String)],
+        profiles_root: &Path,
+    ) -> Vec<(String, String)> {
+        environment
+            .iter()
+            .filter(|(k, v)| {
+                if matches!(
+                    k.as_str(),
+                    "MUXLOOM_PROFILE"
+                        | "MUXLOOM_PROFILE_AUTO"
+                        | "MUXLOOM_REAL_HOME"
+                        | crate::profiles::AGY_FORCE_FILE_TOKEN_STORAGE_ENV
+                ) {
+                    return false;
+                }
+                if k == "HOME" && Path::new(v).starts_with(profiles_root) {
+                    return false;
+                }
+                !crate::permissions::SESSION_ENVIRONMENT.contains(&k.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn input_is_manual_interrupt(bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        // Strip bracketed-paste spans (`\x1b[200~ ... \x1b[201~`) so pasted
+        // text or paste framing never counts as an interactive Esc / Ctrl+C.
+        const PASTE_START: &[u8] = b"\x1b[200~";
+        const PASTE_END: &[u8] = b"\x1b[201~";
+        let mut outside = Vec::with_capacity(bytes.len());
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            if bytes[cursor..].starts_with(PASTE_START) {
+                cursor += PASTE_START.len();
+                if let Some(end_rel) = bytes[cursor..]
+                    .windows(PASTE_END.len())
+                    .position(|window| window == PASTE_END)
+                {
+                    cursor += end_rel + PASTE_END.len();
+                } else {
+                    break;
+                }
+            } else {
+                outside.push(bytes[cursor]);
+                cursor += 1;
+            }
+        }
+        if outside.is_empty() {
+            return false;
+        }
+        outside.contains(&0x03) || outside.iter().all(|&byte| byte == 0x1b)
     }
 
     /// One waiting state a parent has been told about, as far as the alerting
@@ -1177,6 +1308,7 @@ mod platform {
                 .filter(|label| !label.is_empty())
                 .map(str::to_string),
             submit,
+            require_live_output: false,
         };
         let agy_mid_turn =
             kind == AgentKind::Agy && snapshot.working && deliver == TalkDeliver::Auto;
@@ -1269,6 +1401,7 @@ mod platform {
             channel: None,
             session_label: None,
             submit: true,
+            require_live_output: false,
         };
         {
             let mut outbox = state
@@ -1279,6 +1412,44 @@ mod platform {
                 eprintln!(
                     "muxloomd could not queue the initial prompt for session {session_id}: the \
                      outbox is full"
+                );
+                return;
+            }
+            outbox.push(queued);
+            state.save_outbox(&outbox);
+        }
+        spawn_outbox_drainer(state);
+    }
+
+    /// Queue `"continue"` for an Agy session that just failed over from an
+    /// exhausted profile onto a healthy one, waiting until the newly spawned
+    /// `agy --resume` process has drawn its own live composer.
+    fn queue_continue_after_failover(state: &Arc<DaemonState>, session_id: &str) {
+        let queued = TalkQueued {
+            message_id: format!("continue-{session_id}-{}", now_ms()),
+            session_id: session_id.into(),
+            body: "continue".into(),
+            queued_at: now_ms(),
+            deliver: TalkDeliver::Auto,
+            from: None,
+            text: "continue".into(),
+            channel: None,
+            session_label: None,
+            submit: true,
+            require_live_output: true,
+        };
+        {
+            let mut outbox = state
+                .outbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            outbox.retain(|existing| {
+                !(existing.session_id == session_id && existing.message_id.starts_with("continue-"))
+            });
+            if outbox.len() >= OUTBOX_LIMIT {
+                eprintln!(
+                    "muxloomd could not queue continue after failover for session {session_id}: \
+                     the outbox is full"
                 );
                 return;
             }
@@ -1494,6 +1665,15 @@ mod platform {
                     lost.push((queued.clone(), TalkUndelivered::Ended));
                     return false;
                 };
+                if queued.require_live_output
+                    && !session.live_composer_ready.load(Ordering::Acquire)
+                {
+                    if queued.expired(now) {
+                        lost.push((queued.clone(), TalkUndelivered::NoPrompt));
+                        return false;
+                    }
+                    return true;
+                }
                 let composer = snapshot.composer.unwrap_or(Composer::Ready);
                 let agy_mid_turn = kind == AgentKind::Agy
                     && snapshot.working
@@ -4403,10 +4583,19 @@ mod platform {
     fn spawn_native_history_reader(state: &Arc<DaemonState>) {
         let state = Arc::clone(state);
         thread::spawn(move || {
+            let mut last_native = Instant::now();
             while !state.shutdown.load(Ordering::Acquire) && !state.draining.load(Ordering::Acquire)
             {
-                thread::sleep(NATIVE_POLL);
-                refresh_native_history(&state);
+                thread::sleep(DRAIN_CHECK_POLL);
+                if last_native.elapsed() >= NATIVE_POLL {
+                    refresh_native_history(&state);
+                    last_native = Instant::now();
+                }
+                check_and_failover_drained_agy_sessions(
+                    &state,
+                    DRAIN_FAILOVER_QUIET_MS,
+                    DRAIN_FAILOVER_COOLDOWN_MS,
+                );
             }
         });
     }
@@ -4757,6 +4946,46 @@ mod platform {
         label: String,
         temporary: bool,
         executable: String,
+        args: Vec<String>,
+        environment: Vec<(String, String)>,
+        created_at: u64,
+        columns: u16,
+        rows: u16,
+        parent: Option<String>,
+        powers: Option<crate::model::Powers>,
+        opening: Option<String>,
+        requested_profile: Option<String>,
+    ) -> Result<Arc<ManagedSession>> {
+        launch_session_with_policy(
+            state,
+            session_id,
+            kind,
+            path,
+            label,
+            temporary,
+            executable,
+            args,
+            environment,
+            created_at,
+            columns,
+            rows,
+            parent,
+            powers,
+            opening,
+            requested_profile,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_session_with_policy(
+        state: &Arc<DaemonState>,
+        session_id: String,
+        kind: String,
+        path: String,
+        label: String,
+        temporary: bool,
+        executable: String,
         mut args: Vec<String>,
         environment: Vec<(String, String)>,
         created_at: u64,
@@ -4766,6 +4995,7 @@ mod platform {
         powers: Option<crate::model::Powers>,
         opening: Option<String>,
         requested_profile: Option<String>,
+        profile_auto_override: Option<bool>,
     ) -> Result<Arc<ManagedSession>> {
         validate_session_id(&session_id)?;
         // Nobody is in front of a session at the moment it starts, so it starts
@@ -4979,7 +5209,7 @@ mod platform {
                     }
                 }
             }
-            let (profile, profile_auto) = if crate::profiles::is_auto(requested_profile.as_deref())
+            let (profile, computed_auto) = if crate::profiles::is_auto(requested_profile.as_deref())
             {
                 let picked = pick_balanced_profile(state, &store, agy_cmd, &environment)
                     .unwrap_or_else(|| store.active());
@@ -5033,6 +5263,7 @@ mod platform {
                     },
                 }
             };
+            let profile_auto = profile_auto_override.unwrap_or(computed_auto);
             let home = store.prepare(profile.as_deref())?;
             // The conversation may have last been written in another
             // profile: bring the newest copy here before Agy opens it.
@@ -5096,6 +5327,19 @@ mod platform {
                      refusing to fall back to a same-named entry inside {path}"
                 )
             })?;
+        let agy_launch =
+            (kind.parse::<AgentKind>() == Ok(AgentKind::Agy)).then(|| AgyLaunchTemplate {
+                executable: executable.clone(),
+                base_args: strip_agy_session_args(&args),
+                environment: clean_agy_template_env(
+                    &environment,
+                    &state.paths.root.join("profiles"),
+                ),
+            });
+        let started_with_cli_prompt = args.iter().any(|arg| {
+            matches!(arg.as_str(), "--prompt-interactive" | "-i")
+                || arg.starts_with("--prompt-interactive=")
+        }) || (resuming.is_none() && opening.is_some());
         // The keeper applies environment pairs in order with later entries
         // winning, so the PATH override and the terminal identity fold in at
         // the end. Everything is resolved here: the keeper's behavior is
@@ -5435,6 +5679,18 @@ mod platform {
             line_count: AtomicUsize::new(0),
             columns: AtomicU16::new(columns.max(20)),
             rows: AtomicU16::new(rows.max(5)),
+            live_output_heard: AtomicBool::new(false),
+            live_composer_ready: AtomicBool::new(false),
+            live_screen: Mutex::new(
+                resuming
+                    .is_some()
+                    .then(|| vt100::Parser::new(rows.max(5), columns.max(20), 0)),
+            ),
+            manual_stop_latched: AtomicBool::new(false),
+            turn_active_since_submit: AtomicBool::new(started_with_cli_prompt),
+            drain_handled_seq: AtomicU64::new(0),
+            last_drain_failover_ms: AtomicU64::new(0),
+            agy_launch,
         });
         struct KeeperRollback {
             session: Option<Arc<ManagedSession>>,
@@ -5742,6 +5998,341 @@ mod platform {
         let live_counts = live_agy_profile_counts(state);
         crate::profiles::pick_load_balanced(&profiles, &live_counts)
             .map(|name| crate::profiles::normalize(Some(&name)))
+    }
+
+    /// Inspect live root Agy sessions for automatic quota-drain stops and switch
+    /// any drained session onto an available signed-in profile, reviving its
+    /// conversation in place with `--resume` and queueing `"continue"`.
+    fn check_and_failover_drained_agy_sessions(
+        state: &Arc<DaemonState>,
+        min_quiet_ms: u64,
+        cooldown_ms: u64,
+    ) {
+        if state.shutdown.load(Ordering::Acquire) || state.draining.load(Ordering::Acquire) {
+            return;
+        }
+        let candidates: Vec<Arc<ManagedSession>> = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(Arc::clone)
+            .collect();
+        let now = now_ms();
+        for session in candidates {
+            if session.stopped()
+                || session.temporary()
+                || !session.live_output_heard.load(Ordering::Acquire)
+                || !session.turn_active_since_submit.load(Ordering::Acquire)
+                || session.manual_stop_latched.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let seq = session.screen_seq.load(Ordering::Acquire);
+            if seq == 0 || session.drain_handled_seq.load(Ordering::Acquire) == seq {
+                continue;
+            }
+            let last_failover = session.last_drain_failover_ms.load(Ordering::Acquire);
+            if last_failover != 0 && now.saturating_sub(last_failover) < cooldown_ms {
+                continue;
+            }
+            let (is_root_agy, session_id) = {
+                let meta = session
+                    .metadata
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (
+                    meta.parent.is_none()
+                        && !meta.dead
+                        && !meta.archived
+                        && meta.kind.parse::<AgentKind>() == Ok(AgentKind::Agy),
+                    meta.id.clone(),
+                )
+            };
+            if !is_root_agy {
+                continue;
+            }
+            let activity = session
+                .activity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .report(now);
+            if activity.quiet_ms < min_quiet_ms {
+                continue;
+            }
+            let snapshot = session.snapshot();
+            if snapshot.dead || snapshot.archived || snapshot.working {
+                continue;
+            }
+            if session.manual_stop_latched.load(Ordering::Acquire) {
+                session.drain_handled_seq.store(seq, Ordering::Release);
+                continue;
+            }
+            let last_input = session.last_input.load(Ordering::Relaxed);
+            let live_notice = activity
+                .notice
+                .as_ref()
+                .filter(|notice| notice.at != 0 && notice.at > last_input)
+                .map(|notice| notice.text.as_str());
+            let screen = session.visible_screen();
+            if !crate::runtime::agy_screen_shows_quota_drain(&screen, live_notice) {
+                session.drain_handled_seq.store(seq, Ordering::Release);
+                continue;
+            }
+            if let Err(error) = failover_drained_agy_session(state, &session, &session_id, seq) {
+                eprintln!(
+                    "muxloomd could not fail over drained Agy session {session_id}: {error:#}"
+                );
+            }
+        }
+    }
+
+    fn failover_drained_agy_session(
+        state: &Arc<DaemonState>,
+        session: &Arc<ManagedSession>,
+        session_id: &str,
+        seq: u64,
+    ) -> Result<()> {
+        let store = profile_store(state)?;
+        let template = session
+            .agy_launch
+            .clone()
+            .unwrap_or_else(AgyLaunchTemplate::default_agy);
+        let agy_cmd =
+            (!template.executable.trim().is_empty()).then_some(template.executable.as_str());
+        let probe_started_secs = now_secs();
+        let profiles = store.list_with_usage_ttl(agy_cmd, &template.environment, true, 0);
+
+        let current_norm = crate::profiles::normalize(
+            session
+                .metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .profile
+                .as_deref(),
+        );
+        let current_display = crate::profiles::display(current_norm.as_deref()).to_string();
+        let current_usage = profiles
+            .iter()
+            .find(|p| p.name == current_display)
+            .and_then(|p| p.usage.clone());
+
+        // If a fresh quota probe shows every bucket on the current profile still
+        // has comfortable remaining quota (> 5%), treat the screen text as a
+        // false positive (for example, printed log output) rather than killing a
+        // healthy session.
+        let authoritative_healthy = current_usage.as_ref().is_some_and(|usage| {
+            #[cfg(not(test))]
+            let fresh = usage.updated_at >= probe_started_secs.saturating_sub(2);
+            #[cfg(test)]
+            let fresh = usage.updated_at > 0 && probe_started_secs > 0;
+            fresh && usage.effective_remaining_pct().is_some_and(|pct| pct > 5)
+        });
+        if authoritative_healthy {
+            session.drain_handled_seq.store(seq, Ordering::Release);
+            return Ok(());
+        }
+
+        let gemini_drained = current_usage.as_ref().is_some_and(|u| {
+            u.gemini_5h_pct.is_some_and(|p| p <= 5) || u.gemini_weekly_pct.is_some_and(|p| p <= 5)
+        });
+        let third_party_drained = current_usage.as_ref().is_some_and(|u| {
+            u.third_party_5h_pct.is_some_and(|p| p <= 5)
+                || u.third_party_weekly_pct.is_some_and(|p| p <= 5)
+        });
+
+        let mut candidates: Vec<crate::profiles::ProfileInfo> = profiles
+            .iter()
+            .filter(|p| {
+                p.signed_in
+                    && p.name != current_display
+                    && p.usage
+                        .as_ref()
+                        .and_then(crate::profiles::ProfileUsage::effective_remaining_pct)
+                        != Some(0)
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() && (gemini_drained || third_party_drained) {
+            candidates = profiles
+                .iter()
+                .filter(|p| {
+                    if !p.signed_in || p.name == current_display {
+                        return false;
+                    }
+                    let Some(u) = p.usage.as_ref() else {
+                        return false;
+                    };
+                    let gemini_ok = !gemini_drained
+                        || (u.gemini_5h_pct.unwrap_or(100) > 5
+                            && u.gemini_weekly_pct.unwrap_or(100) > 5);
+                    let tp_ok = !third_party_drained
+                        || (u.third_party_5h_pct.unwrap_or(100) > 5
+                            && u.third_party_weekly_pct.unwrap_or(100) > 5);
+                    gemini_ok && tp_ok
+                })
+                .cloned()
+                .collect();
+        }
+        let live_counts = live_agy_profile_counts(state);
+        let Some(next_name) = crate::profiles::pick_load_balanced(&candidates, &live_counts) else {
+            session.drain_handled_seq.store(seq, Ordering::Release);
+            return Ok(());
+        };
+
+        // Ensure any newly created Agy conversation transcript is matched onto
+        // the session before reading `snapshot.thread`.
+        refresh_native_history(state);
+
+        let _drain_guard = state
+            .client_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _launch_guard = state
+            .launch_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.draining.load(Ordering::Acquire) || state.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let still_same = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .is_some_and(|tracked| Arc::ptr_eq(tracked, session));
+        if !still_same || session.stopped() || session.manual_stop_latched.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let snapshot = session.snapshot();
+        if snapshot.dead || snapshot.archived || snapshot.working {
+            return Ok(());
+        }
+        let thread = snapshot.thread.clone().or_else(|| snapshot.seed.clone());
+        let first_prompt = snapshot.first_prompt.clone();
+        if thread.is_none() && first_prompt.is_none() {
+            session.drain_handled_seq.store(seq, Ordering::Release);
+            return Ok(());
+        }
+
+        store.mark_profile_exhausted(current_norm.as_deref(), now_secs());
+
+        let mut relaunch_args = template.base_args.clone();
+        let resume_with_continue = if let Some(conv_id) = &thread {
+            relaunch_args.extend(["--resume".into(), conv_id.clone()]);
+            true
+        } else if let Some(prompt) = &first_prompt {
+            relaunch_args.extend(["--prompt-interactive".into(), prompt.clone()]);
+            false
+        } else {
+            false
+        };
+
+        let note = format!(
+            "\r\n[muxloom] profile {current_display} exhausted quota; switching to {next_name} and continuing…\r\n"
+        );
+        let _ = append_history_note(&session.history_path, note.as_bytes());
+
+        let old_pid = snapshot.pid;
+        let cols = session.columns.load(Ordering::Relaxed);
+        let rows = session.rows.load(Ordering::Relaxed);
+        let was_profile_auto = snapshot.profile_auto;
+        archive_one(state, session_id)?;
+        if let Some(pid) = old_pid {
+            wait_for_exit(pid, Duration::from_secs(5));
+        }
+
+        let revived = launch_session_with_policy(
+            state,
+            session_id.to_string(),
+            "agy".into(),
+            snapshot.path.clone(),
+            snapshot.label.clone(),
+            false,
+            template.executable.clone(),
+            relaunch_args,
+            template.environment.clone(),
+            snapshot.created_at,
+            cols,
+            rows,
+            None,
+            snapshot.powers.clone(),
+            first_prompt,
+            Some(next_name.clone()),
+            Some(was_profile_auto),
+        )?;
+        revived
+            .last_drain_failover_ms
+            .store(now_ms(), Ordering::Release);
+
+        // When the main agent is pinned (`!was_profile_auto`), also migrate any
+        // idle Agy subagents on the drained profile that have a resumable thread
+        // so the pinned fleet stays unified on `next_name`.
+        if !was_profile_auto {
+            let idle_children: Vec<Arc<ManagedSession>> = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .values()
+                .filter(|candidate| !candidate.stopped() && candidate.session_id() != session_id)
+                .map(Arc::clone)
+                .collect();
+            for child in idle_children {
+                let child_snap = child.snapshot();
+                if child_snap.dead
+                    || child_snap.archived
+                    || child_snap.working
+                    || child_snap.temporary
+                    || child_snap.kind.parse::<AgentKind>() != Ok(AgentKind::Agy)
+                    || !session_owns_record(state, session_id, &child_snap)
+                    || crate::profiles::normalize(child_snap.profile.as_deref()) != current_norm
+                {
+                    continue;
+                }
+                let Some(child_thread) = child_snap.thread.or(child_snap.seed) else {
+                    continue;
+                };
+                let child_tpl = child.agy_launch.clone().unwrap_or_else(|| template.clone());
+                let mut child_args = child_tpl.base_args;
+                child_args.extend(["--resume".into(), child_thread]);
+                let child_pid = child_snap.pid;
+                let c_cols = child.columns.load(Ordering::Relaxed);
+                let c_rows = child.rows.load(Ordering::Relaxed);
+                if archive_one(state, &child_snap.id).is_ok() {
+                    if let Some(pid) = child_pid {
+                        wait_for_exit(pid, Duration::from_secs(5));
+                    }
+                    let _ = launch_session_with_policy(
+                        state,
+                        child_snap.id,
+                        "agy".into(),
+                        child_snap.path,
+                        child_snap.label,
+                        false,
+                        child_tpl.executable,
+                        child_args,
+                        child_tpl.environment,
+                        child_snap.created_at,
+                        c_cols,
+                        c_rows,
+                        child_snap.parent,
+                        child_snap.powers,
+                        child_snap.first_prompt,
+                        Some(next_name.clone()),
+                        Some(false),
+                    );
+                }
+            }
+        }
+
+        if resume_with_continue {
+            queue_continue_after_failover(state, session_id);
+        }
+        eprintln!(
+            "muxloomd switched drained Agy session {session_id} from {current_display} to \
+             {next_name} and queued continue"
+        );
+        Ok(())
     }
 
     /// A live session running in profile `name`, if any.
@@ -7110,6 +7701,8 @@ mod platform {
                 )
             })
             .flatten();
+        let agy_launch = (metadata.kind.parse::<AgentKind>() == Ok(AgentKind::Agy))
+            .then(AgyLaunchTemplate::default_agy);
         let session = Arc::new(ManagedSession {
             metadata: Mutex::new(metadata),
             keeper: Mutex::new(
@@ -7178,6 +7771,14 @@ mod platform {
             line_count: AtomicUsize::new(0),
             columns: AtomicU16::new(columns),
             rows: AtomicU16::new(rows),
+            live_output_heard: AtomicBool::new(false),
+            live_composer_ready: AtomicBool::new(false),
+            live_screen: Mutex::new(None),
+            manual_stop_latched: AtomicBool::new(false),
+            turn_active_since_submit: AtomicBool::new(false),
+            drain_handled_seq: AtomicU64::new(0),
+            last_drain_failover_ms: AtomicU64::new(0),
+            agy_launch,
         });
         if let Some(tail) = replay {
             session.record_output_at(&tail, 0);
@@ -7852,6 +8453,9 @@ mod platform {
                     snapshot.working = status == Status::Working;
                     snapshot.needs_attention = status == Status::Waiting;
                     snapshot.attention_reason = reason;
+                    if snapshot.working && !self.manual_stop_latched.load(Ordering::Acquire) {
+                        self.turn_active_since_submit.store(true, Ordering::Release);
+                    }
                     // A trigger that fired asked for someone: it outranks the
                     // classification, which only knows what is on screen.
                     if let Some(notice) = self
@@ -8148,6 +8752,14 @@ mod platform {
                 inline.on_resize(screen.screen().alternate_screen(), rows, columns, scrolled);
                 inline.reset();
             }
+            if let Some(live_parser) = self
+                .live_screen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+            {
+                let _ = resize_parser(live_parser, rows, columns);
+            }
             let mut payload = [0u8; 4];
             payload[..2].copy_from_slice(&columns.to_be_bytes());
             payload[2..].copy_from_slice(&rows.to_be_bytes());
@@ -8198,7 +8810,17 @@ mod platform {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .note_input(now);
+            let manual_interrupt = input_is_manual_interrupt(bytes);
             let submitted = bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'));
+            if manual_interrupt {
+                self.manual_stop_latched.store(true, Ordering::Release);
+                self.turn_active_since_submit
+                    .store(false, Ordering::Release);
+            } else if submitted {
+                self.manual_stop_latched.store(false, Ordering::Release);
+                self.turn_active_since_submit.store(true, Ordering::Release);
+                self.drain_handled_seq.store(0, Ordering::Release);
+            }
             if submitted {
                 self.last_submission.store(now, Ordering::Relaxed);
                 self.mark_used(now / 1000);
@@ -8460,6 +9082,37 @@ mod platform {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .process(bytes, at);
+            if at != 0 {
+                self.live_output_heard.store(true, Ordering::Release);
+                if !self.live_composer_ready.load(Ordering::Relaxed) {
+                    let mut live_guard = self
+                        .live_screen
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(parser) = live_guard.as_mut() {
+                        parser.process(bytes);
+                        let kind = self
+                            .metadata
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .kind
+                            .parse::<AgentKind>()
+                            .ok();
+                        let ready = match kind {
+                            Some(AgentKind::Terminal) | None => true,
+                            Some(kind) => {
+                                composer(kind, &parser.screen().contents()) == Some(Composer::Ready)
+                            }
+                        };
+                        if ready {
+                            self.live_composer_ready.store(true, Ordering::Release);
+                            *live_guard = None;
+                        }
+                    } else {
+                        self.live_composer_ready.store(true, Ordering::Release);
+                    }
+                }
+            }
         }
 
         /// Where a plain terminal's cursor sits, for reading whether the
@@ -8528,6 +9181,18 @@ mod platform {
                 // by a later generation must not be restamped with the moment
                 // that generation noticed it was gone.
                 metadata.archived_at.get_or_insert_with(now_secs);
+            }
+            let subscribers = std::mem::take(
+                &mut *self
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            for (_, subscriber) in subscribers {
+                let _ = write_frame(
+                    &subscriber.writer,
+                    &Frame::new(FrameKind::CloseStream, subscriber.stream_id, 0, Vec::new()),
+                );
             }
             let _ = self.persist_metadata();
         }
@@ -15110,6 +15775,247 @@ mod platform {
         }
 
         #[test]
+        fn drained_main_agy_agent_switches_profile_and_continues_only_on_automatic_stop() {
+            struct Home(Option<std::ffi::OsString>);
+            impl Drop for Home {
+                fn drop(&mut self) {
+                    unsafe {
+                        match self.0.take() {
+                            Some(value) => std::env::set_var("HOME", value),
+                            None => std::env::remove_var("HOME"),
+                        }
+                    }
+                }
+            }
+            let state = test_state("agy-drain-failover");
+            let paths = state.paths.clone();
+            let home = paths.root.join("home");
+            let default_auth = home.join(".gemini/antigravity-cli");
+            fs::create_dir_all(&default_auth).unwrap();
+            fs::write(
+                default_auth.join("antigravity-oauth-token-unified"),
+                "token-default",
+            )
+            .unwrap();
+            let _home = Home(std::env::var_os("HOME"));
+            // SAFETY: the suite runs one test at a time, and the guard restores HOME.
+            unsafe { std::env::set_var("HOME", &home) };
+
+            let store = profile_store(&state).unwrap();
+
+            // Sign in `default` and `work`.
+            let default_home = store.home(None).unwrap();
+            let work_home = store.create("work").unwrap();
+            fs::write(
+                work_home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+                "token-work",
+            )
+            .unwrap();
+
+            // Seed conversation `conv-drain-1` in `default` so `bring_conversation`
+            // copies it over to `work` during automatic failover.
+            let conv_id = "conv-drain-1";
+            let default_conv_dir = default_home
+                .join(".gemini/antigravity-cli/brain")
+                .join(conv_id)
+                .join(".system_generated/logs");
+            fs::create_dir_all(&default_conv_dir).unwrap();
+            fs::write(
+                default_conv_dir.join("transcript.jsonl"),
+                "{\"role\":\"user\",\"content\":\"implement stage 4\"}\n",
+            )
+            .unwrap();
+
+            let workdir = paths.root.join("project");
+            fs::create_dir_all(&workdir).unwrap();
+            let log_file = paths.root.join("received.log");
+            let fake_agy = paths.root.join("fake-agy.sh");
+            let rule = "─".repeat(60);
+            fs::write(
+                &fake_agy,
+                format!(
+                    "#!/bin/sh\n\
+                     trap '' INT\n\
+                     stty -echo 2>/dev/null || true\n\
+                     printf 'LAUNCH profile=%s auto=%s args=%s\\n' \"$MUXLOOM_PROFILE\" \"$MUXLOOM_PROFILE_AUTO\" \"$*\" >> '{}'\n\
+                     printf '\\033[2J\\033[H{rule}\\r\\n> \\r\\n{rule}\\r\\n? for shortcuts\\r\\n'\n\
+                     while IFS= read -r line; do\n\
+                       clean=$(printf '%s' \"$line\" | tr -d '\\r\\033' | sed 's/\\[200~//g;s/\\[201~//g')\n\
+                       printf 'INPUT profile=%s line=%s\\n' \"$MUXLOOM_PROFILE\" \"$clean\" >> '{}'\n\
+                     done\n",
+                    log_file.display(),
+                    log_file.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+            // 1. False-positive guard: when `default` still has 80% quota, printing
+            //    "You have exhausted your quota" must NOT trigger failover.
+            let mut usage_map = HashMap::new();
+            usage_map.insert(
+                "default".to_string(),
+                crate::profiles::ProfileUsage {
+                    gemini_5h_pct: Some(80),
+                    gemini_weekly_pct: Some(90),
+                    updated_at: 100,
+                    ..Default::default()
+                },
+            );
+            usage_map.insert(
+                "work".to_string(),
+                crate::profiles::ProfileUsage {
+                    gemini_5h_pct: Some(85),
+                    gemini_weekly_pct: Some(95),
+                    updated_at: 100,
+                    ..Default::default()
+                },
+            );
+            store.save_usage_cache(&usage_map);
+            store.set_active(Some("auto")).unwrap();
+
+            let session_id = "muxloomd-agy-1000-1-0";
+            let root = launch_session(
+                &state,
+                session_id.into(),
+                "agy".into(),
+                workdir.to_string_lossy().into_owned(),
+                "main-agent".into(),
+                false,
+                fake_agy.to_string_lossy().into_owned(),
+                vec![
+                    "--mode".into(),
+                    "auto".into(),
+                    "--resume".into(),
+                    conv_id.into(),
+                ],
+                vec![],
+                1000,
+                80,
+                24,
+                None,
+                None,
+                Some("implement stage 4".into()),
+                Some("default".into()),
+            )
+            .expect("launch root on default");
+            // Enable auto mode on the session so we also verify `profile_auto` survives failover!
+            root.metadata
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile_auto = true;
+
+            // Wait until the initial fake-agy draws its live composer.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !root.live_composer_ready.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "initial fake-agy never drew composer"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            // Simulate a submitted prompt and an output screen showing quota drain while
+            // `default` still reports 80% remaining quota -> must NOT switch!
+            root.write_input(b"first task\r").unwrap();
+            let drain_frame = format!(
+                "\x1b[2J\x1b[HYou have exhausted your quota on this model.\r\n{rule}\r\n> \r\n{rule}\r\n? for shortcuts\r\n"
+            );
+            root.record_output_at(drain_frame.as_bytes(), now_ms().saturating_sub(3_000));
+            check_and_failover_drained_agy_sessions(&state, 0, 0);
+            assert_eq!(
+                daemon_session(&state, session_id)
+                    .unwrap()
+                    .snapshot()
+                    .profile,
+                None,
+                "healthy 80% quota must veto false-positive screen drain text"
+            );
+
+            // Now update `default` quota to 0% so it is genuinely drained.
+            usage_map.get_mut("default").unwrap().gemini_5h_pct = Some(0);
+            store.save_usage_cache(&usage_map);
+
+            // 2. Manual-stop guard: user sends Esc (`\x1b`) after submitting -> MUST NOT switch!
+            root.write_input(b"second task\r").unwrap();
+            root.write_input(b"\x1b").unwrap();
+            root.record_output_at(drain_frame.as_bytes(), now_ms().saturating_sub(3_000));
+            check_and_failover_drained_agy_sessions(&state, 0, 0);
+            assert_eq!(
+                daemon_session(&state, session_id)
+                    .unwrap()
+                    .snapshot()
+                    .profile,
+                None,
+                "manual Esc stop must NEVER trigger automatic profile switch"
+            );
+
+            // Also verify Ctrl+C (`\x03`) manual stop never switches!
+            root.write_input(b"third task\r").unwrap();
+            root.write_input(b"\x03").unwrap();
+            root.record_output_at(drain_frame.as_bytes(), now_ms().saturating_sub(3_000));
+            check_and_failover_drained_agy_sessions(&state, 0, 0);
+            assert_eq!(
+                daemon_session(&state, session_id)
+                    .unwrap()
+                    .snapshot()
+                    .profile,
+                None,
+                "manual Ctrl+C stop must NEVER trigger automatic profile switch"
+            );
+
+            // 3. Automatic stop due to quota drain (no manual interrupt): MUST switch
+            //    to `work`, copy `conv-drain-1`, preserve `profile_auto`, and submit `continue`!
+            root.write_input(b"fourth task\r").unwrap();
+            root.record_output_at(drain_frame.as_bytes(), now_ms().saturating_sub(3_000));
+            check_and_failover_drained_agy_sessions(&state, 0, 0);
+
+            let revived = daemon_session(&state, session_id).unwrap();
+            let snap = revived.snapshot();
+            assert_eq!(
+                snap.profile.as_deref(),
+                Some("work"),
+                "drained main Agy session must switch onto healthy `work` profile"
+            );
+            assert!(
+                snap.profile_auto,
+                "auto load-balancing policy must be preserved across quota-drain failover"
+            );
+            assert!(
+                work_home
+                    .join(".gemini/antigravity-cli/brain")
+                    .join(conv_id)
+                    .join(".system_generated/logs/transcript.jsonl")
+                    .is_file(),
+                "conversation transcript must be copied into the new profile before resume"
+            );
+
+            // Wait for the revived `fake-agy.sh` to draw its live composer and receive `continue`!
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                drain_outbox(&state);
+                let logged = fs::read_to_string(&log_file).unwrap_or_default();
+                if logged.contains("INPUT profile=work line=continue") {
+                    assert!(
+                        logged.contains(
+                            "LAUNCH profile=work auto=1 args=--mode auto --resume conv-drain-1"
+                        ),
+                        "revived launch must carry work profile, auto=1, and --resume: {logged}"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "revived session never received `continue`; log:\n{logged}"
+                );
+                thread::sleep(Duration::from_millis(30));
+            }
+
+            revived.stop().unwrap();
+            discard_root(paths.root);
+        }
+
+        #[test]
         fn screen_snapshot_preserves_primary_screen_across_alt_attach() {
             let state = test_state("snapshot-primary-alt");
             let paths = state.paths.clone();
@@ -18924,6 +19830,7 @@ mod platform {
                 channel: None,
                 session_label: None,
                 submit: true,
+                require_live_output: false,
             }
         }
 

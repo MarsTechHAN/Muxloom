@@ -4664,7 +4664,7 @@ fn agy_footer_state(screen: &str) -> AgyFooter {
     }) {
         return AgyFooter::Working;
     }
-    if rows.last().is_some_and(|line| {
+    if footer_tail.iter().any(|line| {
         line.trim_start()
             .to_ascii_lowercase()
             .starts_with("? for shortcuts")
@@ -4891,6 +4891,166 @@ fn is_agy_completion_notice(text: &str) -> bool {
     lower.contains("is ready for input")
         || lower.contains("ready for input")
         || lower.contains("turn finished")
+}
+
+fn strip_agy_banner_frame(line: &str) -> &str {
+    const BORDERS: &[char] = &[
+        '│', '┃', '▎', '▍', '▌', '╭', '╮', '╰', '╯', '┌', '┐', '└', '┘', '─', '━',
+    ];
+    const ICONS: &[char] = &['✕', '✗', '✘', '⚠', '!', '•', '●', '◦', '*'];
+    let trimmed = line.trim().trim_matches(BORDERS).trim();
+    trimmed.trim_start_matches(ICONS).trim()
+}
+
+fn line_has_agy_manual_cancel(lower: &str) -> bool {
+    const PHRASES: [&str; 9] = [
+        "canceled by user",
+        "cancelled by user",
+        "step was canceled",
+        "step was cancelled",
+        "turn canceled",
+        "turn cancelled",
+        "interrupted by user",
+        "was interrupted by the stop",
+        "request aborted by user",
+    ];
+    if PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    matches!(
+        lower,
+        "interrupted" | "interrupted." | "canceled" | "canceled." | "cancelled" | "cancelled."
+    )
+}
+
+fn looks_like_code_or_grep_line(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("diff --git ")
+        || trimmed.starts_with("@@ ")
+        || trimmed.starts_with("$ ")
+        || (trimmed.starts_with('+') && !trimmed.starts_with("+++"))
+        || (trimmed.starts_with('-') && !trimmed.starts_with("--- ") && !trimmed.starts_with("- "))
+    {
+        return true;
+    }
+    // `123: ...` or `src/file.rs:123:...` from grep/ripgrep/compiler output.
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 && matches!(trimmed.chars().nth(digits), Some(':') | Some('│')) {
+        return true;
+    }
+    if let Some((left, right)) = trimmed.split_once(':')
+        && !left.contains(' ')
+        && (left.contains('/')
+            || left.ends_with(".rs")
+            || left.ends_with(".js")
+            || left.ends_with(".ts")
+            || left.ends_with(".py")
+            || left.ends_with(".go"))
+        && right.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    const CODE_TOKENS: [&str; 8] = [
+        "fn ",
+        "let ",
+        "const ",
+        "pub ",
+        "assert!",
+        "assert_eq!",
+        "\");",
+        "\",",
+    ];
+    CODE_TOKENS.iter().any(|token| trimmed.contains(token))
+}
+
+fn line_has_agy_quota_drain(lower: &str) -> bool {
+    const PHRASES: [&str; 13] = [
+        "exhausted your quota",
+        "model quota exhausted",
+        "quota exhausted",
+        "reached your quota limit",
+        "quota limit reached",
+        "usage limit reached",
+        "third-party quota reached",
+        "exceeded your current quota",
+        "quota has been exceeded",
+        "quota for this account is used up",
+        "ran out of quota",
+        "ai: out of credits",
+        "out of credits",
+    ];
+    if PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    let mentions_window = lower.contains("weekly limit")
+        || lower.contains("5-hour limit")
+        || lower.contains("five-hour limit")
+        || lower.contains("5h limit")
+        || lower.contains("hour usage limit");
+    mentions_window
+        && (lower.contains("reached") || lower.contains("exhausted") || lower.contains("exceeded"))
+}
+
+/// Detect whether a stopped/idle Agy screen ended automatically because the
+/// account's model or usage quota drained (never because the user canceled or
+/// paused on an ordinary tool permission prompt).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn agy_screen_shows_quota_drain(screen: &str, live_notice: Option<&str>) -> bool {
+    if agy_footer_state(screen) == AgyFooter::Working {
+        return false;
+    }
+    let rows = non_empty_tail_rows(screen);
+    if rows.is_empty() {
+        return live_notice.is_some_and(|notice| {
+            let clean = strip_agy_banner_frame(notice).to_ascii_lowercase();
+            !line_has_agy_manual_cancel(&clean) && line_has_agy_quota_drain(&clean)
+        });
+    }
+
+    let composer_tail = &rows[rows.len().saturating_sub(COMPOSER_TAIL_LINES)..];
+    let inspect_slice: &[&str] = if let Some((top, _)) = agy_composer_bounds(composer_tail) {
+        let composer_top_in_rows = rows.len() - composer_tail.len() + top;
+        let above = &rows[..composer_top_in_rows];
+        &above[above.len().saturating_sub(14)..]
+    } else {
+        let bottom = &rows[rows.len().saturating_sub(16)..];
+        if bottom
+            .iter()
+            .any(|line| agy_explicit_prompt_line(line) || agy_permission_option_line(line))
+        {
+            return false;
+        }
+        bottom
+    };
+
+    if let Some(notice) = live_notice {
+        let clean = strip_agy_banner_frame(notice).to_ascii_lowercase();
+        if line_has_agy_manual_cancel(&clean) {
+            return false;
+        }
+    }
+    for line in inspect_slice {
+        let clean = strip_agy_banner_frame(line).to_ascii_lowercase();
+        if line_has_agy_manual_cancel(&clean) {
+            return false;
+        }
+    }
+
+    if let Some(notice) = live_notice {
+        let clean = strip_agy_banner_frame(notice).to_ascii_lowercase();
+        if line_has_agy_quota_drain(&clean) {
+            return true;
+        }
+    }
+    inspect_slice.iter().any(|line| {
+        if looks_like_code_or_grep_line(line) {
+            return false;
+        }
+        let clean = strip_agy_banner_frame(line).to_ascii_lowercase();
+        !clean.is_empty() && line_has_agy_quota_drain(&clean)
+    })
 }
 
 /// Unified agent status classifier shared by the daemon snapshot and the live
@@ -9638,5 +9798,55 @@ mod tests {
             ),
             (Status::Waiting, Some("Allow access to this file?".into()))
         );
+    }
+
+    #[test]
+    fn agy_quota_drain_detection_distinguishes_real_drains_from_manual_stops_and_code() {
+        let rule = "─".repeat(60);
+
+        // 1. Real idle composer after automatic quota exhaustion banner (plain or lipgloss-framed).
+        let drained_idle = format!(
+            "• Working on parser refactor...\n╭{}╮\n│ ⚠ You have exhausted your quota on this model. │\n╰{}╯\n{rule}\n> \n{rule}\n? for shortcuts",
+            "─".repeat(50),
+            "─".repeat(50)
+        );
+        assert!(agy_screen_shows_quota_drain(&drained_idle, None));
+
+        let limit_idle = format!(
+            "Error: You've reached your quota limit. Resets in 3h 42m.\n{rule}\n> \n{rule}\n? for shortcuts"
+        );
+        assert!(agy_screen_shows_quota_drain(&limit_idle, None));
+
+        // 2. Interactive quota-exhausted fallback dialog also triggers drain detection.
+        let quota_dialog = "Model quota exhausted\nChoose how to continue:\n> 1. Switch to Gemini Flash\n  2. Wait for reset\n  ↑/↓ Navigate";
+        assert!(agy_screen_shows_quota_drain(quota_dialog, None));
+
+        // 3. Still working (`esc to cancel`) must NOT trigger mid-turn.
+        let still_working = format!(
+            "You have exhausted your quota on this model.\n{rule}\n> \n{rule}\nesc to cancel"
+        );
+        assert!(!agy_screen_shows_quota_drain(&still_working, None));
+
+        // 4. Manual user cancellation (`Step was canceled by user` / `Interrupted`) must NEVER trigger,
+        //    even if an earlier line above it mentioned quota!
+        let manual_cancel = format!(
+            "You have exhausted your quota on this model.\n✕ Step was canceled by user\n{rule}\n> \n{rule}\n? for shortcuts"
+        );
+        assert!(!agy_screen_shows_quota_drain(&manual_cancel, None));
+
+        let interrupted = format!("⚠ Interrupted\n{rule}\n> \n{rule}\n? for shortcuts");
+        assert!(!agy_screen_shows_quota_drain(&interrupted, None));
+
+        // 5. Grep / diff / Rust code lines mentioning quota phrases must NOT false-trigger.
+        let grep_output = format!(
+            "src/runtime.rs:4950:        \"exhausted your quota\",\n+    const MSG: &str = \"Quota limit reached\";\n42: // Model quota exhausted\n{rule}\n> \n{rule}\n? for shortcuts"
+        );
+        assert!(!agy_screen_shows_quota_drain(&grep_output, None));
+
+        // 6. Normal permission dialog must NOT trigger.
+        let perm_dialog = format!(
+            "Command\n{rule}\nRun this command?\n> 1. Yes, run command\n  2. No, deny permission"
+        );
+        assert!(!agy_screen_shows_quota_drain(&perm_dialog, None));
     }
 }
