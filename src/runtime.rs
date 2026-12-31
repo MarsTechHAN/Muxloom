@@ -149,8 +149,14 @@ struct UnattendedMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileOperation {
     List,
+    /// Re-probe `agy usage --json` while the user is actively watching the
+    /// profiles modal.
+    Refresh,
     Create(String),
-    Rename { from: String, to: String },
+    Rename {
+        from: String,
+        to: String,
+    },
     Delete(String),
     Activate(String),
 }
@@ -3255,7 +3261,8 @@ END {
     ) -> Result<Vec<crate::profiles::ProfileInfo>> {
         use crate::daemon_protocol::DaemonRequest;
         let request = match operation {
-            ProfileOperation::List => DaemonRequest::ListProfiles,
+            ProfileOperation::List => DaemonRequest::ListProfiles { refresh: false },
+            ProfileOperation::Refresh => DaemonRequest::ListProfiles { refresh: true },
             ProfileOperation::Create(name) => DaemonRequest::CreateProfile { name: name.clone() },
             ProfileOperation::Rename { from, to } => DaemonRequest::RenameProfile {
                 from: from.clone(),

@@ -772,7 +772,25 @@
     return (state.snapshot?.machines || []).filter((m) => m.enabled);
   }
 
-  function formatProfileUsage(usage) {
+  function formatResetCountdown(iso) {
+    if (!iso) return null;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return null;
+    const rem = Math.max(0, Math.floor((ms - Date.now()) / 1000));
+    if (rem === 0) return 'now';
+    if (rem < 60) return '<1m';
+    if (rem < 3600) return `${Math.floor(rem / 60)}m`;
+    if (rem < 86400) {
+      const h = Math.floor(rem / 3600);
+      const m = Math.floor((rem % 3600) / 60);
+      return m === 0 ? `${h}h` : `${h}h${m}m`;
+    }
+    const d = Math.floor(rem / 86400);
+    const h = Math.floor((rem % 86400) / 3600);
+    return h === 0 ? `${d}d` : `${d}d${h}h`;
+  }
+
+  function formatProfileUsage(usage, detailed = false) {
     if (!usage) return null;
     const nums = (arr) => arr.filter((v) => typeof v === 'number');
     const fiveH = nums([usage.gemini_5h_pct, usage.third_party_5h_pct]);
@@ -782,10 +800,20 @@
     const all = nums([h, w]);
     if (!all.length) return null;
     const eff = Math.min(...all);
+    const hCd = detailed ? formatResetCountdown(usage.five_hour_reset_time) : null;
+    const wCd = detailed ? formatResetCountdown(usage.weekly_reset_time) : null;
+    const legCd = (detailed && !hCd && !wCd) ? formatResetCountdown(usage.reset_time) : null;
+    const fmtH = (v) => hCd ? `${v}% 5h (${hCd})` : `${v}% 5h`;
+    const fmtW = (v) => wCd ? `${v}% wk (${wCd})` : `${v}% wk`;
     let text = '';
-    if (h != null && w != null) text = h === w ? `${h}%` : `${h}% 5h · ${w}% wk`;
-    else if (h != null) text = `${h}% 5h`;
-    else text = `${w}% wk`;
+    if (h != null && w != null) {
+      text = (h === w && !hCd && !wCd) ? `${h}%` : `${fmtH(h)} · ${fmtW(w)}`;
+    } else if (h != null) {
+      text = fmtH(h);
+    } else {
+      text = fmtW(w);
+    }
+    if (legCd) text += ` (${legCd})`;
     const cls = eff <= 10 ? 'danger' : eff <= 35 ? 'attention' : 'working';
     return { text, eff, cls };
   }
@@ -940,11 +968,47 @@
     return fallback;
   }
 
+  let profilesRefreshTimer = null;
+  function stopProfilesRefreshTimer() {
+    if (profilesRefreshTimer) {
+      clearInterval(profilesRefreshTimer);
+      profilesRefreshTimer = null;
+    }
+  }
+
+  async function refreshViewedProfiles(force = true) {
+    if (state.modal?.type !== 'profiles' || state.modal.refreshing || state.modal.loading) return;
+    const target = state.modal.target;
+    state.modal.refreshing = true;
+    const editingInput = () => {
+      const el = document.activeElement;
+      return !!(el && (el.id === 'prof-new-name' || (el.dataset && el.dataset.profRenInput)));
+    };
+    if (!editingInput()) render();
+    try {
+      const res = await client.rpc('profiles.list', { target, refresh: force });
+      if (state.modal?.type === 'profiles' && state.modal.target === target) {
+        state.modal.profiles = res.profiles || [];
+        state.modal.canLoadBalance = !!res.can_load_balance;
+        state.modal.autoActive = !!res.auto_active;
+        state.modal.recommended = res.recommended || null;
+        state.modal.refreshing = false;
+        if (!editingInput()) render();
+      }
+    } catch (_) {
+      if (state.modal?.type === 'profiles' && state.modal.target === target) {
+        state.modal.refreshing = false;
+        if (!editingInput()) render();
+      }
+    }
+  }
+
   async function openProfilesModal(target, session = null) {
     if (session && session.parent) {
       showToast('Subagents follow their main agent — switch the main agent instead');
       return;
     }
+    stopProfilesRefreshTimer();
     const subagentCount = session ? liveAgySubagentCount(target, session.id) : 0;
     state.modal = {
       type: 'profiles',
@@ -956,14 +1020,22 @@
       autoActive: false,
       recommended: null,
       loading: true,
+      refreshing: false,
       creating: false,
       newName: '',
       error: '',
     };
     render();
+    profilesRefreshTimer = setInterval(() => {
+      if (state.modal?.type !== 'profiles') {
+        stopProfilesRefreshTimer();
+        return;
+      }
+      refreshViewedProfiles(true);
+    }, 20000);
     try {
-      const res = await client.rpc('profiles.list', { target });
-      if (state.modal?.type === 'profiles') {
+      const res = await client.rpc('profiles.list', { target, refresh: true });
+      if (state.modal?.type === 'profiles' && state.modal.target === target) {
         state.modal.profiles = res.profiles || [];
         state.modal.canLoadBalance = !!res.can_load_balance;
         state.modal.autoActive = !!res.auto_active;
@@ -972,7 +1044,7 @@
         render();
       }
     } catch (err) {
-      if (state.modal?.type === 'profiles') {
+      if (state.modal?.type === 'profiles' && state.modal.target === target) {
         state.modal.error = err.message;
         state.modal.loading = false;
         render();
@@ -1634,8 +1706,11 @@
     } else if (m.type === 'profiles') {
       content = `
         <div class="modal-head">
-          <div class="modal-title">Agy Profiles (${escapeHtml(m.target)})</div>
-          <button class="icon-btn" data-close-modal>✕</button>
+          <div class="modal-title">Agy Profiles (${escapeHtml(m.target)})${m.refreshing ? ' <span style="font-size:12px;color:var(--muted)">· refreshing…</span>' : ''}</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button class="icon-btn" id="prof-refresh-btn" title="Refresh quota">${m.refreshing ? '…' : '↻'}</button>
+            <button class="icon-btn" data-close-modal>✕</button>
+          </div>
         </div>
         ${m.session ? `<p style="font-size:13px;color:var(--muted);margin:0 0 10px">Move <strong>${escapeHtml(m.session.label)}</strong>${m.subagentCount > 0 ? ` (+${m.subagentCount} subagent${m.subagentCount === 1 ? '' : 's'})` : ''} to another profile (${m.subagentCount > 0 ? 'all conversations move together' : 'its conversation travels with it'}).</p>` : ''}
         ${m.loading ? '<div class="empty-state">Loading profiles & quota…</div>' : `
@@ -1653,7 +1728,7 @@
               </div>
             ` : ''}
             ${m.profiles.map((p) => {
-              const u = p.signed_in ? formatProfileUsage(p.usage) : null;
+              const u = p.signed_in ? formatProfileUsage(p.usage, true) : null;
               return `
               <div class="agent-row">
                 <div class="agent-main">
@@ -2245,6 +2320,7 @@
         }
       });
     } else if (m.type === 'profiles') {
+      onClick('prof-refresh-btn', () => refreshViewedProfiles(true));
       const applyProfileRes = (res) => {
         m.profiles = res.profiles || [];
         m.canLoadBalance = !!res.can_load_balance;

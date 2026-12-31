@@ -39,6 +39,10 @@ pub const CAPABILITY: &str = "profiles-v1";
 /// What a daemon that can rename an existing profile says it can do.
 pub const RENAME_CAPABILITY: &str = "profile-rename-v1";
 
+/// What a daemon that supports viewer-driven `ListProfiles { refresh: true }`
+/// says it can do.
+pub const USAGE_REFRESH_CAPABILITY: &str = "profile-usage-refresh-v1";
+
 /// The name the user's own home goes by.
 pub const DEFAULT_PROFILE: &str = "default";
 
@@ -64,9 +68,12 @@ const AGY_TOKEN: &str = "antigravity-oauth-token";
 const ACTIVE_FILE: &str = ".active";
 /// Disk cache of recently probed `agy usage --json` snapshots.
 const USAGE_CACHE_FILE: &str = ".usage-cache.json";
-/// How long a cached quota snapshot is considered fresh before re-probing.
-#[cfg(not(test))]
-const USAGE_CACHE_TTL_SECS: u64 = 180;
+/// How long a cached quota snapshot is considered fresh before re-probing in
+/// background calls.
+pub const USAGE_CACHE_TTL_SECS: u64 = 180;
+/// Short freshness window used when a person is actively viewing the profiles
+/// panel so periodic refreshes show live consumption without hammering `agy`.
+pub const USAGE_VIEW_REFRESH_TTL_SECS: u64 = 15;
 /// Maximum wall-clock time to wait for a single `agy usage --json` probe.
 #[cfg(not(test))]
 const USAGE_PROBE_TIMEOUT_SECS: u64 = 6;
@@ -148,6 +155,12 @@ pub struct ProfileUsage {
     /// Claude / GPT (third-party) 5-hour window remaining percentage (`0..=100`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub third_party_5h_pct: Option<u8>,
+    /// Earliest 5-hour rolling window reset timestamp (ISO-8601), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_reset_time: Option<String>,
+    /// Earliest weekly cycle reset timestamp (ISO-8601), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_reset_time: Option<String>,
     /// Earliest reset timestamp among active buckets (ISO-8601), if reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_time: Option<String>,
@@ -211,6 +224,164 @@ impl ProfileUsage {
             (None, None) => None,
         }
     }
+
+    /// Detailed summary including remaining time until the 5-hour window and
+    /// weekly cycle resets, evaluated against the current wall-clock time.
+    pub fn detailed_summary(&self) -> Option<String> {
+        self.detailed_summary_at(current_unix_secs())
+    }
+
+    /// Detailed summary including remaining time until the 5-hour window and
+    /// weekly cycle resets at `now_secs`.
+    pub fn detailed_summary_at(&self, now_secs: u64) -> Option<String> {
+        let h_cd = self
+            .five_hour_reset_time
+            .as_deref()
+            .and_then(|ts| format_reset_countdown(ts, now_secs));
+        let w_cd = self
+            .weekly_reset_time
+            .as_deref()
+            .and_then(|ts| format_reset_countdown(ts, now_secs));
+        let legacy_cd = (h_cd.is_none() && w_cd.is_none())
+            .then(|| {
+                self.reset_time
+                    .as_deref()
+                    .and_then(|ts| format_reset_countdown(ts, now_secs))
+            })
+            .flatten();
+
+        let fmt_5h = |h: u8| match &h_cd {
+            Some(cd) => format!("{h}% 5h ({cd})"),
+            None => format!("{h}% 5h"),
+        };
+        let fmt_wk = |w: u8| match &w_cd {
+            Some(cd) => format!("{w}% wk ({cd})"),
+            None => format!("{w}% wk"),
+        };
+
+        let base = match (self.five_hour_remaining_pct(), self.weekly_remaining_pct()) {
+            (Some(h), Some(w)) if h == w && h_cd.is_none() && w_cd.is_none() => {
+                Some(format!("{h}%"))
+            }
+            (Some(h), Some(w)) => Some(format!("{} · {}", fmt_5h(h), fmt_wk(w))),
+            (Some(h), None) => Some(fmt_5h(h)),
+            (None, Some(w)) => Some(fmt_wk(w)),
+            (None, None) => None,
+        }?;
+        Ok::<String, ()>(match legacy_cd {
+            Some(cd) => format!("{base} ({cd})"),
+            None => base,
+        })
+        .ok()
+    }
+}
+
+/// Parse an ISO-8601 / RFC-3339 timestamp (such as `"2027-01-07T07:20:27Z"` or
+/// `"2026-12-31T04:20:27-08:00"`) into Unix epoch seconds.
+pub fn parse_iso8601_unix_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.chars().take_while(char::is_ascii_digit).count();
+        rest = &after_dot[digits..];
+    }
+    let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else {
+        let sign = rest.chars().next().filter(|c| matches!(c, '+' | '-'))?;
+        let tz = &rest[1..];
+        let (zh, zm): (i64, i64) = if let Some((h, m)) = tz.split_once(':') {
+            (h.parse().ok()?, m.parse().ok()?)
+        } else if tz.len() == 4 {
+            (tz[0..2].parse().ok()?, tz[2..4].parse().ok()?)
+        } else if tz.len() == 2 {
+            (tz.parse().ok()?, 0)
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&zh) || !(0..=59).contains(&zm) {
+            return None;
+        }
+        let abs = zh * 3600 + zm * 60;
+        if sign == '+' { abs } else { -abs }
+    };
+
+    let days = days_from_civil(year, month, day);
+    let utc_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second.min(59))?
+        .checked_sub(tz_offset_secs)?;
+    u64::try_from(utc_secs).ok()
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + i64::from(doe) - 719_468
+}
+
+/// Format remaining time from `now_secs` until an ISO-8601 `reset_iso`
+/// timestamp as a compact string such as `"3h55m"` or `"6d22h"`.
+pub fn format_reset_countdown(reset_iso: &str, now_secs: u64) -> Option<String> {
+    let reset_secs = parse_iso8601_unix_secs(reset_iso)?;
+    let remaining = reset_secs.saturating_sub(now_secs);
+    Some(if remaining == 0 {
+        "now".into()
+    } else if remaining < 60 {
+        "<1m".into()
+    } else if remaining < 3600 {
+        format!("{}m", remaining / 60)
+    } else if remaining < 86_400 {
+        let h = remaining / 3600;
+        let m = (remaining % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m}m")
+        }
+    } else {
+        let d = remaining / 86_400;
+        let h = (remaining % 86_400) / 3600;
+        if h == 0 {
+            format!("{d}d")
+        } else {
+            format!("{d}d{h}h")
+        }
+    })
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Parse stdout of `agy usage --json` into a [`ProfileUsage`] snapshot.
@@ -238,6 +409,10 @@ pub fn parse_agy_usage_json(raw: &str, now_secs: u64) -> Option<ProfileUsage> {
     };
     let mut best_depleted_reset: Option<String> = None;
     let mut best_any_reset: Option<String> = None;
+    let mut best_depleted_5h_reset: Option<String> = None;
+    let mut best_any_5h_reset: Option<String> = None;
+    let mut best_depleted_wk_reset: Option<String> = None;
+    let mut best_any_wk_reset: Option<String> = None;
 
     for group in groups {
         let group_name = group
@@ -299,23 +474,36 @@ pub fn parse_agy_usage_json(raw: &str, now_secs: u64) -> Option<ProfileUsage> {
                 .filter(|s| !s.is_empty())
             {
                 let reset = reset.to_string();
-                if pct < 100
-                    && best_depleted_reset
+                let pick_earlier = |slot: &mut Option<String>, candidate: &str| {
+                    if slot
                         .as_ref()
-                        .is_none_or(|current| reset < *current)
-                {
-                    best_depleted_reset = Some(reset.clone());
+                        .is_none_or(|current| candidate < current.as_str())
+                    {
+                        *slot = Some(candidate.to_string());
+                    }
+                };
+                if pct < 100 {
+                    pick_earlier(&mut best_depleted_reset, &reset);
+                    if is_5h {
+                        pick_earlier(&mut best_depleted_5h_reset, &reset);
+                    }
+                    if is_weekly {
+                        pick_earlier(&mut best_depleted_wk_reset, &reset);
+                    }
                 }
-                if best_any_reset
-                    .as_ref()
-                    .is_none_or(|current| reset < *current)
-                {
-                    best_any_reset = Some(reset);
+                pick_earlier(&mut best_any_reset, &reset);
+                if is_5h {
+                    pick_earlier(&mut best_any_5h_reset, &reset);
+                }
+                if is_weekly {
+                    pick_earlier(&mut best_any_wk_reset, &reset);
                 }
             }
         }
     }
 
+    usage.five_hour_reset_time = best_depleted_5h_reset.or(best_any_5h_reset);
+    usage.weekly_reset_time = best_depleted_wk_reset.or(best_any_wk_reset);
     usage.reset_time = best_depleted_reset.or(best_any_reset);
     usage.effective_remaining_pct().map(|_| usage)
 }
@@ -534,11 +722,24 @@ impl ProfileStore {
         env: &[(String, String)],
         refresh_stale: bool,
     ) -> Vec<ProfileInfo> {
+        self.list_with_usage_ttl(agy_cmd, env, refresh_stale, USAGE_CACHE_TTL_SECS)
+    }
+
+    /// Like [`Self::list_with_usage`], using a caller-chosen cache freshness
+    /// window `ttl_secs` (e.g. [`USAGE_VIEW_REFRESH_TTL_SECS`] while the user
+    /// is actively watching the profiles panel).
+    pub fn list_with_usage_ttl(
+        &self,
+        agy_cmd: Option<&str>,
+        env: &[(String, String)],
+        refresh_stale: bool,
+        ttl_secs: u64,
+    ) -> Vec<ProfileInfo> {
         #[allow(unused_mut)]
         let mut cache = self.load_usage_cache();
         #[cfg(not(test))]
         if refresh_stale {
-            let now = now_unix_secs();
+            let now = current_unix_secs();
             let stale: Vec<(Option<String>, String, PathBuf)> = std::iter::once(None)
                 .chain(self.names().into_iter().map(Some))
                 .filter_map(|opt_name| {
@@ -549,7 +750,7 @@ impl ProfileStore {
                     let key = display(opt_name.as_deref()).to_string();
                     let fresh = cache
                         .get(&key)
-                        .is_some_and(|u| now.saturating_sub(u.updated_at) < USAGE_CACHE_TTL_SECS);
+                        .is_some_and(|u| now.saturating_sub(u.updated_at) < ttl_secs);
                     (!fresh).then_some((opt_name, key, home))
                 })
                 .collect();
@@ -586,7 +787,7 @@ impl ProfileStore {
             }
         }
         #[cfg(test)]
-        let _ = (agy_cmd, env, refresh_stale);
+        let _ = (agy_cmd, env, refresh_stale, ttl_secs);
         self.build_list(&cache)
     }
 
@@ -1076,14 +1277,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(not(test))]
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-#[cfg(not(test))]
 fn resolve_agy_binary(
     agy_cmd: Option<&str>,
     real_home: &Path,
@@ -1486,9 +1679,53 @@ mod tests {
         assert_eq!(usage.effective_remaining_pct(), Some(70));
         assert_eq!(usage.five_hour_remaining_pct(), Some(70));
         assert_eq!(usage.weekly_remaining_pct(), Some(90));
+        assert_eq!(
+            usage.five_hour_reset_time.as_deref(),
+            Some("2026-12-14T10:31:47Z")
+        );
+        assert_eq!(
+            usage.weekly_reset_time.as_deref(),
+            Some("2026-12-20T17:21:57Z")
+        );
         assert_eq!(usage.reset_time.as_deref(), Some("2026-12-14T10:31:47Z"));
         assert_eq!(usage.compact_summary().as_deref(), Some("70% 5h · 90% wk"));
+        let now = parse_iso8601_unix_secs("2026-12-14T06:36:47Z").unwrap();
+        assert_eq!(
+            usage.detailed_summary_at(now).as_deref(),
+            Some("70% 5h (3h55m) · 90% wk (6d10h)")
+        );
         assert_eq!(usage.updated_at, 1234);
+
+        // ISO-8601 offset & fractional seconds parsing + boundary countdowns.
+        assert_eq!(parse_iso8601_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_iso8601_unix_secs("2026-12-31T00:00:00.987Z"),
+            parse_iso8601_unix_secs("2026-12-30T16:00:00-08:00")
+        );
+        assert_eq!(
+            format_reset_countdown(
+                "2026-12-31T01:00:00Z",
+                parse_iso8601_unix_secs("2026-12-31T01:00:00Z").unwrap()
+            )
+            .as_deref(),
+            Some("now")
+        );
+        assert_eq!(
+            format_reset_countdown(
+                "2026-12-31T01:00:30Z",
+                parse_iso8601_unix_secs("2026-12-31T01:00:00Z").unwrap()
+            )
+            .as_deref(),
+            Some("<1m")
+        );
+        assert_eq!(
+            format_reset_countdown(
+                "2026-12-31T01:42:00Z",
+                parse_iso8601_unix_secs("2026-12-31T01:00:00Z").unwrap()
+            )
+            .as_deref(),
+            Some("42m")
+        );
 
         let error_json = r#"{"status":"ERROR","message":"not logged in"}"#;
         assert!(parse_agy_usage_json(error_json, 1).is_none());
@@ -1502,8 +1739,8 @@ mod tests {
                 gemini_weekly_pct: Some(w),
                 third_party_5h_pct: Some(100),
                 third_party_weekly_pct: Some(100),
-                reset_time: None,
                 updated_at: 100,
+                ..ProfileUsage::default()
             })
         };
         let profiles = vec![
@@ -1629,10 +1866,8 @@ mod tests {
             ProfileUsage {
                 gemini_5h_pct: Some(77),
                 gemini_weekly_pct: Some(88),
-                third_party_5h_pct: None,
-                third_party_weekly_pct: None,
-                reset_time: None,
                 updated_at: 42,
+                ..ProfileUsage::default()
             },
         );
         store.save_usage_cache(&cache);

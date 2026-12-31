@@ -262,7 +262,18 @@ impl WebBackend {
             "agent.send_input" => self.rpc_agent_send_input(&params),
             "agent.screen" => self.rpc_agent_screen(&params),
             "agent.search" => self.rpc_agent_search(&params),
-            "profiles.list" => self.rpc_profiles(&params, ProfileOperation::List),
+            "profiles.list" => {
+                let refresh = params
+                    .get("refresh")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let op = if refresh {
+                    ProfileOperation::Refresh
+                } else {
+                    ProfileOperation::List
+                };
+                self.rpc_profiles(&params, op)
+            }
             "profiles.activate" => {
                 let name = req_str(&params, "name")?;
                 self.rpc_profiles(&params, ProfileOperation::Activate(name))
@@ -762,7 +773,7 @@ impl WebBackend {
             crate::profiles::recommended_load_balance(&list, &live_counts).map(|p| {
                 json!({
                     "name": p.name,
-                    "summary": p.usage.as_ref().and_then(crate::profiles::ProfileUsage::compact_summary),
+                    "summary": p.usage.as_ref().and_then(crate::profiles::ProfileUsage::detailed_summary),
                     "effective_pct": p.usage.as_ref().and_then(crate::profiles::ProfileUsage::effective_remaining_pct),
                 })
             })

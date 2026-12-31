@@ -3836,7 +3836,10 @@ impl ControllerControl {
             relayed_caller_profile(arguments).filter(|caller_profile| {
                 self.runtime
                     .bridge_pool()
-                    .profiles(&target, crate::daemon_protocol::DaemonRequest::ListProfiles)
+                    .profiles(
+                        &target,
+                        crate::daemon_protocol::DaemonRequest::ListProfiles { refresh: false },
+                    )
                     .map(|profiles| profiles.iter().any(|p| p.name == *caller_profile))
                     .unwrap_or(false)
             })

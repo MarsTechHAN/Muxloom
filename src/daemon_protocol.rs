@@ -432,7 +432,14 @@ pub enum DaemonRequest {
         keep_fleet: bool,
     },
     /// The machine's Agy profiles, and which one new sessions start in.
-    ListProfiles,
+    ListProfiles {
+        /// Re-probe `agy usage --json` with a short freshness window when a
+        /// person is actively watching the profiles panel. Omitted on the wire
+        /// when `false` so `{"method":"list_profiles"}` stays compatible with
+        /// older daemons.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refresh: bool,
+    },
     /// Make a profile: a home directory of its own for another account.
     CreateProfile {
         name: String,

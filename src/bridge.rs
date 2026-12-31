@@ -1116,10 +1116,19 @@ impl BridgeConnection {
 
     /// Ask for, or change, the machine's Agy profiles; every answer is the
     /// list as it stands afterwards.
-    pub fn profiles(&self, request: DaemonRequest) -> Result<Vec<crate::profiles::ProfileInfo>> {
+    pub fn profiles(
+        &self,
+        mut request: DaemonRequest,
+    ) -> Result<Vec<crate::profiles::ProfileInfo>> {
         self.require_capability(crate::profiles::CAPABILITY)?;
         if matches!(request, DaemonRequest::RenameProfile { .. }) {
             self.require_capability(crate::profiles::RENAME_CAPABILITY)?;
+        }
+        if let DaemonRequest::ListProfiles { refresh } = &mut request
+            && *refresh
+            && !self.has_capability(crate::profiles::USAGE_REFRESH_CAPABILITY)
+        {
+            *refresh = false;
         }
         match self.request(request)?.response {
             DaemonResponse::Profiles { profiles } => Ok(profiles),

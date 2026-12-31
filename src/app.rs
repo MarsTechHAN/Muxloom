@@ -104,6 +104,11 @@ pub struct ProfilesForm {
     pub renaming: Option<(String, String)>,
     /// Armed by a first `d`; the second one deletes.
     pub confirm_delete: bool,
+    /// Whether a background quota re-probe is currently in flight while the
+    /// user views this panel.
+    pub refreshing: bool,
+    /// When this panel last initiated or received a quota refresh.
+    pub last_refresh_at: Instant,
 }
 
 /// The session a profiles panel was opened over.
@@ -980,6 +985,9 @@ const AUTO_REFRESH_LIMIT: u64 = 4 * 1024 * 1024;
 /// One round reads every outstanding watch, so a dozen watched files still
 /// cost a dozen preview reads a couple of seconds, not per tick.
 const FILE_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the profiles modal re-probes `agy usage --json` while open so the
+/// user sees live quota burn-down and reset countdowns.
+const PROFILE_VIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 /// How much of a watched file's end is kept on screen. A watch is `tail -f`,
 /// so a file larger than this shows its newest bytes; only this window crosses
 /// the link per poll, no matter how large the file has grown.
@@ -3102,6 +3110,7 @@ impl App {
         self.maybe_poll_file_watches();
         self.maybe_search_resume_history();
         self.maybe_watch_for_a_chat();
+        self.maybe_refresh_viewed_profiles();
         if self.last_activity_refresh.elapsed() >= ACTIVITY_REFRESH_INTERVAL {
             self.refresh_daemon_activity();
         }
@@ -5566,7 +5575,7 @@ impl App {
             .and_then(|name| profiles.iter().position(|profile| profile.name == name))
             .or_else(|| profiles.iter().position(|profile| profile.active))
             .unwrap_or(0);
-        self.request_profiles(&target, ProfileOperation::List);
+        self.request_profiles(&target, ProfileOperation::Refresh);
         self.modal = Some(Modal::Profiles(ProfilesForm {
             loading: profiles.is_empty(),
             target,
@@ -5577,7 +5586,27 @@ impl App {
             creating: None,
             renaming: None,
             confirm_delete: false,
+            refreshing: true,
+            last_refresh_at: Instant::now(),
         }));
+    }
+
+    /// Periodically re-fetch Agy profile quota usage while the user has the
+    /// profiles modal open.
+    fn maybe_refresh_viewed_profiles(&mut self) {
+        let target = match self.modal.as_mut() {
+            Some(Modal::Profiles(form))
+                if !form.loading
+                    && !form.refreshing
+                    && form.last_refresh_at.elapsed() >= PROFILE_VIEW_REFRESH_INTERVAL =>
+            {
+                form.refreshing = true;
+                form.last_refresh_at = Instant::now();
+                form.target.clone()
+            }
+            _ => return,
+        };
+        self.request_profiles(&target, ProfileOperation::Refresh);
     }
 
     /// A machine answered about its profiles.
@@ -5594,15 +5623,22 @@ impl App {
                     && form.target.id == target_id
                 {
                     form.loading = false;
-                    form.error = Some(short_error(&error));
-                } else if operation != ProfileOperation::List {
+                    form.refreshing = false;
+                    form.last_refresh_at = Instant::now();
+                    if !matches!(operation, ProfileOperation::Refresh) || form.profiles.is_empty() {
+                        form.error = Some(short_error(&error));
+                    }
+                } else if !matches!(
+                    operation,
+                    ProfileOperation::List | ProfileOperation::Refresh
+                ) {
                     self.set_error(format!("{target_id}: {}", short_error(&error)));
                 }
                 return;
             }
         };
         match &operation {
-            ProfileOperation::List => {}
+            ProfileOperation::List | ProfileOperation::Refresh => {}
             ProfileOperation::Create(name) => {
                 self.status_message = format!(
                     "{target_id}: profile {name} created — start an Agy session in it to sign in"
@@ -5631,8 +5667,16 @@ impl App {
         match self.modal.as_mut() {
             Some(Modal::Profiles(form)) if form.target.id == target_id => {
                 let was_empty = form.profiles.is_empty();
+                let highlighted_before = form
+                    .profiles
+                    .get(form.selected)
+                    .map(|profile| profile.name.clone());
                 form.loading = false;
-                form.error = None;
+                form.refreshing = false;
+                form.last_refresh_at = Instant::now();
+                if !matches!(operation, ProfileOperation::Refresh) {
+                    form.error = None;
+                }
                 if let Some(name) = match &operation {
                     ProfileOperation::Create(name) => Some(name.as_str()),
                     ProfileOperation::Rename { to, .. } => Some(to.as_str()),
@@ -5650,6 +5694,10 @@ impl App {
                         .and_then(|name| profiles.iter().position(|profile| profile.name == name))
                         .or_else(|| profiles.iter().position(|profile| profile.active))
                         .unwrap_or(0);
+                } else if let Some(prev) = highlighted_before
+                    && let Some(index) = profiles.iter().position(|profile| profile.name == prev)
+                {
+                    form.selected = index;
                 }
                 if let ProfileOperation::Rename { from, to } = &operation
                     && let Some(switch) = form.session.as_mut()
@@ -5865,6 +5913,22 @@ impl App {
             KeyCode::Char('n') => {
                 form.error = None;
                 form.creating = Some(String::new());
+            }
+            KeyCode::Char('R') => {
+                if !form.refreshing {
+                    form.refreshing = true;
+                    form.last_refresh_at = Instant::now();
+                    form.error = None;
+                    self.request_profiles(&form.target, ProfileOperation::Refresh);
+                }
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !form.refreshing {
+                    form.refreshing = true;
+                    form.last_refresh_at = Instant::now();
+                    form.error = None;
+                    self.request_profiles(&form.target, ProfileOperation::Refresh);
+                }
             }
             KeyCode::Char('r') => match highlighted {
                 Some(name) if name == crate::profiles::DEFAULT_PROFILE => {
@@ -16081,13 +16145,13 @@ mod tests {
         assert!(matches!(
             receive_request(&request_rx),
             Request::Profiles {
-                operation: ProfileOperation::List,
+                operation: ProfileOperation::Refresh,
                 ..
             }
         ));
         app.handle_worker_event(Event::Profiles {
             target_id: "local".into(),
-            operation: ProfileOperation::List,
+            operation: ProfileOperation::Refresh,
             result: Ok(vec![
                 crate::profiles::ProfileInfo {
                     name: "default".into(),
@@ -16361,6 +16425,115 @@ mod tests {
         if let Some(Modal::Profiles(form)) = &app.modal {
             assert_eq!(form.selected, 1);
             assert_eq!(form.profiles[1].name, "work2");
+        } else {
+            panic!("expected profiles modal");
+        }
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn profiles_panel_periodically_refetches_usage_while_viewed() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<Request>();
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+        let worker = Worker {
+            requests: request_tx,
+            events: event_rx,
+            bridges: crate::bridge::BridgePool::default(),
+        };
+        let scratch = std::env::temp_dir().join(format!(
+            "muxloom-profile-periodic-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = App::new(
+            Config::default(),
+            PathBuf::from("unused-config.toml"),
+            State::default(),
+            scratch.join("state.json"),
+            vec![Target::local()],
+            worker,
+        );
+        app.targets[0].enabled = true;
+        app.open_profiles();
+        assert!(matches!(
+            receive_request(&request_rx),
+            Request::Profiles {
+                operation: ProfileOperation::Refresh,
+                ..
+            }
+        ));
+        app.handle_worker_event(Event::Profiles {
+            target_id: "local".into(),
+            operation: ProfileOperation::Refresh,
+            result: Ok(vec![
+                crate::profiles::ProfileInfo {
+                    name: "default".into(),
+                    active: true,
+                    signed_in: true,
+                    usage: None,
+                },
+                crate::profiles::ProfileInfo {
+                    name: "work".into(),
+                    active: false,
+                    signed_in: true,
+                    usage: None,
+                },
+            ]),
+        });
+        // Select `work`, expire the periodic timer, and verify `maybe_refresh_viewed_profiles`
+        // issues a background Refresh while preserving the highlighted row.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        if let Some(Modal::Profiles(form)) = app.modal.as_mut() {
+            assert_eq!(form.selected, 1);
+            form.last_refresh_at =
+                Instant::now() - PROFILE_VIEW_REFRESH_INTERVAL - Duration::from_secs(1);
+        }
+        app.maybe_refresh_viewed_profiles();
+        assert!(matches!(
+            receive_request(&request_rx),
+            Request::Profiles {
+                operation: ProfileOperation::Refresh,
+                ..
+            }
+        ));
+        app.handle_worker_event(Event::Profiles {
+            target_id: "local".into(),
+            operation: ProfileOperation::Refresh,
+            result: Ok(vec![
+                crate::profiles::ProfileInfo {
+                    name: "default".into(),
+                    active: true,
+                    signed_in: true,
+                    usage: None,
+                },
+                crate::profiles::ProfileInfo {
+                    name: "work".into(),
+                    active: false,
+                    signed_in: true,
+                    usage: Some(crate::profiles::ProfileUsage {
+                        gemini_5h_pct: Some(64),
+                        gemini_weekly_pct: Some(82),
+                        five_hour_reset_time: Some("2027-01-01T05:00:00Z".into()),
+                        weekly_reset_time: Some("2027-01-07T05:00:00Z".into()),
+                        updated_at: 100,
+                        ..crate::profiles::ProfileUsage::default()
+                    }),
+                },
+            ]),
+        });
+        if let Some(Modal::Profiles(form)) = &app.modal {
+            assert_eq!(form.selected, 1, "periodic refresh preserves selection");
+            assert!(!form.refreshing);
+            assert_eq!(
+                form.profiles[1]
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.gemini_5h_pct),
+                Some(64)
+            );
         } else {
             panic!("expected profiles modal");
         }

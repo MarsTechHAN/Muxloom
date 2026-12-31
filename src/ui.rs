@@ -6635,9 +6635,13 @@ fn draw_profiles_modal(
     let height = (form.profiles.len() as u16)
         .saturating_add(if can_lb { 11 } else { 9 })
         .min(outer.height);
-    let area = centered_rect(68, height, outer);
+    let area = centered_rect(78, height, outer);
     frame.render_widget(Clear, area);
-    let title = format!(" Agy profiles on {} ", form.target.label);
+    let title = if form.refreshing && !form.profiles.is_empty() {
+        format!(" Agy profiles on {} · refreshing… ", form.target.label)
+    } else {
+        format!(" Agy profiles on {} ", form.target.label)
+    };
     let block = panel(&title, true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -6744,7 +6748,7 @@ fn draw_profiles_modal(
         if !profile.signed_in {
             spans.push(Span::styled("  not signed in", Style::default().fg(MUTED)));
         } else if let Some(usage) = &profile.usage
-            && let Some(summary) = usage.compact_summary()
+            && let Some(summary) = usage.detailed_summary()
         {
             spans.push(Span::styled(
                 format!("  {summary}"),
@@ -6789,11 +6793,11 @@ fn draw_profiles_modal(
     lines.push(Line::styled(
         truncate(
             if form.session.is_some() {
-                "Enter move here   a activate   n new   r rename   d delete   Esc close"
+                "Enter move   a activate   n new   r rename   d del   R refresh   Esc close"
             } else if can_lb {
-                "Enter/a activate   b auto LB   n new   r rename   d delete   Esc close"
+                "Enter/a use   b auto LB   n new   r rename   d del   R refresh   Esc close"
             } else {
-                "Enter/a activate   n new   r rename   d delete   Esc close"
+                "Enter/a activate   n new   r rename   d del   R refresh   Esc close"
             },
             width,
         ),

@@ -3197,6 +3197,7 @@ mod platform {
                             TALK_CAPABILITY.into(),
                             crate::profiles::CAPABILITY.into(),
                             crate::profiles::RENAME_CAPABILITY.into(),
+                            crate::profiles::USAGE_REFRESH_CAPABILITY.into(),
                             DIRECT_CAPABILITY.into(),
                             RELAY_CAPABILITY.into(),
                             CHANNELS_CAPABILITY.into(),
@@ -4001,13 +4002,20 @@ mod platform {
                 }
                 write_response(writer, request_id, &DaemonResponse::Ack)
             }
-            DaemonRequest::ListProfiles => write_response(
-                writer,
-                request_id,
-                &DaemonResponse::Profiles {
-                    profiles: profile_store(state)?.list_with_usage(None, &[], true),
-                },
-            ),
+            DaemonRequest::ListProfiles { refresh } => {
+                let ttl = if refresh {
+                    crate::profiles::USAGE_VIEW_REFRESH_TTL_SECS
+                } else {
+                    crate::profiles::USAGE_CACHE_TTL_SECS
+                };
+                write_response(
+                    writer,
+                    request_id,
+                    &DaemonResponse::Profiles {
+                        profiles: profile_store(state)?.list_with_usage_ttl(None, &[], true, ttl),
+                    },
+                )
+            }
             DaemonRequest::CreateProfile { name } => {
                 let store = profile_store(state)?;
                 store.create(name.trim())?;
@@ -14729,8 +14737,8 @@ mod platform {
                     gemini_weekly_pct: Some(50),
                     third_party_5h_pct: Some(100),
                     third_party_weekly_pct: Some(100),
-                    reset_time: None,
                     updated_at: u64::MAX / 2,
+                    ..crate::profiles::ProfileUsage::default()
                 },
             );
             usage_map.insert(
@@ -14740,8 +14748,8 @@ mod platform {
                     gemini_weekly_pct: Some(95),
                     third_party_5h_pct: Some(100),
                     third_party_weekly_pct: Some(100),
-                    reset_time: None,
                     updated_at: u64::MAX / 2,
+                    ..crate::profiles::ProfileUsage::default()
                 },
             );
             store.save_usage_cache(&usage_map);
