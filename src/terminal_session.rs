@@ -495,6 +495,12 @@ impl TerminalSession {
         (session, sender)
     }
 
+    #[cfg(test)]
+    pub(crate) fn queued_for_app_test(width: u16, height: u16) -> (Self, TestTerminalSender) {
+        let (session, sender) = Self::queued(width, height);
+        (session, TestTerminalSender(sender))
+    }
+
     /// A session with no process behind it, for tests that only exercise the
     /// emulator side.
     #[cfg(test)]
@@ -1304,7 +1310,7 @@ pub(crate) struct InlineScrollback {
     auto_wrap: bool,
     saved_auto_wrap: bool,
     focus_events: bool,
-    alternate_scroll: bool,
+    alternate_scroll: Option<bool>,
     question_private: bool,
     other_private: bool,
     str_is_osc: bool,
@@ -1350,7 +1356,7 @@ impl Default for InlineScrollback {
             auto_wrap: true,
             saved_auto_wrap: true,
             focus_events: false,
-            alternate_scroll: false,
+            alternate_scroll: None,
             question_private: false,
             other_private: false,
             str_is_osc: false,
@@ -1453,6 +1459,16 @@ impl InlineScrollback {
     }
 
     pub(crate) fn alternate_scroll(&self) -> bool {
+        // Match modern terminal emulators (xterm `alternateScroll`, Ghostty,
+        // Kitty, WezTerm, iTerm2, Alacritty): wheel events on the alternate
+        // screen translate to Up/Down cursor keys by default unless the
+        // running program explicitly opted out via `CSI ? 1007 l` or claimed a
+        // mouse-reporting protocol itself.
+        self.alternate_scroll.unwrap_or(true)
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) fn alternate_scroll_setting(&self) -> Option<bool> {
         self.alternate_scroll
     }
 
@@ -1959,7 +1975,7 @@ impl InlineScrollback {
                             self.auto_wrap = true;
                             self.saved_auto_wrap = true;
                             self.focus_events = false;
-                            self.alternate_scroll = false;
+                            self.alternate_scroll = None;
                             self.g0_line_drawing = false;
                             self.cur_extra = 0;
                             self.saved_extra = 0;
@@ -2473,7 +2489,7 @@ impl InlineScrollback {
                 6 => self.origin_mode = set,
                 7 => self.auto_wrap = set,
                 1004 => self.focus_events = set,
-                1007 => self.alternate_scroll = set,
+                1007 => self.alternate_scroll = Some(set),
                 1048 => {
                     if set {
                         self.saved_auto_wrap = self.auto_wrap;
@@ -3038,9 +3054,12 @@ pub(crate) fn render_scrollback_seed(
 }
 
 /// Replay `stream` into a throwaway emulator that keeps `keep` rows of
-/// scrollback, so its rendered rows can be read back afterwards.
+/// scrollback, seeded with `seed` (active terminal modes from earlier bytes of
+/// the capture before the replay window opened), so its rendered rows can be
+/// read back afterwards.
 #[cfg(any(unix, test))]
-fn replay_history(
+fn replay_history_with_seed(
+    seed: &[u8],
     mut stream: impl Read,
     columns: u16,
     rows: u16,
@@ -3048,6 +3067,9 @@ fn replay_history(
 ) -> Result<(vt100::Parser, InlineScrollback)> {
     let mut parser = vt100::Parser::new(rows, columns, keep);
     let mut inline = InlineScrollback::default();
+    if !seed.is_empty() {
+        inline.process(&mut parser, seed);
+    }
     let mut buffer = vec![0; 64 * 1024];
     loop {
         match stream.read(&mut buffer) {
@@ -3058,6 +3080,361 @@ fn replay_history(
         }
     }
     Ok((parser, inline))
+}
+
+#[cfg(test)]
+fn replay_history(
+    stream: impl Read,
+    columns: u16,
+    rows: u16,
+    keep: usize,
+) -> Result<(vt100::Parser, InlineScrollback)> {
+    replay_history_with_seed(&[], stream, columns, rows, keep)
+}
+
+/// Accumulated terminal mode state scanned across a prefix of a raw `.ansi`
+/// capture file (`0 .. start`) before a bounded tail replay window opens.
+///
+/// Full-screen TUIs (`agy`, Claude Code, OpenCode, `vim`, `less`) emit
+/// `\x1b[?1049h` and mouse/paste/focus modes once at startup and never repeat
+/// them on differential redraws or `SIGWINCH`. Scanning the skipped prefix
+/// keeps alternate-screen detection, mouse wheel reporting, bracketed paste,
+/// and rendered history accurate across daemon upgrades and multi-megabyte
+/// session logs.
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalModeSnapshot {
+    pub alternate_screen: bool,
+    pub application_cursor: bool,
+    pub application_keypad: bool,
+    pub origin_mode: bool,
+    pub auto_wrap: bool,
+    pub saved_auto_wrap: bool,
+    pub hide_cursor: bool,
+    pub mouse_mode: Option<u16>,
+    pub mouse_encoding: Option<u16>,
+    pub focus_events: bool,
+    pub alternate_scroll: Option<bool>,
+    pub bracketed_paste: bool,
+    pub g0_line_drawing: bool,
+    /// Whether any visible graphic output or line feed occurred while on the
+    /// primary screen, indicating that primary-screen scrollback may exist
+    /// underneath an alternate-screen program.
+    pub primary_had_output: bool,
+}
+
+#[cfg(any(unix, test))]
+impl Default for TerminalModeSnapshot {
+    fn default() -> Self {
+        Self {
+            alternate_screen: false,
+            application_cursor: false,
+            application_keypad: false,
+            origin_mode: false,
+            auto_wrap: true,
+            saved_auto_wrap: true,
+            hide_cursor: false,
+            mouse_mode: None,
+            mouse_encoding: None,
+            focus_events: false,
+            alternate_scroll: None,
+            bracketed_paste: false,
+            g0_line_drawing: false,
+            primary_had_output: false,
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+impl TerminalModeSnapshot {
+    /// Synthesize a compact, newline-free ANSI escape sequence that places a
+    /// fresh `vt100::Parser` + `InlineScrollback` into these exact modes.
+    pub(crate) fn to_ansi_seed(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.alternate_screen {
+            if !self.saved_auto_wrap {
+                out.extend_from_slice(b"\x1b[?7l");
+            }
+            out.extend_from_slice(b"\x1b[?1049h");
+            if self.auto_wrap != self.saved_auto_wrap {
+                out.extend_from_slice(if self.auto_wrap {
+                    b"\x1b[?7h"
+                } else {
+                    b"\x1b[?7l"
+                });
+            }
+        } else if !self.auto_wrap {
+            out.extend_from_slice(b"\x1b[?7l");
+        }
+        if self.origin_mode {
+            out.extend_from_slice(b"\x1b[?6h");
+        }
+        if self.application_cursor {
+            out.extend_from_slice(b"\x1b[?1h");
+        }
+        if self.application_keypad {
+            out.extend_from_slice(b"\x1b=");
+        }
+        if self.hide_cursor {
+            out.extend_from_slice(b"\x1b[?25l");
+        }
+        if let Some(mode) = self.mouse_mode {
+            out.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
+        }
+        if let Some(enc) = self.mouse_encoding {
+            out.extend_from_slice(format!("\x1b[?{enc}h").as_bytes());
+        }
+        if self.focus_events {
+            out.extend_from_slice(b"\x1b[?1004h");
+        }
+        match self.alternate_scroll {
+            Some(true) => out.extend_from_slice(b"\x1b[?1007h"),
+            Some(false) => out.extend_from_slice(b"\x1b[?1007l"),
+            None => {}
+        }
+        if self.bracketed_paste {
+            out.extend_from_slice(b"\x1b[?2004h");
+        }
+        if self.g0_line_drawing {
+            out.extend_from_slice(b"\x1b(0");
+        }
+        out
+    }
+}
+
+/// Fast streaming scan of DEC private modes and reset sequences across `stream`.
+/// Skips plain ground runs with slice searches for `ESC` (`0x1b`) once primary
+/// output presence is settled, scanning multi-megabyte captures in milliseconds.
+#[cfg(any(unix, test))]
+pub(crate) fn scan_terminal_modes(mut stream: impl Read) -> Result<TerminalModeSnapshot> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ModeScan {
+        Ground,
+        Escape,
+        Charset(u8),
+        Csi,
+        Str { is_osc: bool },
+        StrEscape { is_osc: bool },
+    }
+
+    let mut snap = TerminalModeSnapshot::default();
+    let mut state = ModeScan::Ground;
+    let mut question = false;
+    let mut bang = false;
+    let mut other_priv = false;
+    let mut params: Vec<u16> = Vec::with_capacity(8);
+    let mut cur_num: Option<u16> = None;
+    let mut buffer = vec![0u8; 64 * 1024];
+
+    loop {
+        let read = match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("failed to scan terminal modes"),
+        };
+        let chunk = &buffer[..read];
+        let mut i = 0;
+        while i < chunk.len() {
+            if state == ModeScan::Ground && (snap.alternate_screen || snap.primary_had_output) {
+                match chunk[i..].iter().position(|&b| b == 0x1b) {
+                    Some(rel) => {
+                        i += rel + 1;
+                        state = ModeScan::Escape;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let byte = chunk[i];
+            i += 1;
+            match state {
+                ModeScan::Ground => {
+                    if byte == 0x1b {
+                        state = ModeScan::Escape;
+                    } else if !snap.alternate_screen
+                        && (byte == b'\n' || (byte >= 0x20 && byte != 0x7f))
+                    {
+                        snap.primary_had_output = true;
+                    }
+                }
+                ModeScan::Escape => match byte {
+                    b'[' => {
+                        question = false;
+                        bang = false;
+                        other_priv = false;
+                        params.clear();
+                        cur_num = None;
+                        state = ModeScan::Csi;
+                    }
+                    b']' => state = ModeScan::Str { is_osc: true },
+                    b'P' | b'X' | b'^' | b'_' => state = ModeScan::Str { is_osc: false },
+                    b'(' | b')' | b'*' | b'+' => state = ModeScan::Charset(byte),
+                    b'=' => {
+                        snap.application_keypad = true;
+                        state = ModeScan::Ground;
+                    }
+                    b'>' => {
+                        snap.application_keypad = false;
+                        state = ModeScan::Ground;
+                    }
+                    b'7' => {
+                        snap.saved_auto_wrap = snap.auto_wrap;
+                        state = ModeScan::Ground;
+                    }
+                    b'8' => {
+                        snap.auto_wrap = snap.saved_auto_wrap;
+                        state = ModeScan::Ground;
+                    }
+                    b'c' => {
+                        snap = TerminalModeSnapshot::default();
+                        state = ModeScan::Ground;
+                    }
+                    _ => state = ModeScan::Ground,
+                },
+                ModeScan::Charset(target) => {
+                    if target == b'(' {
+                        snap.g0_line_drawing = byte == b'0';
+                    }
+                    state = ModeScan::Ground;
+                }
+                ModeScan::Str { is_osc } => {
+                    if byte == 0x1b {
+                        state = ModeScan::StrEscape { is_osc };
+                    } else if is_osc && byte == 0x07 {
+                        state = ModeScan::Ground;
+                    }
+                }
+                ModeScan::StrEscape { is_osc } => {
+                    state = match byte {
+                        b'\\' => ModeScan::Ground,
+                        0x1b => ModeScan::StrEscape { is_osc },
+                        _ => ModeScan::Str { is_osc },
+                    };
+                }
+                ModeScan::Csi => match byte {
+                    0x1b => {
+                        state = ModeScan::Escape;
+                    }
+                    b'?' if params.is_empty()
+                        && cur_num.is_none()
+                        && !question
+                        && !bang
+                        && !other_priv =>
+                    {
+                        question = true;
+                    }
+                    b'!' if params.is_empty()
+                        && cur_num.is_none()
+                        && !question
+                        && !bang
+                        && !other_priv =>
+                    {
+                        bang = true;
+                    }
+                    0x20..=0x2f | 0x3c..=0x3f => {
+                        other_priv = true;
+                    }
+                    b'0'..=b'9' => {
+                        let v = cur_num
+                            .unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(u16::from(byte - b'0'));
+                        cur_num = Some(v);
+                    }
+                    b';' => {
+                        if params.len() < 32 {
+                            params.push(cur_num.take().unwrap_or(0));
+                        } else {
+                            cur_num = None;
+                        }
+                    }
+                    b':' => {
+                        // Subparameter separator: ignore subparams for mode scanning.
+                        other_priv = true;
+                    }
+                    0x40..=0x7e => {
+                        if let Some(n) = cur_num.take()
+                            && params.len() < 32
+                        {
+                            params.push(n);
+                        }
+                        if bang && !question && !other_priv && byte == b'p' && params.is_empty() {
+                            // DECSTR (`CSI ! p`): soft terminal reset.
+                            snap.origin_mode = false;
+                            snap.auto_wrap = true;
+                            snap.g0_line_drawing = false;
+                            snap.hide_cursor = false;
+                            snap.application_cursor = false;
+                        } else if !question && !bang && !other_priv && params.is_empty() {
+                            if byte == b's' {
+                                snap.saved_auto_wrap = snap.auto_wrap;
+                            } else if byte == b'u' {
+                                snap.auto_wrap = snap.saved_auto_wrap;
+                            }
+                        } else if question && !bang && !other_priv && matches!(byte, b'h' | b'l') {
+                            let set = byte == b'h';
+                            for &mode in &params {
+                                match mode {
+                                    1 => snap.application_cursor = set,
+                                    6 => snap.origin_mode = set,
+                                    7 => snap.auto_wrap = set,
+                                    25 => snap.hide_cursor = !set,
+                                    47 | 1047 | 1049 => {
+                                        if set {
+                                            if !snap.alternate_screen {
+                                                snap.origin_mode = false;
+                                            }
+                                            snap.alternate_screen = true;
+                                            if mode == 1049 {
+                                                snap.saved_auto_wrap = snap.auto_wrap;
+                                            }
+                                        } else {
+                                            if snap.alternate_screen {
+                                                snap.origin_mode = false;
+                                            }
+                                            snap.alternate_screen = false;
+                                            if mode == 1049 {
+                                                snap.auto_wrap = snap.saved_auto_wrap;
+                                            }
+                                        }
+                                    }
+                                    1048 => {
+                                        if set {
+                                            snap.saved_auto_wrap = snap.auto_wrap;
+                                        } else {
+                                            snap.auto_wrap = snap.saved_auto_wrap;
+                                        }
+                                    }
+                                    9 | 1000 | 1002 | 1003 => {
+                                        if set {
+                                            snap.mouse_mode = Some(mode);
+                                        } else if snap.mouse_mode == Some(mode) {
+                                            snap.mouse_mode = None;
+                                        }
+                                    }
+                                    1004 => snap.focus_events = set,
+                                    1005 | 1006 => {
+                                        if set {
+                                            snap.mouse_encoding = Some(mode);
+                                        } else if snap.mouse_encoding == Some(mode) {
+                                            snap.mouse_encoding = None;
+                                        }
+                                    }
+                                    1007 => snap.alternate_scroll = Some(set),
+                                    2004 => snap.bracketed_paste = set,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        state = ModeScan::Ground;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+    Ok(snap)
 }
 
 /// Read back every row a replayed emulator holds — its scrollback and its
@@ -3321,8 +3698,29 @@ pub(crate) fn render_history_rows(
 
 /// [`render_history_rows`], counted from `anchor`, with what else the render
 /// learned about the session on the way.
-#[cfg(any(unix, test))]
+#[cfg(test)]
 pub(crate) fn render_history_page(
+    stream: impl Read,
+    columns: u16,
+    rows: u16,
+    offset_from_bottom: usize,
+    wanted: usize,
+    anchor: Anchor,
+) -> Result<RenderedPage> {
+    render_history_page_with_seed(
+        &[],
+        stream,
+        columns,
+        rows,
+        offset_from_bottom,
+        wanted,
+        anchor,
+    )
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn render_history_page_with_seed(
+    seed: &[u8],
     stream: impl Read,
     columns: u16,
     rows: u16,
@@ -3341,7 +3739,7 @@ pub(crate) fn render_history_page(
             Anchor::Grid => 0,
             Anchor::Drawn => usize::from(rows),
         });
-    let (mut parser, _) = replay_history(stream, columns, rows, keep)?;
+    let (mut parser, _) = replay_history_with_seed(seed, stream, columns, rows, keep)?;
     // An agent that draws on the alternate screen leaves the primary grid
     // holding only what ran before it opened. Its screen *is* the newest
     // history, so read it off first and step off afterwards to reach what
@@ -3473,6 +3871,17 @@ pub(crate) fn past_escape_for_test(body: &[u8]) -> &[u8] {
 }
 
 /// What [`TerminalSession::recording`] was asked to send to its program.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestTerminalSender(mpsc::Sender<TerminalEvent>);
+
+#[cfg(test)]
+impl TestTerminalSender {
+    pub(crate) fn send(&self, bytes: Vec<u8>) -> std::result::Result<(), ()> {
+        self.0.send(TerminalEvent::Output(bytes)).map_err(|_| ())
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct RecordedInput(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -5201,5 +5610,54 @@ mod tests {
         inline.process(&mut parser, &restore);
         assert_eq!(parser.screen().size(), (30, 100));
         assert!(parser.screen().contents().contains("RESTORED-FOOTER-30"));
+    }
+
+    #[test]
+    fn scan_terminal_modes_recovers_alt_screen_mouse_paste_and_primary_presence() {
+        // Pure alt-screen TUI (`agy`-style startup preamble, zero primary text):
+        let mut agy_stream =
+            b"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1h"
+                .to_vec();
+        agy_stream.extend_from_slice(&b"\x1b[1;1HAGY-FRAME".repeat(4096));
+        let snap = scan_terminal_modes(&agy_stream[..]).unwrap();
+        assert!(snap.alternate_screen);
+        assert!(!snap.primary_had_output);
+        assert!(snap.hide_cursor);
+        assert!(snap.bracketed_paste);
+        assert!(snap.focus_events);
+        assert_eq!(snap.mouse_mode, Some(1003));
+        assert_eq!(snap.mouse_encoding, Some(1006));
+        assert!(snap.application_cursor);
+
+        // Apply synthesized ANSI seed to a fresh parser + InlineScrollback:
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut inline = InlineScrollback::default();
+        let seed = snap.to_ansi_seed();
+        assert!(!seed.contains(&b'\n'), "mode seed must be newline-free");
+        inline.process(&mut parser, &seed);
+        assert!(parser.screen().alternate_screen());
+        assert!(parser.screen().hide_cursor());
+        assert!(parser.screen().bracketed_paste());
+        assert!(parser.screen().application_cursor());
+        assert_eq!(
+            parser.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::AnyMotion
+        );
+        assert_eq!(
+            parser.screen().mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+        assert!(inline.focus_events());
+        assert!(
+            inline.alternate_scroll(),
+            "alternate scroll defaults to enabled"
+        );
+
+        // Primary output followed by alt-screen + explicit `?1007l`:
+        let mixed = b"shell prompt$ ls\r\nfile.rs\r\n\x1b[?1049h\x1b[?1007lLESS";
+        let mixed_snap = scan_terminal_modes(&mixed[..]).unwrap();
+        assert!(mixed_snap.alternate_screen);
+        assert!(mixed_snap.primary_had_output);
+        assert_eq!(mixed_snap.alternate_scroll, Some(false));
     }
 }

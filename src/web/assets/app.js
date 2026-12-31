@@ -274,9 +274,14 @@
     termScrollback: 0,
     termOffset: 0,
     termAlt: false,
+    termMouse: false,
     termFontSize: 13,
     termMode: 'compose', // compose | direct
     termHistoryText: null,
+    termHistoryRows: null,
+    termHistoryOffset: 0,
+    termHistoryOldest: null,
+    termHistoryPending: false,
     sentTermCols: 0,
     sentTermRows: 0,
     directInputBuf: '',
@@ -479,7 +484,13 @@
     state.termRows = [];
     state.termOffset = 0;
     state.termScrollback = 0;
+    state.termAlt = false;
+    state.termMouse = false;
     state.termHistoryText = null;
+    state.termHistoryRows = null;
+    state.termHistoryOffset = 0;
+    state.termHistoryOldest = null;
+    state.termHistoryPending = false;
     state.modal = null;
     render();
     requestAnimationFrame(() => connectActiveTerminal());
@@ -538,9 +549,36 @@
           state.termScrollback = msg.scrollback || 0;
           state.termOffset = msg.offset || 0;
           state.termAlt = !!msg.alt;
+          state.termMouse = !!msg.mouse;
+          if (state.termHistoryOffset === 0) {
+            state.termHistoryOldest = null;
+          }
           renderTerminalScreen();
         } else if (msg.type === 'history') {
-          state.termHistoryText = msg.text || '';
+          state.termHistoryPending = false;
+          if (typeof msg.oldest === 'number') {
+            state.termHistoryOldest = msg.oldest;
+          } else if (msg.more_history === false && typeof msg.offset === 'number') {
+            state.termHistoryOldest = msg.offset;
+          }
+          if (state.termHistoryOldest === 0) {
+            state.termHistoryRows = null;
+            state.termHistoryText = null;
+            state.termHistoryOffset = 0;
+            showToast('This terminal has no older scrollback');
+            renderTerminalScreen();
+            return;
+          }
+          if (typeof msg.offset === 'number') {
+            state.termHistoryOffset = msg.offset;
+          }
+          if (Array.isArray(msg.rows) && msg.rows.length > 0) {
+            state.termHistoryRows = msg.rows;
+            state.termHistoryText = null;
+          } else {
+            state.termHistoryRows = null;
+            state.termHistoryText = msg.text || '';
+          }
           renderTerminalScreen();
         } else if (msg.type === 'closed') {
           const closedId = s.id;
@@ -591,12 +629,67 @@
     }
   }
 
+  function activeHistoryOffset() {
+    return state.termHistoryOffset > 0 ? state.termHistoryOffset : state.termOffset;
+  }
+
+  function termOwnsLivePaging() {
+    return state.termAlt || (state.termMouse && state.termScrollback <= 0);
+  }
+
+  function jumpTerminalToLive() {
+    state.termHistoryText = null;
+    state.termHistoryRows = null;
+    state.termHistoryOffset = 0;
+    state.termHistoryPending = false;
+    state.termOffset = 0;
+    if (state.ws) state.ws.send({ type: 'scroll', offset: 0 });
+    renderTerminalScreen();
+  }
+
+  function scrollTerminalHistoryBy(delta) {
+    if (!state.ws || !state.activeSession || state.activeSession.dead) return;
+    const cur = activeHistoryOffset();
+    let next = Math.max(0, cur + delta);
+    if (delta > 0 && state.termHistoryOldest !== null && next > state.termHistoryOldest) {
+      next = state.termHistoryOldest;
+      if (state.termHistoryOldest === 0) {
+        showToast('This terminal has no older scrollback');
+        return;
+      }
+    }
+    if (next === cur) return;
+    if (next === 0) {
+      jumpTerminalToLive();
+      return;
+    }
+    if (next <= state.termScrollback) {
+      state.termHistoryRows = null;
+      state.termHistoryText = null;
+      state.termHistoryOffset = 0;
+      state.termHistoryPending = false;
+      state.termOffset = next;
+      state.ws.send({ type: 'scroll', offset: next });
+      renderTerminalScreen();
+      return;
+    }
+    state.termHistoryOffset = next;
+    updateTerminalHeaderMeta();
+    updateLiveFab();
+    if (!state.termHistoryPending) {
+      state.termHistoryPending = true;
+      const viewRows = Math.max(8, state.sentTermRows || state.termRows.length || 28);
+      state.ws.send({ type: 'history', offset: next, lines: viewRows });
+    }
+  }
+
   function updateTerminalHeaderMeta() {
     const dot = document.getElementById('term-conn-badge');
     if (!dot || !state.activeSession) return;
-    if (state.termOffset > 0) {
+    const histOff = activeHistoryOffset();
+    if (histOff > 0) {
       dot.className = 'tag attention';
-      dot.textContent = `↑${state.termOffset}`;
+      dot.textContent = `↑${histOff}`;
     } else if (state.wsStatus === 'open') {
       dot.className = 'tag working';
       dot.textContent = state.activeSession.needs_attention ? 'waiting' : state.activeSession.working ? 'working' : 'live';
@@ -632,8 +725,19 @@
     const screen = document.getElementById('term-screen');
     if (!screen) return;
     screen.style.fontSize = `${state.termFontSize}px`;
+    if (state.termHistoryRows !== null && state.termHistoryOffset > 0) {
+      const html = state.termHistoryRows.map((row) => {
+        const lineHtml = Array.isArray(row) ? row.map(renderSpanHtml).join('') : '';
+        return `<div class="term-line">${lineHtml || ' '}</div>`;
+      }).join('');
+      screen.innerHTML = html || '<div class="empty-state">Loading history…</div>';
+      updateTerminalHeaderMeta();
+      updateLiveFab();
+      return;
+    }
     if (state.termHistoryText !== null) {
       screen.innerHTML = `<div style="white-space:pre-wrap;color:var(--text)">${escapeHtml(state.termHistoryText)}</div>`;
+      updateTerminalHeaderMeta();
       updateLiveFab();
       return;
     }
@@ -658,20 +762,16 @@
     const wrap = document.querySelector('.term-viewport-wrap');
     if (!wrap) return;
     let fab = document.getElementById('term-live-fab');
-    if (state.termOffset > 0 || state.termHistoryText !== null) {
+    const histOff = activeHistoryOffset();
+    if (histOff > 0 || state.termHistoryText !== null) {
       if (!fab) {
         fab = document.createElement('button');
         fab.id = 'term-live-fab';
         fab.className = 'term-live-fab';
-        fab.onclick = () => {
-          state.termHistoryText = null;
-          state.termOffset = 0;
-          if (state.ws) state.ws.send({ type: 'scroll', offset: 0 });
-          renderTerminalScreen();
-        };
+        fab.onclick = () => jumpTerminalToLive();
         wrap.appendChild(fab);
       }
-      fab.textContent = state.termHistoryText !== null ? '↓ Back to Live' : `↓ Live (↑${state.termOffset})`;
+      fab.textContent = histOff > 0 ? `↓ Live (↑${histOff})` : '↓ Back to Live';
     } else if (fab) {
       fab.remove();
     }
@@ -2126,32 +2226,29 @@
       b.onclick = () => sendTermKey(b.dataset.tkey);
     });
 
-    onClick('term-scroll-up', () => {
+    onClick('term-scroll-up', (e) => {
       if (!state.ws) return;
-      if (state.termAlt && state.termOffset === 0 && state.termHistoryText === null) {
+      const forceHistory = !!(e && e.altKey);
+      if (!forceHistory && activeHistoryOffset() === 0 && state.termHistoryText === null && termOwnsLivePaging()) {
         sendTermKey('PageUp');
         return;
       }
-      const step = Math.max(8, Math.floor(state.termRows.length * 0.75));
-      if (state.termOffset >= state.termScrollback && state.termScrollback > 0) {
-        state.ws.send({ type: 'history', lines: 400 });
-      } else {
-        state.ws.send({ type: 'scroll', offset: state.termOffset + step });
-      }
+      const step = Math.max(8, Math.floor((state.sentTermRows || state.termRows.length || 24) * 0.75));
+      scrollTerminalHistoryBy(step);
     });
-    onClick('term-scroll-dn', () => {
+    onClick('term-scroll-dn', (e) => {
       if (!state.ws) return;
-      if (state.termHistoryText !== null) {
-        state.termHistoryText = null;
-        renderTerminalScreen();
+      const forceHistory = !!(e && e.altKey);
+      if (activeHistoryOffset() === 0 && state.termHistoryText !== null) {
+        jumpTerminalToLive();
         return;
       }
-      if (state.termAlt && state.termOffset === 0) {
+      if (!forceHistory && activeHistoryOffset() === 0 && termOwnsLivePaging()) {
         sendTermKey('PageDown');
         return;
       }
-      const step = Math.max(8, Math.floor(state.termRows.length * 0.75));
-      state.ws.send({ type: 'scroll', offset: Math.max(0, state.termOffset - step) });
+      const step = Math.max(8, Math.floor((state.sentTermRows || state.termRows.length || 24) * 0.75));
+      scrollTerminalHistoryBy(-step);
     });
     onClick('term-paste', async () => {
       try {
@@ -2209,6 +2306,20 @@
             return;
           }
         }
+        if (e.key === 'PageUp' || e.key === 'PageDown') {
+          const older = e.key === 'PageUp';
+          if (e.altKey || activeHistoryOffset() > 0 || !termOwnsLivePaging()) {
+            e.preventDefault();
+            const step = Math.max(8, Math.floor((state.sentTermRows || state.termRows.length || 24) * 0.75));
+            if (older || activeHistoryOffset() > 0) {
+              scrollTerminalHistoryBy(older ? step : -step);
+            }
+            return;
+          }
+        }
+        if (activeHistoryOffset() > 0) {
+          jumpTerminalToLive();
+        }
         if (map[e.key]) {
           e.preventDefault();
           sendTermKey(map[e.key]);
@@ -2216,6 +2327,9 @@
       };
       direct.oninput = () => {
         if (direct.value && state.ws) {
+          if (activeHistoryOffset() > 0) {
+            jumpTerminalToLive();
+          }
           const chunk = direct.value;
           direct.value = '';
           queueDirectInput(chunk);
@@ -2226,6 +2340,17 @@
     // Touch swipe & wheel scrollback over terminal viewport
     const screen = document.getElementById('term-screen');
     if (screen) {
+      const pointerCell = (clientX, clientY) => {
+        const rect = screen.getBoundingClientRect();
+        const cols = Math.max(20, state.termCols || state.sentTermCols || 60);
+        const rows = Math.max(5, state.sentTermRows || state.termRows.length || 24);
+        const relX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+        const relY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+        return {
+          col: Math.min(cols - 1, Math.floor(relX * cols)),
+          row: Math.min(rows - 1, Math.floor(relY * rows)),
+        };
+      };
       let touchY = null;
       let acc = 0;
       screen.ontouchstart = (e) => {
@@ -2240,34 +2365,26 @@
         if (Math.abs(acc) >= linePx) {
           const steps = Math.trunc(acc / linePx);
           acc -= steps * linePx;
-          if (state.termAlt && state.termOffset === 0) {
-            state.ws.send({ type: 'wheel', up: steps > 0, lines: Math.abs(steps) });
+          if (termOwnsLivePaging() && activeHistoryOffset() === 0 && state.termHistoryText === null) {
+            const cell = pointerCell(e.touches[0].clientX, e.touches[0].clientY);
+            state.ws.send({ type: 'wheel', up: steps > 0, lines: Math.abs(steps), col: cell.col, row: cell.row });
             return;
           }
           // Dragging finger down reveals older scrollback (natural phone scroll).
-          const next = Math.max(0, Math.min(state.termScrollback, state.termOffset + steps));
-          if (next !== state.termOffset) {
-            state.termOffset = next;
-            state.ws.send({ type: 'scroll', offset: next });
-          }
+          scrollTerminalHistoryBy(steps);
         }
       };
       screen.ontouchend = () => { touchY = null; };
       screen.onwheel = (e) => {
         if (!state.ws) return;
-        if (state.termAlt && state.termOffset === 0) {
-          e.preventDefault();
-          state.ws.send({ type: 'wheel', up: e.deltaY < 0, lines: 3 });
+        e.preventDefault();
+        const up = e.deltaY < 0;
+        if (!e.altKey && termOwnsLivePaging() && activeHistoryOffset() === 0 && state.termHistoryText === null) {
+          const cell = pointerCell(e.clientX, e.clientY);
+          state.ws.send({ type: 'wheel', up, lines: 3, col: cell.col, row: cell.row });
           return;
         }
-        if (state.termScrollback <= 0) return;
-        e.preventDefault();
-        const delta = e.deltaY < 0 ? 3 : -3;
-        const next = Math.max(0, Math.min(state.termScrollback, state.termOffset + delta));
-        if (next !== state.termOffset) {
-          state.termOffset = next;
-          state.ws.send({ type: 'scroll', offset: next });
-        }
+        scrollTerminalHistoryBy(up ? 3 : -3);
       };
     }
   }

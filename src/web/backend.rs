@@ -1193,6 +1193,7 @@ impl WebBackend {
         let mut last_scrollback: usize = 0;
         let mut last_offset: usize = 0;
         let mut last_alt = false;
+        let mut last_mouse = false;
         let mut last_push = Instant::now() - Duration::from_secs(1);
 
         while !self.shutdown.load(Ordering::Relaxed) {
@@ -1325,8 +1326,16 @@ impl WebBackend {
                                         .unwrap_or(3)
                                         .clamp(1, 20) as usize;
                                 let (rows, cols) = term.screen().size();
-                                let col = cols / 2;
-                                let row = rows / 2;
+                                let col = msg
+                                    .get("col")
+                                    .and_then(Value::as_u64)
+                                    .map(|c| c.min(u64::from(cols.saturating_sub(1))) as u16)
+                                    .unwrap_or(cols / 2);
+                                let row = msg
+                                    .get("row")
+                                    .and_then(Value::as_u64)
+                                    .map(|r| r.min(u64::from(rows.saturating_sub(1))) as u16)
+                                    .unwrap_or(rows / 2);
                                 let event = crossterm::event::MouseEvent {
                                     kind: if up {
                                         crossterm::event::MouseEventKind::ScrollUp
@@ -1338,8 +1347,17 @@ impl WebBackend {
                                     modifiers: KeyModifiers::NONE,
                                 };
                                 match term.write_mouse(event, col, row) {
-                                    Ok(true) => {}
-                                    Ok(false) if term.screen().alternate_screen() => {
+                                    Ok(true) => {
+                                        for _ in 1..lines {
+                                            if term.write_mouse(event, col, row).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(false)
+                                        if term.screen().alternate_screen()
+                                            && term.alternate_scroll_mode() =>
+                                    {
                                         let code = if up { KeyCode::Up } else { KeyCode::Down };
                                         for _ in 0..lines {
                                             let _ = term
@@ -1357,21 +1375,52 @@ impl WebBackend {
                             }
                         }
                         "history" => {
-                            // Fetch deeper rendered history from daemon if user scrolls past emulator buffer.
+                            // Fetch rendered history page from daemon when scrolling past
+                            // the attached emulator's local scrollback buffer.
                             if let (Some(target), Some(sid)) =
                                 (attached_target.as_ref(), attached_session_id.as_deref())
                             {
+                                let (term_rows, term_cols) = terminal
+                                    .as_ref()
+                                    .map(|t| t.screen().size())
+                                    .unwrap_or((28, 80));
+                                let offset =
+                                    msg.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
                                 let lines = msg
                                     .get("lines")
                                     .and_then(Value::as_u64)
-                                    .unwrap_or(300)
-                                    .clamp(50, 2000)
+                                    .unwrap_or(u64::from(term_rows.max(24)))
+                                    .clamp(5, 2000)
                                     as usize;
-                                match self.runtime.capture(target, sid, lines) {
-                                    Ok(text) => {
+                                let view_rows =
+                                    lines.min(usize::from(term_rows.max(8))).max(5) as u16;
+                                match self.runtime.capture_page(
+                                    target,
+                                    sid,
+                                    offset,
+                                    lines.max(usize::from(view_rows) + 32),
+                                    term_cols,
+                                    term_rows,
+                                ) {
+                                    Ok(page) => {
+                                        let oldest = page.oldest_offset();
+                                        let actual_offset = oldest
+                                            .map_or(offset, |max_off| offset.min(max_off))
+                                            .max(page.offset_from_bottom);
+                                        let (rows, plain_text) = serialize_rendered_history_page(
+                                            &page.text,
+                                            page.offset_from_bottom,
+                                            actual_offset,
+                                            view_rows,
+                                            (page.pane_width as u16).max(term_cols).max(20),
+                                        );
                                         let _ = ws.send_json(&json!({
                                             "type": "history",
-                                            "text": text,
+                                            "text": plain_text,
+                                            "rows": rows,
+                                            "offset": actual_offset,
+                                            "oldest": oldest,
+                                            "more_history": page.more_history,
                                         }));
                                     }
                                     Err(err) => {
@@ -1405,6 +1454,8 @@ impl WebBackend {
                     let max_sb = term.max_scrollback();
                     let offset = term.scrollback();
                     let alt = term.screen().alternate_screen();
+                    let mouse =
+                        term.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None;
                     let cursor = frame.cursor;
 
                     let shape_changed =
@@ -1414,7 +1465,8 @@ impl WebBackend {
                         || cursor != last_cursor
                         || max_sb != last_scrollback
                         || offset != last_offset
-                        || alt != last_alt;
+                        || alt != last_alt
+                        || mouse != last_mouse;
 
                     if force_full || shape_changed {
                         let msg = json!({
@@ -1426,6 +1478,7 @@ impl WebBackend {
                             "scrollback": max_sb,
                             "offset": offset,
                             "alt": alt,
+                            "mouse": mouse,
                         });
                         if ws.send_json(&msg).is_err() {
                             break;
@@ -1449,6 +1502,7 @@ impl WebBackend {
                                 "scrollback": max_sb,
                                 "offset": offset,
                                 "alt": alt,
+                                "mouse": mouse,
                             });
                             if ws.send_json(&msg).is_err() {
                                 break;
@@ -1460,6 +1514,7 @@ impl WebBackend {
                     last_scrollback = max_sb;
                     last_offset = offset;
                     last_alt = alt;
+                    last_mouse = mouse;
                     last_push = Instant::now();
                 }
             }
@@ -1480,12 +1535,58 @@ struct SerializedFrame {
 fn serialize_terminal_frame(term: &TerminalSession) -> SerializedFrame {
     let screen = term.screen();
     let extras = term.inline();
-    let (row_count, col_count) = screen.size();
+    let (_, col_count) = screen.size();
     let scrollback = screen.scrollback();
     let (cy, cx) = screen.cursor_position();
     let cursor_visible = !screen.hide_cursor() && scrollback == 0;
     let cursor = (cx.min(col_count.saturating_sub(1)), cy, cursor_visible);
+    let rows = serialize_screen_rows(screen, extras, scrollback);
 
+    SerializedFrame {
+        cols: col_count,
+        rows,
+        cursor,
+    }
+}
+
+fn serialize_rendered_history_page(
+    ansi_text: &str,
+    page_offset: usize,
+    desired_offset: usize,
+    viewport_rows: u16,
+    pane_width: u16,
+) -> (Vec<Value>, String) {
+    let cleaned = crate::app::sanitize_terminal_text(ansi_text);
+    let all_lines: Vec<&str> = cleaned.lines().collect();
+    let delta = desired_offset.saturating_sub(page_offset);
+    let end = all_lines.len().saturating_sub(delta);
+    let start = end.saturating_sub(usize::from(viewport_rows.max(1)));
+    let slice = &all_lines[start..end];
+    if slice.is_empty() {
+        return (Vec::new(), String::new());
+    }
+    let height = (slice.len().min(usize::from(u16::MAX)) as u16).max(1);
+    let width = pane_width.clamp(20, crate::terminal_session::REPLAY_COLUMNS_LIMIT);
+    let mut parser = vt100::Parser::new(height, width, 0);
+    let mut inline = crate::terminal_session::InlineScrollback::default();
+    for (idx, line) in slice.iter().enumerate() {
+        if idx > 0 {
+            inline.process(&mut parser, b"\r\n");
+        }
+        inline.process(&mut parser, line.as_bytes());
+        inline.process(&mut parser, b"\x1b[m");
+    }
+    let rows = serialize_screen_rows(parser.screen(), &inline, 0);
+    let plain = parser.screen().contents();
+    (rows, plain)
+}
+
+fn serialize_screen_rows(
+    screen: &vt100::Screen,
+    extras: &crate::terminal_session::InlineScrollback,
+    scrollback: usize,
+) -> Vec<Value> {
+    let (row_count, col_count) = screen.size();
     let mut rows = Vec::with_capacity(row_count as usize);
     for r in 0..row_count {
         let mut spans: Vec<Value> = Vec::new();
@@ -1570,12 +1671,7 @@ fn serialize_terminal_frame(term: &TerminalSession) -> SerializedFrame {
         }
         rows.push(Value::Array(spans));
     }
-
-    SerializedFrame {
-        cols: col_count,
-        rows,
-        cursor,
-    }
+    rows
 }
 
 fn compact_span(text: &str, fg: &str, bg: &str, flags: u8) -> Value {

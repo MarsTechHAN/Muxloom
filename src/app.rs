@@ -2213,6 +2213,10 @@ pub struct App {
     pending_activity_refreshes: HashSet<String>,
     pending_capture: Option<(String, String, usize)>,
     history_cache: HashMap<String, Vec<HistoryPage>>,
+    /// Attached sessions that received new PTY output while scrolled back
+    /// (`history_offset > 0`), so their cached daemon history pages are dropped
+    /// as soon as the view returns to live (`0`).
+    dirty_live_history: HashSet<String>,
     /// The width the daemon last drew each session's history pages at, keyed
     /// like [`Self::history_cache`]. That is the session's own width, or wider
     /// where its log positions text past it, and never the pane's: a capture
@@ -2453,6 +2457,7 @@ impl App {
             pending_activity_refreshes: HashSet::new(),
             pending_capture: None,
             history_cache: HashMap::new(),
+            dirty_live_history: HashSet::new(),
             history_widths: HashMap::new(),
             history_cache_dir,
             dragging: None,
@@ -3430,12 +3435,8 @@ impl App {
                 self.move_selection(1);
                 Action::Continue
             }
-            KeyCode::PageUp if self.focus == Focus::Recap => {
-                self.page_history(true);
-                Action::Continue
-            }
-            KeyCode::PageDown if self.focus == Focus::Recap => {
-                self.page_history(false);
+            KeyCode::PageUp | KeyCode::PageDown if self.focus == Focus::Recap => {
+                self.handle_recap_page_key(key, true);
                 Action::Continue
             }
             _ => Action::Continue,
@@ -4260,6 +4261,7 @@ impl App {
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.set_scrollback(0);
         }
+        self.flush_dirty_live_history_at_bottom();
         self.release_selection_for_scroll();
         self.history_loading = false;
         self.history_message.clear();
@@ -5309,27 +5311,19 @@ impl App {
     fn handle_interactive_key(&mut self, key: KeyEvent) -> Action {
         // PageUp/PageDown drive muxloom's own scrollback for linear-flow
         // sessions, while full-screen / alternate-screen applications (such as
-        // agy's alt-screen TUI, Codex's Ctrl+T transcript, OpenCode, vim, less)
-        // own PageUp/PageDown at live. Holding Alt (mirroring Alt+wheel) or
-        // toggling F2 (`terminal_scroll_lock`) lets the user intentionally page
-        // muxloom's daemon history over an alt-screen application.
-        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
-            let older = key.code == KeyCode::PageUp;
-            let force_history =
-                self.terminal_scroll_lock || key.modifiers.contains(KeyModifiers::ALT);
-            if force_history {
-                if older || self.history_offset > 0 {
-                    self.page_history(older);
-                }
-                return Action::Continue;
-            }
-            if self.attached_scrollback_can_move(older) {
-                self.page_history(older);
-                return Action::Continue;
-            }
+        // agy's alt-screen TUI, Claude Code TUI, Codex's Ctrl+T transcript,
+        // OpenCode, vim, less) own PageUp/PageDown at live. Holding Alt
+        // (mirroring Alt+wheel) or toggling F2 (`terminal_scroll_lock`) lets
+        // the user intentionally page muxloom's daemon history over an
+        // alt-screen application.
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            && self.handle_recap_page_key(key, false)
+        {
+            return Action::Continue;
         }
         if self.history_offset > 0 {
             self.history_offset = 0;
+            self.flush_dirty_live_history_at_bottom();
         }
         if let Some(terminal) = self.terminal.as_mut() {
             if let Err(error) = terminal.write_key(key) {
@@ -5340,6 +5334,36 @@ impl App {
             }
         }
         Action::Continue
+    }
+
+    /// Route `PageUp` / `PageDown` in the terminal pane across both `[INPUT]`
+    /// and `[CONNECTED]` recap focus states. Returns `true` when the key was
+    /// handled (either by scrolling Muxloom's history or, when
+    /// `forward_when_owned` is set in non-interactive recap view, by forwarding
+    /// to the live alternate-screen / full-screen TUI that owns paging).
+    fn handle_recap_page_key(&mut self, key: KeyEvent, forward_when_owned: bool) -> bool {
+        let older = key.code == KeyCode::PageUp;
+        let force_history = self.terminal_scroll_lock || key.modifiers.contains(KeyModifiers::ALT);
+        if force_history {
+            if older || self.history_offset > 0 {
+                self.page_history(older);
+            }
+            return true;
+        }
+        if self.attached_scrollback_can_move(older) {
+            self.page_history(older);
+            return true;
+        }
+        if forward_when_owned && let Some(terminal) = self.terminal.as_mut() {
+            if let Err(error) = terminal.write_key(key) {
+                self.status_message =
+                    format!("Agent input failed: {}", short_error(&error.to_string()));
+            } else {
+                self.note_active_terminal_input();
+            }
+            return true;
+        }
+        false
     }
 
     fn note_active_terminal_input(&mut self) {
@@ -6375,16 +6399,40 @@ impl App {
 
     /// Drain and prune cached terminals: discard closed ones, keep the rest
     /// receiving output so their emulator state stays current.
+    fn invalidate_live_history_cache(&mut self, session_id: &str) {
+        let suffix = format!("\0{session_id}");
+        self.history_cache.retain(|key, _| !key.ends_with(&suffix));
+        self.dirty_live_history.remove(session_id);
+    }
+
+    fn flush_dirty_live_history_at_bottom(&mut self) {
+        if self.history_offset == 0
+            && let Some(session_id) = self.terminal_session_id.clone()
+            && self.dirty_live_history.remove(&session_id)
+        {
+            if self.history.rendered {
+                self.history = HistoryPage::default();
+            }
+            self.invalidate_live_history_cache(&session_id);
+        }
+    }
+
     fn drain_terminal_cache(&mut self) {
+        let mut changed_ids = Vec::new();
         let mut i = 0;
         while i < self.terminal_cache.len() {
-            let terminal = &mut self.terminal_cache[i].1;
-            terminal.drain();
-            if terminal.is_closed() {
+            let changed = self.terminal_cache[i].1.drain();
+            if changed {
+                changed_ids.push(self.terminal_cache[i].0.clone());
+            }
+            if self.terminal_cache[i].1.is_closed() {
                 self.terminal_cache.remove(i);
             } else {
                 i += 1;
             }
+        }
+        for id in changed_ids {
+            self.invalidate_live_history_cache(&id);
         }
     }
 
@@ -6595,9 +6643,13 @@ impl App {
         if changed && !closed {
             self.refresh_terminal_screen();
             if let Some(session_id) = self.terminal_session_id.clone() {
-                if self.history_offset == 0 && self.history.rendered {
-                    self.history = HistoryPage::default();
-                    self.history_cache.remove(&session_id);
+                if self.history_offset == 0 {
+                    if self.history.rendered {
+                        self.history = HistoryPage::default();
+                    }
+                    self.invalidate_live_history_cache(&session_id);
+                } else {
+                    self.dirty_live_history.insert(session_id.clone());
                 }
                 let screen = std::mem::take(&mut self.terminal_screen);
                 self.sync_live_agent_activity(&session_id, &screen, activity);
@@ -10515,6 +10567,9 @@ impl App {
             terminal.set_scrollback(desired);
             self.history_offset = terminal.scrollback();
             self.terminal_scrollback_pin = self.history_offset;
+        }
+        if self.history_offset == 0 {
+            self.flush_dirty_live_history_at_bottom();
         }
         self.release_selection_for_scroll();
         self.history_loading = false;
@@ -15795,7 +15850,7 @@ fn forwarded_sessions(machine: &str, body: &str) -> Result<Vec<AgentSession>, St
     }
 }
 
-fn sanitize_terminal_text(output: &str) -> String {
+pub(crate) fn sanitize_terminal_text(output: &str) -> String {
     let mut sanitized = String::with_capacity(output.len());
     let mut characters = output.chars().peekable();
     while let Some(character) = characters.next() {
@@ -27420,5 +27475,126 @@ mod tests {
             other => panic!("expected PathPicker, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn alt_screen_default_alternate_scroll_and_non_interactive_recap_paging_work() {
+        let make_alt_app = |seq: &[u8]| {
+            let mut app = ux_test_app(vec![Target::local()]);
+            let mut session = waiting_session("muxloomd-term-less", "idle");
+            session.kind = AgentKind::Terminal;
+            session.needs_attention = false;
+            session.attention_reason = None;
+            app.sessions = vec![session];
+            app.selected_session_id = Some("muxloomd-term-less".into());
+            let (mut term, input) = TerminalSession::recording(80, 24);
+            term.process_output_for_test(seq);
+            app.terminal = Some(term);
+            app.terminal_session_id = Some("muxloomd-term-less".into());
+            app.pane_layout.recap = Some(Rect::new(0, 0, 80, 24));
+            app.history_offset = 0;
+            app.interactive = false;
+            app.focus = Focus::Agents;
+            (app, input)
+        };
+
+        // 1. Alt-screen pager without mouse reporting (`less`, `man`, `git log`):
+        //    hover wheel translates to Up/Down arrows by default without
+        //    hijacking into Muxloom's empty scrollback!
+        let (mut app, input) = make_alt_app(b"\x1b[?1049hLESS-VIEW");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 12,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.history_offset, 0,
+            "wheel over alt-screen pager must not flip into Muxloom history"
+        );
+        assert_eq!(input.take(), b"\x1b[A\x1b[A\x1b[A");
+        // Hover wheel moved focus to `Focus::Recap` while still `!interactive` (`[CONNECTED]`).
+        assert_eq!(app.focus, Focus::Recap);
+        assert!(!app.interactive);
+
+        // 2. While in `Focus::Recap` (`[CONNECTED]`, `!interactive`), PageUp and
+        //    PageDown on an alt-screen session forward to the alt-screen app
+        //    instead of hijacking into broken Muxloom history!
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0);
+        assert_eq!(input.take(), b"\x1b[5~");
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0);
+        assert_eq!(input.take(), b"\x1b[6~");
+
+        // 3. Alt+PageUp in `[CONNECTED]` mode still intentionally pages Muxloom
+        //    daemon history without leaking the key to the app.
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT));
+        assert!(app.history_offset > 0);
+        assert!(input.take().is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 0);
+        assert!(input.take().is_empty());
+
+        // 4. An alt-screen program that explicitly sends `\x1b[?1007l` opts out
+        //    of default alternate-scroll translation.
+        let (mut app_opt_out, input_opt_out) = make_alt_app(b"\x1b[?1049h\x1b[?1007lNO-ALT-SCROLL");
+        app_opt_out.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 12,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(input_opt_out.take().is_empty());
+        assert_eq!(app_opt_out.history_offset, 1);
+    }
+
+    #[test]
+    fn live_terminal_output_invalidates_target_qualified_history_cache() {
+        let (mut app, _rx, root, _boundary) = attached_claude_app("hist-cache-invalidation");
+        let session_id = app.selected_session_id.clone().unwrap();
+        let key = history_cache_key("local", &session_id);
+        let stale_page = HistoryPage {
+            text: "stale-row-1\nstale-row-2".into(),
+            history_size: 20,
+            pane_height: 5,
+            pane_width: 20,
+            offset_from_bottom: 0,
+            rendered: true,
+            more_history: false,
+        };
+        app.store_history_page("local", &session_id, stale_page.clone());
+        assert!(app.history_cache.contains_key(&key));
+
+        // 1. Output arriving at live (`history_offset == 0`) drops the
+        //    `target\0session` cache entry immediately.
+        let (term, tx) = TerminalSession::queued_for_app_test(20, 5);
+        app.terminal = Some(term);
+        app.history_offset = 0;
+        tx.send(b"fresh live line\r\n".to_vec()).unwrap();
+        app.poll_terminal();
+        assert!(
+            !app.history_cache.contains_key(&key),
+            "poll_terminal must invalidate target-qualified history_cache key on new output"
+        );
+
+        // 2. Output arriving while scrolled back (`history_offset > 0`) keeps the
+        //    current view steady, then flushes the dirty cache as soon as the
+        //    user returns to live (`0`).
+        app.store_history_page("local", &session_id, stale_page);
+        app.history_offset = 10;
+        tx.send(b"more output while reading history\r\n".to_vec())
+            .unwrap();
+        app.poll_terminal();
+        assert!(
+            app.history_cache.contains_key(&key),
+            "cache stays intact while user is mid-scroll"
+        );
+        app.jump_to_live();
+        assert!(
+            !app.history_cache.contains_key(&key),
+            "returning to live flushes stale history pages accumulated during scrollback"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

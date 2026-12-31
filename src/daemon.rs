@@ -205,8 +205,9 @@ mod platform {
             render_delivery,
         },
         terminal_session::{
-            Anchor, InlineScrollback, REPLAY_COLUMNS_LIMIT, format_screen_state, muxloom_size_osc,
-            page_has_content, render_history_page, resize_parser, widest_column,
+            Anchor, InlineScrollback, REPLAY_COLUMNS_LIMIT, TerminalModeSnapshot,
+            format_screen_state, muxloom_size_osc, page_has_content, render_history_page_with_seed,
+            resize_parser, scan_terminal_modes, widest_column,
         },
     };
 
@@ -5617,7 +5618,7 @@ mod platform {
         // measured around.
         let replay = (!temporary)
             .then(|| {
-                history_prefix_tail(
+                history_replay_with_modes(
                     &history_path,
                     status.history_bytes,
                     RECENT_OUTPUT_LIMIT as u64,
@@ -5666,7 +5667,7 @@ mod platform {
             // tail being replayed onto the screen.
             inherited_bytes: status
                 .history_bytes
-                .saturating_sub(replay.as_ref().map_or(0, |bytes| bytes.len() as u64)),
+                .saturating_sub(replay.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64)),
             inherited_lines: OnceLock::new(),
             history_path,
             metadata_path,
@@ -5713,7 +5714,10 @@ mod platform {
             fresh: resuming.is_none(),
             temporary,
         };
-        if let Some(head) = replay {
+        if let Some((mode_seed, head)) = replay {
+            if !mode_seed.is_empty() {
+                session.record_output_at(&mode_seed, 0);
+            }
             session.record_output_at(&head, 0);
         }
         session.persist_metadata()?;
@@ -7007,18 +7011,34 @@ mod platform {
     }
 
     /// The tail of the first `prefix` bytes of a history file, bounded by
-    /// `limit`. The file only ever grows, so the prefix is stable even while
-    /// the keeper keeps appending behind it.
-    fn history_prefix_tail(path: &Path, prefix: u64, limit: u64) -> Option<Vec<u8>> {
+    /// `limit` and resynced onto a clean escape/UTF-8 boundary, paired with a
+    /// newline-free ANSI mode seed capturing all DEC private modes (`?1049h`,
+    /// mouse reporting, bracketed paste, focus, alternate scroll, wrap) from
+    /// `0 .. start` when `prefix > limit`.
+    fn history_replay_with_modes(
+        path: &Path,
+        prefix: u64,
+        limit: u64,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
         if prefix == 0 {
             return None;
         }
         let mut file = File::open(path).ok()?;
-        let start = prefix.saturating_sub(limit);
+        let raw_start = prefix.saturating_sub(limit);
+        let start = resync_offset(&mut file, raw_start, prefix).unwrap_or(raw_start);
+        let mode_seed = if start > 0 {
+            file.seek(SeekFrom::Start(0)).ok()?;
+            scan_terminal_modes(BufReader::new(&mut file).take(start))
+                .ok()
+                .map(|modes| modes.to_ansi_seed())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         file.seek(SeekFrom::Start(start)).ok()?;
         let mut bytes = vec![0u8; (prefix - start) as usize];
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        read_fully(&mut file, &mut bytes).ok()?;
+        Some((mode_seed, bytes))
     }
 
     /// Relay keeper frames into the session until the keeper goes away. The
@@ -7692,7 +7712,7 @@ mod platform {
         // line counter is what the rest of the log has to be measured around.
         let replay = (!temporary)
             .then(|| {
-                history_prefix_tail(
+                history_replay_with_modes(
                     &history_path,
                     status.history_bytes,
                     RECENT_OUTPUT_LIMIT as u64,
@@ -7759,7 +7779,7 @@ mod platform {
             // of a log this generation never saw a byte of.
             inherited_bytes: status
                 .history_bytes
-                .saturating_sub(replay.as_ref().map_or(0, |bytes| bytes.len() as u64)),
+                .saturating_sub(replay.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64)),
             inherited_lines: OnceLock::new(),
             history_path,
             metadata_path,
@@ -7779,7 +7799,10 @@ mod platform {
             last_drain_failover_ms: AtomicU64::new(0),
             agy_launch,
         });
-        if let Some(tail) = replay {
+        if let Some((mode_seed, tail)) = replay {
+            if !mode_seed.is_empty() {
+                session.record_output_at(&mode_seed, 0);
+            }
             session.record_output_at(&tail, 0);
         }
         session.persist_metadata()?;
@@ -9078,8 +9101,10 @@ mod platform {
             if inline.focus_events() {
                 out.extend_from_slice(b"\x1b[?1004h");
             }
-            if inline.alternate_scroll() {
-                out.extend_from_slice(b"\x1b[?1007h");
+            match inline.alternate_scroll_setting() {
+                Some(true) => out.extend_from_slice(b"\x1b[?1007h"),
+                Some(false) => out.extend_from_slice(b"\x1b[?1007l"),
+                None => {}
             }
             if !inline.auto_wrap() {
                 out.extend_from_slice(b"\x1b[?7l");
@@ -9678,6 +9703,13 @@ mod platform {
             // Where the window opens, moved forward off any escape sequence the
             // seek landed in the middle of.
             let start = resync_offset(&mut file, end.saturating_sub(window), end)?;
+            let prefix_modes = if start > 0 {
+                file.seek(SeekFrom::Start(0))?;
+                scan_terminal_modes(BufReader::new(&mut file).take(start)).unwrap_or_default()
+            } else {
+                TerminalModeSnapshot::default()
+            };
+            let mode_seed = prefix_modes.to_ansi_seed();
             // What width this window has to be replayed at, asked of the window
             // rather than assumed from the pane. A session is drawn at whatever
             // size the last client attached at, and history written wider than
@@ -9688,7 +9720,8 @@ mod platform {
             let asked = widest_column(BufReader::new(&mut file).take(end - start))?;
             let replay_columns = columns.max(asked).min(REPLAY_COLUMNS_LIMIT);
             file.seek(SeekFrom::Start(start))?;
-            let rendered = render_history_page(
+            let rendered = render_history_page_with_seed(
+                &mode_seed,
                 BufReader::new(&mut file).take(end - start),
                 replay_columns,
                 rows,
@@ -9743,19 +9776,44 @@ mod platform {
             // of rows that are still there to be read. Stopping inside them
             // answered with a screenful and said there was more, and the next
             // page, rounding back to the same offset, got the same screenful.
-            let may_stop = anchor == Anchor::Drawn || full_screen || rendered.alternate_screen;
+            let grid_rows = usize::from(rows.max(5));
+            // When the user explicitly pages scrollback (`Anchor::Grid` with
+            // `offset_from_bottom > 0`) and primary-screen output is known to
+            // exist earlier in the log (`prefix_modes.primary_had_output`), do
+            // not stop widening inside an alternate-screen tail before reaching
+            // those primary rows (up to `most`). Conversely, a pure alt-screen
+            // session with zero primary output before `start` has no older
+            // scrollback anywhere in the file, so once widened or non-barren it
+            // reports `reached_start: true` cleanly.
+            let has_earlier_primary_rows = start > 0
+                && prefix_modes.primary_had_output
+                && anchor == Anchor::Grid
+                && offset_from_bottom > 0
+                && total_lines <= grid_rows;
+            let may_stop = !has_earlier_primary_rows
+                && (anchor == Anchor::Drawn || full_screen || rendered.alternate_screen);
             let widened_in_vain =
                 may_stop && !barren && reached.is_some_and(|before| total_lines <= before);
+            let pure_alt_no_scrollback = start > 0
+                && prefix_modes.alternate_screen
+                && !prefix_modes.primary_had_output
+                && rendered.alternate_screen
+                && !barren
+                && total_lines <= grid_rows;
             if (actual_offset >= offset_from_bottom && filled)
                 || widened_in_vain
+                || pure_alt_no_scrollback
                 || start == 0
                 || window >= most
             {
+                let ceiling_has_no_scrollback = window >= most && total_lines <= grid_rows;
                 return Ok(HistoryRead {
                     rows: page,
                     total_lines,
                     offset_from_bottom: actual_offset,
-                    reached_start: start == 0,
+                    reached_start: start == 0
+                        || pure_alt_no_scrollback
+                        || ceiling_has_no_scrollback,
                     alternate_screen: rendered.alternate_screen,
                     columns: replay_columns,
                 });
@@ -21112,17 +21170,17 @@ mod platform {
                 adopted.screen_rebuilt.load(Ordering::Relaxed),
                 "adoption rebuilds from a bounded tail and must mark the screen rebuilt"
             );
-            // The adopted mirror reads primary: the deep tail never saw the alt entry.
+            // Prefix mode scanning recovers `\x1b[?1049h` from byte 0 even though
+            // the 2 MiB replay tail opened long after it, while `screen_rebuilt`
+            // still demands a SIGWINCH repaint for the partial differential frame.
             {
                 let screen = adopted
                     .screen
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 assert!(
-                    !screen.screen().alternate_screen(),
-                    "the replayed 2 MiB tail must start after the alt entry, leaving the \
-                     adopted mirror on the primary screen - that is the inadequate mirror \
-                     the old gate trusted"
+                    screen.screen().alternate_screen(),
+                    "prefix mode scanning must preserve alternate_screen() across a >2 MiB adoption tail"
                 );
             }
 
@@ -21175,10 +21233,8 @@ mod platform {
             );
             let first_data = first_data.expect("the attach sends a payload");
             assert!(
-                (first_data.starts_with("\x1b[?1049h") || first_data.starts_with("\x1b[?1049l"))
-                    && first_data.contains("\x1b[2J"),
-                "the force path opens the stream with a mode preamble (mirror state + clear), \
-                 never the raw snapshot: {first_data:?}"
+                first_data.starts_with("\x1b[?1049h") && first_data.contains("\x1b[2J"),
+                "the force path opens the stream on the preserved alternate screen (?1049h + clear): {first_data:?}"
             );
             // The flag is consumed only because a real repaint was demanded.
             assert!(!adopted.screen_rebuilt.load(Ordering::Relaxed));
@@ -21909,6 +21965,152 @@ mod platform {
             assert_eq!(paths.first(), Some(&profile.join(".local/bin")));
             assert_eq!(paths.get(1), Some(&bin));
             fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn deep_alt_screen_adoption_preserves_mouse_paste_focus_and_render_history_modes() {
+            // 1. Adoption after >2 MiB of alt-screen differential redraws must
+            //    preserve `?1049h` AND startup mouse/paste/focus modes (`?1003h`,
+            //    `?1006h`, `?2004h`, `?1004h`) in both `adopted.screen` and the
+            //    initial `OpenStream::Pty` snapshot sent to attaching viewers.
+            let state = test_state("adoptmodes");
+            let paths = state.paths.clone();
+            let session_id = "muxloomd-agy-adoptmodes";
+            let launched = launch_session(
+                &state,
+                session_id.into(),
+                "agy".into(),
+                "/tmp".into(),
+                "adoptmodes".into(),
+                false,
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    "printf '\\033[?1049h\\033[?2004h\\033[?1004h\\033[?1002h\\033[?1003h\\033[?1006h'; \
+                     head -c 2359296 /dev/zero | tr '\\0' a; \
+                     printf '\\033[1;1HAGY-LIVE-ALT'; \
+                     while :; do sleep 0.1; done"
+                        .into(),
+                ],
+                vec![],
+                1,
+                80,
+                24,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if fs::metadata(&launched.history_path)
+                    .map(|m| m.len() > RECENT_OUTPUT_LIMIT as u64 + 4096)
+                    .unwrap_or(false)
+                    && launched.visible_screen().contains("AGY-LIVE-ALT")
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            state.draining.store(true, Ordering::Release);
+            drop(launched);
+            drop(state);
+
+            let restarted = Arc::new(DaemonState::new(paths.clone(), KeeperMode::InProcess));
+            adopt_keeper_sessions(&restarted);
+            let adopted = daemon_session(&restarted, session_id).expect("adopted agy session");
+            let snapshot = adopted.screen_snapshot();
+            let mut client_parser = vt100::Parser::new(24, 80, 100);
+            let mut client_inline = InlineScrollback::default();
+            client_inline.process(&mut client_parser, &snapshot);
+            assert!(
+                client_parser.screen().alternate_screen(),
+                "attaching client must enter alternate screen after >2 MiB adoption"
+            );
+            assert_eq!(
+                client_parser.screen().mouse_protocol_mode(),
+                vt100::MouseProtocolMode::AnyMotion,
+                "attaching client must retain ?1003h mouse tracking after >2 MiB adoption"
+            );
+            assert_eq!(
+                client_parser.screen().mouse_protocol_encoding(),
+                vt100::MouseProtocolEncoding::Sgr,
+                "attaching client must retain ?1006h SGR mouse encoding after >2 MiB adoption"
+            );
+            assert!(
+                client_parser.screen().bracketed_paste(),
+                "attaching client must retain ?2004h bracketed paste after >2 MiB adoption"
+            );
+            assert!(
+                client_inline.focus_events(),
+                "attaching client must retain ?1004h focus reporting after >2 MiB adoption"
+            );
+
+            // 2. `render_history_file` on a >256 KiB pure alt-screen log seeds
+            //    `?1049h` from byte 0 and reports `alternate_screen: true` and
+            //    `reached_start: true` (0 scrollback rows), while a shell log
+            //    with primary rows underneath an alt-screen TUI widens past the
+            //    alt-screen tail to recover the primary scrollback rows!
+            let pure_read = render_history_file(
+                &adopted.history_path,
+                80,
+                24,
+                20,
+                24,
+                SCROLLBACK_SEED_BYTES_MIN,
+                SCROLLBACK_SEED_BYTES_MAX,
+                Anchor::Grid,
+                true,
+            )
+            .unwrap();
+            assert!(pure_read.alternate_screen);
+            assert!(
+                pure_read.reached_start,
+                "pure alt-screen session with zero primary output has no older scrollback"
+            );
+            assert_eq!(pure_read.offset_from_bottom, 0);
+
+            let mixed_path = paths.history.join("mixed-primary-alt.ansi");
+            let mut mixed_bytes = Vec::new();
+            for idx in 1..=60 {
+                mixed_bytes.extend_from_slice(format!("PRIMARY-LINE-{idx:02}\r\n").as_bytes());
+            }
+            mixed_bytes.extend_from_slice(b"\x1b[?1049h");
+            for idx in 0..8_000 {
+                mixed_bytes.extend_from_slice(
+                    format!("\x1b[1;1HVIM-ALT-REDRAW-{idx:05}-PADDING-BYTES-HERE").as_bytes(),
+                );
+            }
+            fs::write(&mixed_path, &mixed_bytes).unwrap();
+            assert!(mixed_bytes.len() as u64 > SCROLLBACK_SEED_BYTES_MIN);
+
+            let mixed_read = render_history_file(
+                &mixed_path,
+                80,
+                24,
+                30,
+                24,
+                SCROLLBACK_SEED_BYTES_MIN,
+                SCROLLBACK_SEED_BYTES_MAX,
+                Anchor::Grid,
+                true,
+            )
+            .unwrap();
+            let mixed_text = String::from_utf8_lossy(&mixed_read.rows);
+            assert!(
+                mixed_read.alternate_screen,
+                "mixed log ended on the alternate screen"
+            );
+            assert!(
+                mixed_read.offset_from_bottom >= 30 && mixed_text.contains("PRIMARY-LINE-"),
+                "paging scrollback over alt-screen must widen past alt-screen redraws to recover primary shell rows: offset={} text={mixed_text:?}",
+                mixed_read.offset_from_bottom
+            );
+
+            let _ = adopted.stop();
+            adopted.send_quit();
+            discard_root(paths.root);
         }
     }
 }
