@@ -1346,7 +1346,7 @@
             <div class="agent-meta">
               <span class="tag ${statusClass}">${statusLabel}</span>
               <span>${v.name}</span>
-              ${s.profile ? `<span class="tag profile">${escapeHtml(s.profile)}</span>` : ''}
+              ${s.kind === 'agy' && (s.profile || s.profile_auto) ? `<span class="tag profile">${s.profile_auto ? '⚡ ' : ''}${escapeHtml(s.profile || 'default')}</span>` : ''}
               ${s.used_at ? `<span>${formatTimeAgo(s.used_at * 1000)}</span>` : ''}
             </div>
           </span>
@@ -1715,16 +1715,18 @@
         ${m.session ? `<p style="font-size:13px;color:var(--muted);margin:0 0 10px">Move <strong>${escapeHtml(m.session.label)}</strong>${m.subagentCount > 0 ? ` (+${m.subagentCount} subagent${m.subagentCount === 1 ? '' : 's'})` : ''} to another profile (${m.subagentCount > 0 ? 'all conversations move together' : 'its conversation travels with it'}).</p>` : ''}
         ${m.loading ? '<div class="empty-state">Loading profiles & quota…</div>' : `
           <div class="folder-group">
-            ${!m.session && m.canLoadBalance ? `
+            ${m.canLoadBalance ? `
               <div class="agent-row">
                 <div class="agent-main">
                   <div class="agent-name">⚡ auto (load balance)</div>
                   <div class="agent-meta">
-                    ${m.autoActive ? '<span class="tag working">active</span>' : ''}
+                    ${(m.session ? m.session.profile_auto : m.autoActive) ? '<span class="tag working">active</span>' : ''}
                     ${m.recommended ? `<span class="tag profile">→ ${escapeHtml(m.recommended.name)}${m.recommended.summary ? ' · ' + escapeHtml(m.recommended.summary) : ''}</span>` : ''}
                   </div>
                 </div>
-                <button class="btn btn-sm ${m.autoActive ? '' : 'btn-primary'}" data-prof-act="auto">${m.autoActive ? 'Active' : 'Use Auto'}</button>
+                ${m.session
+                  ? `<button class="btn btn-sm ${m.session.profile_auto ? '' : 'btn-primary'}" data-prof-switch="auto">${m.session.profile_auto ? 'Auto On' : 'Use Auto'}</button>`
+                  : `<button class="btn btn-sm ${m.autoActive ? '' : 'btn-primary'}" data-prof-act="auto">${m.autoActive ? 'Active' : 'Use Auto'}</button>`}
               </div>
             ` : ''}
             ${m.profiles.map((p) => {
@@ -1756,7 +1758,7 @@
             }).join('')}
           </div>
           <p style="font-size:12px;color:var(--muted);margin:8px 2px 0">
-            Subagents spawned by an Agy session always inherit their parent's resolved profile.
+            Main Agy agents in <strong>auto</strong> mode automatically spawn <strong>auto</strong> load-balanced subagents; pinned main agents pass their concrete profile to subagents.
           </p>
           <form id="prof-create-form" class="search-row" style="margin-top:10px">
             <input id="prof-new-name" class="input" placeholder="New profile name…" value="${escapeHtml(m.newName)}">
@@ -2007,7 +2009,7 @@
           label: s.raw_label || '',
           resume_id: s.thread || undefined,
           revive: s.id,
-          profile: s.parent ? undefined : (s.profile || undefined),
+          profile: s.parent ? undefined : (s.profile_auto ? 'auto' : (s.profile || undefined)),
         });
         await refreshSnapshot(true);
         const msg = formatResumeSubagentToast(res, '');
@@ -2192,7 +2194,7 @@
             label: s.raw_label || '',
             resume_id: s.thread || undefined,
             revive: s.id,
-            profile: s.parent ? undefined : (s.profile || undefined),
+            profile: s.parent ? undefined : (s.profile_auto ? 'auto' : (s.profile || undefined)),
           });
           state.modal = null;
           await refreshSnapshot(true);

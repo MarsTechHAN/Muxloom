@@ -3297,12 +3297,40 @@ END {
         if request.kind != AgentKind::Agy {
             bail!("only Agy sessions have profiles");
         }
+        let sessions = self.bridges.list_sessions(&request.target)?;
         if crate::profiles::is_auto(request.profile.as_deref()) {
-            bail!("moving a running session requires a concrete profile name, not `auto`");
+            return self.switch_profile_to_auto(
+                request,
+                session_id,
+                &sessions,
+                command,
+                environment,
+            );
         }
         let target_profile = crate::profiles::normalize(request.profile.as_deref());
-        let sessions = self.bridges.list_sessions(&request.target)?;
         let plan = plan_profile_switch(&sessions, session_id, target_profile.as_deref())?;
+
+        // Any member already running in `target_profile` with `profile_auto == true`
+        // is pinned in place without restarting its process.
+        if !plan.move_root
+            && let Some(root) = sessions.iter().find(|s| s.id == session_id)
+            && root.profile_auto
+        {
+            let _ = self.bridges.set_session_profile_auto(
+                &request.target,
+                session_id.to_string(),
+                false,
+            );
+        }
+        for child in live_agy_descendants(&sessions, session_id) {
+            if crate::profiles::normalize(child.profile.as_deref()) == target_profile
+                && child.profile_auto
+            {
+                let _ =
+                    self.bridges
+                        .set_session_profile_auto(&request.target, child.id.clone(), false);
+            }
+        }
 
         if !plan.move_root && plan.descendants.is_empty() {
             return Ok(session_id.to_string());
@@ -3387,6 +3415,94 @@ END {
                 failures.len(),
                 failures.join("; ")
             );
+        }
+        Ok(session_id.to_string())
+    }
+
+    fn switch_profile_to_auto(
+        &self,
+        request: &LaunchRequest,
+        session_id: &str,
+        sessions: &[crate::daemon_protocol::DaemonSession],
+        command: &CommandConfig,
+        environment: &[(String, String)],
+    ) -> Result<String> {
+        let root_record = sessions.iter().find(|s| s.id == session_id);
+        if let Some(root) = root_record
+            && root.parent.is_some()
+        {
+            let ancestor = root_ancestor_label(sessions, root);
+            let self_name = if root.label.trim().is_empty() {
+                root.id.as_str()
+            } else {
+                root.label.as_str()
+            };
+            bail!(
+                "cannot switch subagent '{self_name}' independently — switch its main agent \
+                 '{ancestor}' instead"
+            );
+        }
+        let profiles = self.bridges.profiles(
+            &request.target,
+            crate::daemon_protocol::DaemonRequest::ListProfiles { refresh: true },
+        )?;
+        if !crate::profiles::can_load_balance(&profiles) {
+            bail!("auto load-balance requires at least two signed-in profiles");
+        }
+        let profile_healthy = |prof: Option<&str>| -> bool {
+            let name = crate::profiles::display(prof);
+            profiles.iter().find(|p| p.name == name).is_some_and(|p| {
+                p.signed_in
+                    && p.usage
+                        .as_ref()
+                        .and_then(crate::profiles::ProfileUsage::effective_remaining_pct)
+                        != Some(0)
+            })
+        };
+
+        let root_healthy = root_record.is_some_and(|r| profile_healthy(r.profile.as_deref()));
+        if root_healthy {
+            self.bridges
+                .set_session_profile_auto(&request.target, session_id.to_string(), true)?;
+        } else {
+            if request.resume_id.is_none() {
+                bail!(
+                    "{session_id} has not recorded which conversation it is having yet; \
+                     send it a message first so there is a conversation to carry over"
+                );
+            }
+            self.bridges
+                .archive_alone(&request.target, session_id.to_string())?;
+            self.launch(request, command, environment)?;
+        }
+
+        for child in live_agy_descendants(sessions, session_id) {
+            if profile_healthy(child.profile.as_deref()) {
+                let _ =
+                    self.bridges
+                        .set_session_profile_auto(&request.target, child.id.clone(), true);
+            } else if let Some(child_resume) = child.thread.clone().or_else(|| child.seed.clone()) {
+                let child_request = LaunchRequest {
+                    target: request.target.clone(),
+                    kind: AgentKind::Agy,
+                    path: child.path.clone(),
+                    label: String::new(),
+                    temporary: child.temporary,
+                    resume_id: Some(child_resume),
+                    revive: Some(child.id.clone()),
+                    initial_prompt: None,
+                    parent: child.parent.clone(),
+                    powers: child.powers.clone(),
+                    profile: Some(crate::profiles::AUTO_PROFILE.to_string()),
+                };
+                let _ = self
+                    .bridges
+                    .archive_alone(&request.target, child.id.clone())
+                    .and_then(|()| {
+                        self.launch(&child_request, command, environment)
+                            .map(|_| ())
+                    });
+            }
         }
         Ok(session_id.to_string())
     }
@@ -6353,6 +6469,7 @@ fn daemon_agent_session(target_id: &str, session: DaemonSession) -> Option<Agent
         parent: session.parent,
         used_at: session.used_at,
         profile: session.profile,
+        profile_auto: session.profile_auto,
     })
 }
 
@@ -6447,6 +6564,7 @@ fn parse_discovery(target_id: &str, output: &str) -> Result<(Probe, Vec<AgentSes
                     parent: None,
                     used_at: None,
                     profile: None,
+                    profile_auto: false,
                 });
             }
             _ => {}

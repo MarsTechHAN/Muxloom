@@ -454,6 +454,7 @@ impl WebBackend {
                     "attention_reason": s.attention_reason,
                     "parent": s.parent,
                     "profile": s.profile,
+                    "profile_auto": s.profile_auto,
                     "thread": s.thread,
                     "temporary": is_temporary_session_id(&s.id),
                     "daemon": is_daemon_session_id(&s.id),
@@ -811,9 +812,11 @@ impl WebBackend {
                 session.display_label()
             );
         }
+        let switching_to_auto = crate::profiles::is_auto(Some(&profile));
         let target_norm = crate::profiles::normalize(Some(&profile));
-        let root_in_target = crate::profiles::normalize(session.profile.as_deref()) == target_norm;
-        if !root_in_target && session.thread.is_none() {
+        let root_in_target = !switching_to_auto
+            && crate::profiles::normalize(session.profile.as_deref()) == target_norm;
+        if !switching_to_auto && !root_in_target && session.thread.is_none() {
             bail!("session has not recorded its conversation yet; send a message first");
         }
         let (command, environment) = {

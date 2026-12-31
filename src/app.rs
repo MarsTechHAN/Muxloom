@@ -119,6 +119,7 @@ pub struct ProfileSwitch {
     pub path: String,
     pub thread: Option<String>,
     pub profile: Option<String>,
+    pub profile_auto: bool,
     /// Live Agy subagents in this session's subtree that move along with it.
     pub subagent_count: usize,
 }
@@ -5565,6 +5566,7 @@ impl App {
                     path: session.path,
                     thread: session.thread,
                     profile: session.profile,
+                    profile_auto: session.profile_auto,
                     subagent_count,
                 }
             });
@@ -5760,14 +5762,60 @@ impl App {
             ));
             return;
         }
+        let to_auto = crate::profiles::is_auto(Some(&profile));
+        if to_auto {
+            let unauto_children = self
+                .live_agy_descendants(&target.id, &switch.session_id)
+                .into_iter()
+                .filter(|child| !child.profile_auto)
+                .count();
+            if switch.profile_auto && unauto_children == 0 {
+                self.status_message =
+                    format!("{} is already using auto load-balancing", switch.label);
+                return;
+            }
+            let command = self.config.command_for(&target.id, AgentKind::Agy).clone();
+            let environment = self.config.environment_for(&target.id).unwrap_or_default();
+            let request = LaunchRequest {
+                target,
+                kind: AgentKind::Agy,
+                path: switch.path,
+                label: String::new(),
+                temporary: false,
+                resume_id: switch.thread,
+                revive: Some(switch.session_id),
+                initial_prompt: None,
+                parent: None,
+                powers: None,
+                profile: Some(crate::profiles::AUTO_PROFILE.to_string()),
+            };
+            if self
+                .worker
+                .requests
+                .send(Request::SwitchProfile {
+                    request: Box::new(request),
+                    command,
+                    environment,
+                })
+                .is_ok()
+            {
+                self.busy_operations += 1;
+                self.status_message = format!(
+                    "Enabling auto load-balanced profile mode on {}...",
+                    switch.label
+                );
+            }
+            return;
+        }
         let target_norm = crate::profiles::normalize(Some(&profile));
         let root_in_target = crate::profiles::normalize(switch.profile.as_deref()) == target_norm;
-        let stragglers = self
-            .live_agy_descendants(&target.id, &switch.session_id)
-            .into_iter()
+        let descendants = self.live_agy_descendants(&target.id, &switch.session_id);
+        let stragglers = descendants
+            .iter()
             .filter(|child| crate::profiles::normalize(child.profile.as_deref()) != target_norm)
             .count();
-        if root_in_target && stragglers == 0 {
+        let any_auto = switch.profile_auto || descendants.iter().any(|child| child.profile_auto);
+        if root_in_target && stragglers == 0 && !any_auto {
             self.status_message = format!("{} is already in profile {profile}", switch.label);
             return;
         }
@@ -5947,13 +5995,25 @@ impl App {
                     self.request_profiles(&form.target, ProfileOperation::Activate(name));
                 }
             }
-            KeyCode::Char('b') if form.session.is_none() => {
+            KeyCode::Char('b') => {
                 if crate::profiles::can_load_balance(&form.profiles) {
-                    form.loading = true;
-                    self.request_profiles(
-                        &form.target,
-                        ProfileOperation::Activate(crate::profiles::AUTO_PROFILE.into()),
-                    );
+                    match form.session.take() {
+                        Some(switch) => {
+                            self.switch_session_profile(
+                                form.target,
+                                switch,
+                                crate::profiles::AUTO_PROFILE.into(),
+                            );
+                            return;
+                        }
+                        None => {
+                            form.loading = true;
+                            self.request_profiles(
+                                &form.target,
+                                ProfileOperation::Activate(crate::profiles::AUTO_PROFILE.into()),
+                            );
+                        }
+                    }
                 } else {
                     form.error =
                         Some("auto load-balance needs at least two signed-in profiles".into());
@@ -6025,8 +6085,13 @@ impl App {
             // Subagents always follow their live Agy ancestor's profile on the
             // daemon; passing a stale recorded profile would be refused if the
             // main agent moved profiles while the subagent was archived.
-            profile: (session.kind == AgentKind::Agy && session.parent.is_none())
-                .then(|| crate::profiles::display(session.profile.as_deref()).to_string()),
+            profile: (session.kind == AgentKind::Agy && session.parent.is_none()).then(|| {
+                if session.profile_auto {
+                    crate::profiles::AUTO_PROFILE.to_string()
+                } else {
+                    crate::profiles::display(session.profile.as_deref()).to_string()
+                }
+            }),
             profiles: self.profiles.get(&target.id).cloned().unwrap_or_default(),
         };
         let request = Request::ScanResumes {
@@ -8109,6 +8174,7 @@ impl App {
                 parent: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
             });
         }
     }
@@ -9150,7 +9216,9 @@ impl App {
                 || session.working != latest.working
                 || session.needs_attention != latest.needs_attention
                 || session.attention_reason != latest.attention_reason
-                || session.label != latest.label;
+                || session.label != latest.label
+                || session.profile != latest.profile
+                || session.profile_auto != latest.profile_auto;
             // The name too, every round. An agent naming itself with
             // `set_head_name` changes nothing else the round looks at, so a row
             // that took its name only from a full scan kept the old one until
@@ -9163,6 +9231,11 @@ impl App {
             }
             session.dead = latest.dead;
             session.pid = latest.pid;
+            session.profile.clone_from(&latest.profile);
+            session.profile_auto = latest.profile_auto;
+            if latest.thread.is_some() {
+                session.thread.clone_from(&latest.thread);
+            }
             session.working = latest.working;
             session.needs_attention = latest.needs_attention;
             session
@@ -15521,6 +15594,7 @@ fn forwarded_sessions(machine: &str, body: &str) -> Result<Vec<AgentSession>, St
             parent: text("parent"),
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
     }
     match refused {
@@ -16138,6 +16212,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some(id.into());
         app.focus = Focus::Agents;
@@ -16232,6 +16307,7 @@ mod tests {
                 parent: parent.map(str::to_string),
                 used_at: None,
                 profile: profile.map(str::to_string),
+                profile_auto: false,
             };
         app.sessions
             .push(mk("muxloomd-agy-root", "lean4kernel", None, Some("work")));
@@ -16347,6 +16423,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: Some("work".into()),
+            profile_auto: false,
         });
         app.open_profiles();
         let _ = receive_request(&request_rx);
@@ -16541,6 +16618,87 @@ mod tests {
     }
 
     #[test]
+    fn profiles_panel_allows_enabling_auto_on_running_root_agent() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<Request>();
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+        let worker = Worker {
+            requests: request_tx,
+            events: event_rx,
+            bridges: crate::bridge::BridgePool::default(),
+        };
+        let scratch = std::env::temp_dir().join(format!(
+            "muxloom-profile-switch-auto-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = App::new(
+            Config::default(),
+            PathBuf::from("unused-config.toml"),
+            State::default(),
+            scratch.join("state.json"),
+            vec![Target::local()],
+            worker,
+        );
+        app.targets[0].enabled = true;
+        app.sessions.push(AgentSession {
+            id: "muxloomd-agy-live-root".into(),
+            target_id: "local".into(),
+            kind: AgentKind::Agy,
+            path: "/work/demo".into(),
+            label: "demo".into(),
+            created_at: 1,
+            archived_at: None,
+            dead: false,
+            pid: Some(77),
+            working: false,
+            needs_attention: false,
+            attention_reason: None,
+            recap: None,
+            title: None,
+            thread: Some("conv-live-root".into()),
+            parent: None,
+            used_at: None,
+            profile: Some("work".into()),
+            profile_auto: false,
+        });
+        app.selected_session_id = Some("muxloomd-agy-live-root".into());
+        app.focus = Focus::Agents;
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        let _ = receive_request(&request_rx);
+        app.handle_worker_event(Event::Profiles {
+            target_id: "local".into(),
+            operation: ProfileOperation::Refresh,
+            result: Ok(vec![
+                crate::profiles::ProfileInfo {
+                    name: "default".into(),
+                    active: true,
+                    signed_in: true,
+                    usage: None,
+                },
+                crate::profiles::ProfileInfo {
+                    name: "work".into(),
+                    active: false,
+                    signed_in: true,
+                    usage: None,
+                },
+            ]),
+        });
+        // Pressing `b` over a pinned running root Agy session switches its tree to `auto`.
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        match receive_request(&request_rx) {
+            Request::SwitchProfile { request, .. } => {
+                assert_eq!(request.revive.as_deref(), Some("muxloomd-agy-live-root"));
+                assert_eq!(request.profile.as_deref(), Some("auto"));
+            }
+            other => panic!("expected SwitchProfile to auto, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
     fn preview_selection_copies_the_covered_rows() {
         let lines = vec!["hello world".to_string(), "second line".to_string()];
         // Multi-row selection: mid first row through mid second row (inclusive end).
@@ -16688,6 +16846,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
 
         let read = |spinner: bool, cursor_hidden: bool| Activity {
@@ -16803,6 +16962,7 @@ mod tests {
                 parent: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
             },
             AgentSession {
                 id: "muxloomd-terminal-old-2".into(),
@@ -16823,6 +16983,7 @@ mod tests {
                 parent: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
             },
         ];
 
@@ -17137,6 +17298,7 @@ mod tests {
                 parent: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
             },
             AgentSession {
                 id: "muxloomd-claude-background".into(),
@@ -17157,6 +17319,7 @@ mod tests {
                 parent: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
             },
         ];
         app.pending_activity_refreshes.insert("local".into());
@@ -17213,6 +17376,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         }
     }
 
@@ -17266,6 +17430,7 @@ mod tests {
             parent: parent.map(Into::into),
             used_at: None,
             profile: None,
+            profile_auto: false,
         }
     }
 
@@ -17576,6 +17741,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
 
         app.refresh_daemon_activity();
@@ -17614,6 +17780,7 @@ mod tests {
             parent: None,
             used_at,
             profile: None,
+            profile_auto: false,
         };
         // /alpha sorts first by name and holds the newest session, but nobody
         // has typed into it since; /zeta was used a minute ago.
@@ -17684,6 +17851,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("ad-codex-old".into());
         app.selected_target = 1;
@@ -18069,6 +18237,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloomd-terminal-short".into());
         app.terminal_session_id = Some("muxloomd-terminal-short".into());
@@ -18285,6 +18454,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.select_session("muxloomd-claude-next".into());
         assert!(
@@ -19071,6 +19241,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.pane_layout.machines = None;
         app.pane_layout.agents = Some(Rect::new(0, 1, 44, 20));
@@ -19829,6 +20000,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloomd-claude-long-history".into());
         app.terminal_session_id = Some("muxloomd-claude-long-history".into());
@@ -19976,6 +20148,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.sessions.push(AgentSession {
             id: "muxloom-terminal-dead".into(),
@@ -19996,6 +20169,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         assert!(app.visible_sessions().is_empty());
         assert_eq!(app.archived_count(), 1);
@@ -20061,6 +20235,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloom-codex-dead".into());
         app.focus = Focus::Agents;
@@ -20188,6 +20363,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloomd-claude-dead".into());
         app.focus = Focus::Agents;
@@ -20357,6 +20533,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some(record.into());
         app.focus = Focus::Agents;
@@ -20564,6 +20741,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some(record.into());
         app.focus = Focus::Agents;
@@ -20716,6 +20894,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
 
         app.handle_worker_event(Event::Launched {
@@ -20767,6 +20946,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.handle_worker_event(Event::Launched {
             target_id: "local".into(),
@@ -20820,6 +21000,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloom-codex-live".into());
         app.focus = Focus::Agents;
@@ -20917,6 +21098,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloom-codex-files".into());
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
@@ -21864,6 +22046,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloom-codex-modal".into());
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
@@ -21938,6 +22121,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloom-codex-nav".into());
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
@@ -23109,6 +23293,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         for failure in 1..=2 {
             app.handle_worker_event(Event::Scanned {
@@ -23379,6 +23564,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         }
     }
 
@@ -23570,6 +23756,7 @@ mod tests {
                     parent: None,
                     used_at: None,
                     profile: None,
+                    profile_auto: false,
                 }],
             )),
         });
@@ -23639,6 +23826,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloomd-codex-current".into());
         app.focus = Focus::Agents;
@@ -23721,6 +23909,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloomd-temporal-codex-test".into());
         app.request_history();
@@ -23792,6 +23981,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloomd-claude-forward".into());
         app.focus = Focus::Agents;
@@ -23929,6 +24119,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         };
         app.sessions = vec![
             session("worker", "/work/Terminal"),
@@ -24004,6 +24195,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         };
         app.sessions = vec![session("far", "gpu"), session("near", "local")];
         app.select_machine_row(MachineRow::Moderators);
@@ -24495,6 +24687,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         };
         app.sessions.push(session(""));
 
@@ -24649,6 +24842,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         };
         app.sessions = vec![
             session("local-a", "local", 1),
@@ -25133,6 +25327,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         }
     }
 
@@ -25630,6 +25825,7 @@ mod tests {
                     parent: None,
                     used_at: None,
                     profile: None,
+                    profile_auto: false,
                 }],
             )),
         });
@@ -26771,6 +26967,7 @@ mod tests {
                 parent: parent.map(Into::into),
                 used_at: Some(150),
                 profile: profile.map(Into::into),
+                profile_auto: false,
             };
         app.sessions = vec![
             make(main_id, AgentKind::Agy, None, Some("xinyi")),

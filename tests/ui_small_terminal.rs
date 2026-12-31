@@ -54,6 +54,7 @@ fn make_app() -> App {
         parent: None,
         used_at: None,
         profile: None,
+        profile_auto: false,
     });
     app.selected_session_id = Some("ad-codex-1-1-1".into());
     app

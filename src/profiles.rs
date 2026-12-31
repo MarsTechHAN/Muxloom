@@ -43,6 +43,15 @@ pub const RENAME_CAPABILITY: &str = "profile-rename-v1";
 /// says it can do.
 pub const USAGE_REFRESH_CAPABILITY: &str = "profile-usage-refresh-v1";
 
+/// What a daemon that tracks per-session `profile_auto` policy and propagates
+/// `auto` load-balancing to subagents of an `auto` main agent says it can do.
+pub const AUTO_SUBAGENTS_CAPABILITY: &str = "profile-auto-subagents-v1";
+
+/// Effective quota pressure (in percentage points) attributed to each live Agy
+/// session already running on a profile when ranking `auto` load-balance
+/// candidates, so parallel subagent fan-out spreads across healthy accounts.
+const LIVE_SESSION_QUOTA_WEIGHT: u8 = 4;
+
 /// The name the user's own home goes by.
 pub const DEFAULT_PROFILE: &str = "default";
 
@@ -565,11 +574,16 @@ pub fn recommended_load_balance<'a>(
             .and_then(ProfileUsage::average_remaining_pct)
             .unwrap_or(50);
         let live = live_counts.get(&p.name).copied().unwrap_or(0);
+        let penalty = (live.min(12) as u8).saturating_mul(LIVE_SESSION_QUOTA_WEIGHT);
+        let eff_adjusted = eff_score.saturating_sub(penalty);
+        let avg_adjusted = avg_score.saturating_sub(penalty);
         (
             not_exhausted,
+            eff_adjusted,
+            avg_adjusted,
+            std::cmp::Reverse(live),
             eff_score,
             avg_score,
-            std::cmp::Reverse(live),
             p.active,
             std::cmp::Reverse(p.name.as_str()),
         )
@@ -1796,6 +1810,41 @@ mod tests {
         counts.insert("default".to_string(), 2);
         counts.insert("xinyi".to_string(), 0);
         assert_eq!(pick_load_balanced(&tied, &counts).as_deref(), Some("xinyi"));
+
+        // Active session pressure spreads parallel subagents across healthy accounts
+        // even when one account is 2% higher in cached quota, while still keeping
+        // large quota advantages intact.
+        let near_equal = vec![
+            ProfileInfo {
+                name: "default".into(),
+                active: false,
+                signed_in: true,
+                usage: u(100, 100),
+            },
+            ProfileInfo {
+                name: "xinyi".into(),
+                active: false,
+                signed_in: true,
+                usage: u(98, 98),
+            },
+        ];
+        let mut one_on_default = HashMap::new();
+        one_on_default.insert("default".to_string(), 1);
+        assert_eq!(
+            pick_load_balanced(&near_equal, &one_on_default).as_deref(),
+            Some("xinyi"),
+            "1 live session on 100% yields to idle 98% account"
+        );
+        assert_eq!(
+            pick_load_balanced(&profiles, &{
+                let mut c = HashMap::new();
+                c.insert("xinyi".to_string(), 1);
+                c
+            })
+            .as_deref(),
+            Some("xinyi"),
+            "95% with 1 live session still beats 60% idle"
+        );
 
         // Only one signed-in profile: load balancing is disabled.
         let single = vec![

@@ -1136,6 +1136,14 @@ impl BridgeConnection {
         }
     }
 
+    pub fn set_session_profile_auto(&self, session_id: String, profile_auto: bool) -> Result<()> {
+        self.require_capability(crate::profiles::AUTO_SUBAGENTS_CAPABILITY)?;
+        self.expect_ack(DaemonRequest::SetSessionProfileAuto {
+            session_id,
+            profile_auto,
+        })
+    }
+
     /// Name a session on its own record, which is the one every reader of it
     /// asks: other dashboards, chat cards, and the session's own signature.
     pub fn set_label(&self, session_id: String, label: String) -> Result<()> {
@@ -3484,6 +3492,16 @@ impl BridgePool {
         request: DaemonRequest,
     ) -> Result<Vec<crate::profiles::ProfileInfo>> {
         self.connection_for_target(target)?.profiles(request)
+    }
+
+    pub fn set_session_profile_auto(
+        &self,
+        target: &Target,
+        session_id: String,
+        profile_auto: bool,
+    ) -> Result<()> {
+        self.connection_for_target(target)?
+            .set_session_profile_auto(session_id, profile_auto)
     }
 
     pub fn set_label(&self, target: &Target, session_id: String, label: String) -> Result<()> {

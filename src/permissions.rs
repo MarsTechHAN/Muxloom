@@ -279,6 +279,7 @@ pub const SESSION_ENVIRONMENT: &[&str] = &[
     "MUXLOOM_SESSION_LABEL",
     "MUXLOOM_SESSION_ROLE",
     "MUXLOOM_PROFILE",
+    "MUXLOOM_PROFILE_AUTO",
     "MUXLOOM_REAL_HOME",
     "MUXLOOM_TASK_ROOT",
     "MUXLOOM_MACHINE",
@@ -808,6 +809,13 @@ pub(crate) fn own_profile() -> Option<String> {
     session_env("MUXLOOM_PROFILE")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Whether this session (or its Agy ancestor) runs in `auto` quota-balanced
+/// profile mode.
+pub(crate) fn own_profile_is_auto() -> bool {
+    session_env("MUXLOOM_PROFILE_AUTO")
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "auto"))
 }
 
 /// Write the calling session's Agy profile onto a relayed cross-machine launch.

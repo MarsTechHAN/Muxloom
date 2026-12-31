@@ -679,6 +679,9 @@ pub struct AgentSession {
     /// The Agy profile this session runs in; `None` for the user's own home,
     /// for every other runtime, and from daemons too old to have profiles.
     pub profile: Option<String>,
+    /// Whether this Agy session runs under `auto` quota-aware load balancing
+    /// (propagating `auto` mode to subagents it spawns).
+    pub profile_auto: bool,
 }
 
 impl AgentSession {

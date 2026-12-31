@@ -4586,6 +4586,7 @@ mod tests {
             resumed_to: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
             task_root: None,
             role: None,
             parent_machine: None,

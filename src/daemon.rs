@@ -2088,6 +2088,7 @@ mod platform {
                 resumed_to: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
                 task_root: None,
                 role: None,
                 parent_machine: None,
@@ -3198,6 +3199,7 @@ mod platform {
                             crate::profiles::CAPABILITY.into(),
                             crate::profiles::RENAME_CAPABILITY.into(),
                             crate::profiles::USAGE_REFRESH_CAPABILITY.into(),
+                            crate::profiles::AUTO_SUBAGENTS_CAPABILITY.into(),
                             DIRECT_CAPABILITY.into(),
                             RELAY_CAPABILITY.into(),
                             CHANNELS_CAPABILITY.into(),
@@ -4080,6 +4082,36 @@ mod platform {
                     },
                 )
             }
+            DaemonRequest::SetSessionProfileAuto {
+                session_id,
+                profile_auto,
+            } => {
+                match daemon_session(state, &session_id) {
+                    Ok(session) => {
+                        {
+                            let mut guard = session
+                                .metadata
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.profile_auto = profile_auto;
+                        }
+                        session.persist_metadata()?;
+                    }
+                    Err(_) => {
+                        let session = persisted_session(state, &session_id)?;
+                        let metadata = {
+                            let mut guard = session
+                                .metadata
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.profile_auto = profile_auto;
+                            guard.clone()
+                        };
+                        session.persist(&metadata)?;
+                    }
+                }
+                write_response(writer, request_id, &DaemonResponse::Ack)
+            }
             DaemonRequest::Delete { session_id } => {
                 delete_one(state, &session_id)?;
                 close_fleet_below(state, &session_id, Closing::Delete);
@@ -4903,59 +4935,100 @@ mod platform {
             label
         };
         let parent = carried.and_then(|record| record.parent.clone()).or(parent);
-        let inherited_agy_profile = ancestor_agy_profile(state, parent.as_deref());
-        let live_inherited_agy_profile = live_ancestor_agy_profile(state, parent.as_deref());
-        // Which home an Agy session runs in. Explicit `"auto"` runs
-        // quota-aware load balancing; another explicit name uses that profile;
-        // a resumed record follows its live Agy ancestor's current profile (or
-        // keeps its own if it is a root session); a fresh subagent ALWAYS
-        // inherits its ancestor Agy session's resolved profile (never
-        // re-balancing away from its main agent); and a fresh top-level launch
-        // honours the machine's active setting (`auto` load-balancing or
-        // concrete active profile).
-        //
-        // Switching a subagent independently away from its live Agy main agent
-        // is refused: switch the main agent instead so the whole subtree moves
-        // together.
+        let inherited_agy_policy = ancestor_agy_policy(state, parent.as_deref());
+        let live_inherited_agy_policy = live_ancestor_agy_policy(state, parent.as_deref());
+        // Which home an Agy session runs in, and whether it runs in `auto`
+        // quota-aware load-balancing mode (`profile_auto == true`):
+        // - Explicit `"auto"` enables `profile_auto` and picks the highest-quota
+        //   signed-in profile.
+        // - Another explicit profile name pins the session (`profile_auto = false`).
+        // - Fresh subagents of an `auto`-mode Agy ancestor (`anc_auto == true`)
+        //   are ALSO `auto` (`profile_auto = true`) and load-balance across
+        //   signed-in profiles; fresh subagents of a pinned Agy ancestor
+        //   strictly inherit that concrete profile (`profile_auto = false`).
+        // - Fresh top-level launches honour the machine's active setting.
         let profile_home = if kind.parse::<AgentKind>() == Ok(AgentKind::Agy) {
             let store = profile_store(state)?;
             let agy_cmd = (!executable.trim().is_empty()).then_some(executable.as_str());
-            if resuming.is_some() && parent.is_some() && requested_profile.is_some() {
-                if crate::profiles::is_auto(requested_profile.as_deref()) {
+            if resuming.is_some()
+                && parent.is_some()
+                && requested_profile.is_some()
+                && let Some((live_anc, live_anc_auto)) = &live_inherited_agy_policy
+            {
+                if *live_anc_auto {
+                    if !crate::profiles::is_auto(requested_profile.as_deref()) {
+                        bail!(
+                            "cannot switch subagent {session_id} independently; \
+                             its main agent runs in auto mode — switch the main agent instead"
+                        );
+                    }
+                } else if crate::profiles::is_auto(requested_profile.as_deref()) {
                     bail!(
                         "cannot switch subagent {session_id} independently; \
                          switch its main agent instead"
                     );
-                }
-                let requested_norm = crate::profiles::normalize(requested_profile.as_deref());
-                if let Some(live_anc) = &live_inherited_agy_profile
-                    && requested_norm != *live_anc
-                {
-                    bail!(
-                        "cannot switch subagent {session_id} to profile {} independently; \
-                         its main agent runs in {} — switch the main agent instead",
-                        crate::profiles::display(requested_norm.as_deref()),
-                        crate::profiles::display(live_anc.as_deref()),
-                    );
+                } else {
+                    let requested_norm = crate::profiles::normalize(requested_profile.as_deref());
+                    if requested_norm != *live_anc {
+                        bail!(
+                            "cannot switch subagent {session_id} to profile {} independently; \
+                             its main agent runs in {} — switch the main agent instead",
+                            crate::profiles::display(requested_norm.as_deref()),
+                            crate::profiles::display(live_anc.as_deref()),
+                        );
+                    }
                 }
             }
-            let profile = if crate::profiles::is_auto(requested_profile.as_deref()) {
-                pick_balanced_profile(state, &store, agy_cmd, &environment)
-                    .unwrap_or_else(|| store.active())
+            let (profile, profile_auto) = if crate::profiles::is_auto(requested_profile.as_deref())
+            {
+                let picked = pick_balanced_profile(state, &store, agy_cmd, &environment)
+                    .unwrap_or_else(|| store.active());
+                (picked, true)
             } else {
                 match requested_profile.as_deref() {
-                    Some(name) => crate::profiles::normalize(Some(name)),
+                    Some(name) => (crate::profiles::normalize(Some(name)), false),
                     None => match carried {
-                        Some(record) => live_inherited_agy_profile.clone().unwrap_or_else(|| {
-                            crate::profiles::normalize(record.profile.as_deref())
-                        }),
-                        None => match inherited_agy_profile.clone() {
-                            Some(inherited) => inherited,
-                            None if store.active_is_auto() => {
-                                pick_balanced_profile(state, &store, agy_cmd, &environment)
-                                    .unwrap_or_else(|| store.active())
+                        Some(record) => match live_inherited_agy_policy.clone() {
+                            Some((_, true)) => {
+                                let kept = crate::profiles::normalize(record.profile.as_deref());
+                                let chosen = if profile_is_usable(&store, kept.as_deref()) {
+                                    kept
+                                } else {
+                                    pick_balanced_profile(state, &store, agy_cmd, &environment)
+                                        .unwrap_or(kept)
+                                };
+                                (chosen, true)
                             }
-                            None => store.active(),
+                            Some((live_anc, false)) => (live_anc, false),
+                            None if record.profile_auto => {
+                                let kept = crate::profiles::normalize(record.profile.as_deref());
+                                let chosen = if profile_is_usable(&store, kept.as_deref()) {
+                                    kept
+                                } else {
+                                    pick_balanced_profile(state, &store, agy_cmd, &environment)
+                                        .unwrap_or(kept)
+                                };
+                                (chosen, true)
+                            }
+                            None => (crate::profiles::normalize(record.profile.as_deref()), false),
+                        },
+                        None => match inherited_agy_policy.clone() {
+                            Some((anc_profile, true)) => {
+                                let picked =
+                                    pick_balanced_profile(state, &store, agy_cmd, &environment)
+                                        .unwrap_or(anc_profile);
+                                (picked, true)
+                            }
+                            Some((anc_profile, false)) => (anc_profile, false),
+                            None if store.active_is_auto()
+                                && crate::profiles::can_load_balance(&store.list()) =>
+                            {
+                                let picked =
+                                    pick_balanced_profile(state, &store, agy_cmd, &environment)
+                                        .unwrap_or_else(|| store.active());
+                                (picked, true)
+                            }
+                            None => (store.active(), false),
                         },
                     },
                 }
@@ -4973,11 +5046,11 @@ mod platform {
                         )
                     })?;
             }
-            Some((profile, home))
+            Some((profile, profile_auto, home))
         } else {
             None
         };
-        if let Some((Some(_), home)) = &profile_home
+        if let Some((Some(_), _, home)) = &profile_home
             && let Err(error) =
                 crate::mcp_register::trust_directory(home, AgentKind::Agy, Path::new(&path))
         {
@@ -5038,7 +5111,7 @@ mod platform {
         // user's default profile, and stamp `MUXLOOM_REAL_HOME` so any child
         // `muxloomd` invoked from inside the profile can restore the real home
         // instead of inheriting the longer profile sandbox path.
-        if let Some((Some(_), home)) = &profile_home {
+        if let Some((Some(_), _, home)) = &profile_home {
             if let Some(real_home) = crate::config::real_home_dir_option() {
                 keeper_environment.push((
                     "MUXLOOM_REAL_HOME".into(),
@@ -5053,14 +5126,22 @@ mod platform {
         }
         let stamped_profile = profile_home
             .as_ref()
-            .map(|(profile, _)| crate::profiles::display(profile.as_deref()).to_string())
+            .map(|(profile, _, _)| crate::profiles::display(profile.as_deref()).to_string())
             .or_else(|| {
-                inherited_agy_profile
+                inherited_agy_policy
                     .as_ref()
-                    .map(|profile| crate::profiles::display(profile.as_deref()).to_string())
+                    .map(|(profile, _)| crate::profiles::display(profile.as_deref()).to_string())
             });
         if let Some(profile_name) = stamped_profile {
             keeper_environment.push(("MUXLOOM_PROFILE".into(), profile_name));
+        }
+        let stamped_profile_auto = profile_home
+            .as_ref()
+            .map(|(_, auto, _)| *auto)
+            .or_else(|| inherited_agy_policy.as_ref().map(|(_, auto)| *auto))
+            .unwrap_or(false);
+        if stamped_profile_auto {
+            keeper_environment.push(("MUXLOOM_PROFILE_AUTO".into(), "1".into()));
         }
         keeper_environment.push(("TERM".into(), "xterm-256color".into()));
         keeper_environment.push(("COLORTERM".into(), "truecolor".into()));
@@ -5239,7 +5320,10 @@ mod platform {
             // which would otherwise sort by when it was last used before it was
             // put down.
             used_at: Some(now_secs()),
-            profile: profile_home.and_then(|(profile, _)| profile),
+            profile_auto: profile_home
+                .as_ref()
+                .is_some_and(|(_, profile_auto, _)| *profile_auto),
+            profile: profile_home.and_then(|(profile, _, _)| profile),
             task_root: Some(computed_task_root),
             role: env_role,
             parent_machine: env_parent_machine,
@@ -5551,10 +5635,13 @@ mod platform {
         ))
     }
 
-    /// The profile of the nearest Agy ancestor of `parent`, walking up the
-    /// full parent chain (cycle-guarded); `Some(None)` for one running in the
-    /// user's own home (`default`).
-    fn ancestor_agy_profile(state: &DaemonState, parent: Option<&str>) -> Option<Option<String>> {
+    /// The `(profile, profile_auto)` policy of the nearest Agy ancestor of
+    /// `parent`, walking up the full parent chain (cycle-guarded); `profile` is
+    /// `None` for one running in the user's own home (`default`).
+    fn ancestor_agy_policy(
+        state: &DaemonState,
+        parent: Option<&str>,
+    ) -> Option<(Option<String>, bool)> {
         let mut current = parent.map(str::to_string);
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = current {
@@ -5566,19 +5653,19 @@ mod platform {
                 .or_else(|_| persisted_session(state, &id).map(|session| session.snapshot()))
                 .ok()?;
             if record.kind.parse::<AgentKind>() == Ok(AgentKind::Agy) {
-                return Some(record.profile);
+                return Some((record.profile, record.profile_auto));
             }
             current = record.parent;
         }
         None
     }
 
-    /// The profile of the nearest *live* Agy ancestor of `parent`, walking up
-    /// the full parent chain (cycle-guarded); `Some(None)` for `default`.
-    fn live_ancestor_agy_profile(
+    /// The `(profile, profile_auto)` policy of the nearest *live* Agy ancestor
+    /// of `parent`, walking up the full parent chain (cycle-guarded).
+    fn live_ancestor_agy_policy(
         state: &DaemonState,
         parent: Option<&str>,
-    ) -> Option<Option<String>> {
+    ) -> Option<(Option<String>, bool)> {
         let mut current = parent.map(str::to_string);
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = current {
@@ -5593,11 +5680,32 @@ mod platform {
                 && !record.archived
                 && record.kind.parse::<AgentKind>() == Ok(AgentKind::Agy)
             {
-                return Some(record.profile);
+                return Some((record.profile, record.profile_auto));
             }
             current = record.parent;
         }
         None
+    }
+
+    /// Whether `profile` still exists on disk, is signed in, and is not known
+    /// to be completely exhausted (`0%` remaining).
+    fn profile_is_usable(store: &crate::profiles::ProfileStore, profile: Option<&str>) -> bool {
+        if !store.exists(profile) {
+            return false;
+        }
+        let wanted = crate::profiles::display(profile);
+        store
+            .list()
+            .into_iter()
+            .find(|info| info.name == wanted)
+            .is_some_and(|info| {
+                info.signed_in
+                    && info
+                        .usage
+                        .as_ref()
+                        .and_then(crate::profiles::ProfileUsage::effective_remaining_pct)
+                        != Some(0)
+            })
     }
 
     /// Count currently live Agy sessions per concrete profile name (`default`
@@ -6876,6 +6984,7 @@ mod platform {
             resumed_to: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
             task_root: None,
             role: None,
             parent_machine: None,
@@ -14801,13 +14910,16 @@ mod platform {
                 }
             };
 
-            // 1. Top-level Agy with profile=None follows machine active=auto -> picks `work` (95%).
+            // 1. Top-level Agy with profile=None follows machine active=auto ->
+            //    `profile_auto == true` and picks `work` (95%).
             let f_top = paths.root.join("env-top");
             let top_auto = spawn("muxloomd-agy-top-auto", "agy", None, None, &f_top);
             assert_eq!(top_auto.snapshot().profile.as_deref(), Some("work"));
+            assert!(top_auto.snapshot().profile_auto);
             assert_eq!(wait_file(&f_top), "work");
 
-            // 2. Main Agy explicitly in `default`: its direct subagent MUST inherit `default`,
+            // 2. Main Agy explicitly pinned to `default` (`profile_auto == false`):
+            //    its direct subagent MUST strictly inherit `default` (`profile_auto == false`),
             //    even though machine active is `auto` and `work` has much higher quota.
             let f_main_def = paths.root.join("env-main-def");
             let main_def = spawn(
@@ -14818,6 +14930,7 @@ mod platform {
                 &f_main_def,
             );
             assert_eq!(main_def.snapshot().profile, None);
+            assert!(!main_def.snapshot().profile_auto);
             assert_eq!(wait_file(&f_main_def), "default");
 
             let f_child_def = paths.root.join("env-child-def");
@@ -14831,12 +14944,16 @@ mod platform {
             assert_eq!(
                 child_def.snapshot().profile,
                 None,
-                "direct subagent must inherit parent's default profile instead of auto-balancing"
+                "subagent of a pinned main agent must inherit parent's concrete profile"
             );
+            assert!(!child_def.snapshot().profile_auto);
             assert_eq!(wait_file(&f_child_def), "default");
 
-            // 3. Grandchild across a non-Agy intermediate: Agy(work) -> Terminal -> Agy
-            //    must still walk the ancestor chain and inherit `work`.
+            // 3. Direct subagent AND grandchild across a non-Agy intermediate of
+            //    an `auto`-mode main agent (`top_auto`) ARE ALSO `auto`:
+            //    when quota flips (`default` = 100%, `work` = 10%), both direct
+            //    subagents and `Agy(auto) -> Terminal -> Agy` grandchildren
+            //    inherit `profile_auto == true` and load-balance onto `default`!
             let f_mid = paths.root.join("env-mid");
             let mid = spawn(
                 "muxloomd-term-mid",
@@ -14847,10 +14964,29 @@ mod platform {
             );
             assert_eq!(wait_file(&f_mid), "work");
 
-            // Flip quota so `default` would win auto, proving grandchild truly inherited `work`.
             usage_map.get_mut("default").unwrap().gemini_5h_pct = Some(100);
+            usage_map.get_mut("default").unwrap().gemini_weekly_pct = Some(100);
             usage_map.get_mut("work").unwrap().gemini_5h_pct = Some(10);
             store.save_usage_cache(&usage_map);
+
+            let f_auto_child = paths.root.join("env-auto-child");
+            let auto_child = spawn(
+                "muxloomd-agy-auto-child",
+                "agy",
+                Some("muxloomd-agy-top-auto"),
+                None,
+                &f_auto_child,
+            );
+            assert!(
+                auto_child.snapshot().profile_auto,
+                "direct subagent of auto main agent must also be auto"
+            );
+            assert_eq!(
+                auto_child.snapshot().profile,
+                None,
+                "auto subagent must load-balance onto highest-quota profile `default`"
+            );
+            assert_eq!(wait_file(&f_auto_child), "default");
 
             let f_grand = paths.root.join("env-grand");
             let grand = spawn(
@@ -14860,14 +14996,19 @@ mod platform {
                 None,
                 &f_grand,
             );
-            assert_eq!(
-                grand.snapshot().profile.as_deref(),
-                Some("work"),
-                "grandchild Agy must inherit ancestor Agy profile through intermediate non-Agy"
+            assert!(
+                grand.snapshot().profile_auto,
+                "grandchild Agy across non-Agy intermediate of auto main agent must also be auto"
             );
-            assert_eq!(wait_file(&f_grand), "work");
+            assert_eq!(
+                grand.snapshot().profile,
+                None,
+                "grandchild Agy of auto main agent must load-balance onto `default`"
+            );
+            assert_eq!(wait_file(&f_grand), "default");
 
             grand.stop().unwrap();
+            auto_child.stop().unwrap();
             mid.stop().unwrap();
             child_def.stop().unwrap();
             main_def.stop().unwrap();
@@ -17693,6 +17834,7 @@ mod platform {
                     resumed_to: None,
                     used_at: None,
                     profile: None,
+                    profile_auto: false,
                     task_root: None,
                     role: None,
                     parent_machine: None,
@@ -17757,6 +17899,7 @@ mod platform {
                 powers: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
                 task_root: None,
                 role: None,
                 parent_machine: None,
@@ -20463,6 +20606,7 @@ mod platform {
                     powers: None,
                     used_at: None,
                     profile: None,
+                    profile_auto: false,
                     task_root: None,
                     role: None,
                     parent_machine: None,

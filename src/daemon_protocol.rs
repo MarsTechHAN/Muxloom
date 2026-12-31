@@ -459,6 +459,12 @@ pub enum DaemonRequest {
     SetActiveProfile {
         name: String,
     },
+    /// Toggle whether a session (and any subagents it spawns) uses `auto`
+    /// quota-aware profile load-balancing without restarting the session.
+    SetSessionProfileAuto {
+        session_id: String,
+        profile_auto: bool,
+    },
     Delete {
         session_id: String,
     },
@@ -997,6 +1003,10 @@ pub struct DaemonSession {
     /// profiles wrote.
     #[serde(default)]
     pub profile: Option<String>,
+    /// Whether this Agy session runs under `auto` quota-aware profile
+    /// load-balancing (so subagents it spawns also run in `auto` mode).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile_auto: bool,
     /// Root session id of this task tree (same value stamped into
     /// `MUXLOOM_TASK_ROOT`), so agents can discover their whole team without
     /// walking parent links manually.

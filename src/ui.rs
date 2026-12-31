@@ -6630,8 +6630,11 @@ fn draw_profiles_modal(
     outer: Rect,
     hits: &mut Vec<(ModalHit, Rect)>,
 ) {
-    let can_lb = form.session.is_none() && crate::profiles::can_load_balance(&form.profiles);
-    let auto_active = can_lb && crate::profiles::machine_active_is_auto(&form.profiles);
+    let can_lb = crate::profiles::can_load_balance(&form.profiles);
+    let auto_active = match &form.session {
+        Some(switch) => switch.profile_auto,
+        None => can_lb && crate::profiles::machine_active_is_auto(&form.profiles),
+    };
     let height = (form.profiles.len() as u16)
         .saturating_add(if can_lb { 11 } else { 9 })
         .min(outer.height);
@@ -6655,26 +6658,28 @@ fn draw_profiles_modal(
             Some(switch) => truncate(
                 &if switch.subagent_count > 0 {
                     format!(
-                        "Move '{}' (+{} subagent{}) (now in {}) — conversations move together",
+                        "Move '{}' (+{} subagent{}) (now in {}{}) — conversations move together",
                         switch.label,
                         switch.subagent_count,
                         if switch.subagent_count == 1 { "" } else { "s" },
-                        crate::profiles::display(switch.profile.as_deref())
+                        crate::profiles::display(switch.profile.as_deref()),
+                        if switch.profile_auto { " · auto" } else { "" }
                     )
                 } else {
                     format!(
-                        "Move '{}' (now in {}) — its conversation comes along",
+                        "Move '{}' (now in {}{}) — its conversation comes along",
                         switch.label,
-                        crate::profiles::display(switch.profile.as_deref())
+                        crate::profiles::display(switch.profile.as_deref()),
+                        if switch.profile_auto { " · auto" } else { "" }
                     )
                 },
                 width,
             ),
             None => truncate(
                 if auto_active {
-                    "New top-level Agy sessions load-balance by quota; subagents inherit parent"
+                    "New Agy sessions and their subagents load-balance across profiles by quota"
                 } else {
-                    "New Agy sessions start in the active profile; subagents inherit parent"
+                    "New Agy sessions start in the active profile; auto main agents spawn auto subagents"
                 },
                 width,
             ),
@@ -6706,9 +6711,23 @@ fn draw_profiles_modal(
             ),
         ];
         if auto_active {
-            lb_spans.push(Span::styled("  active", Style::default().fg(Color::Green)));
+            lb_spans.push(Span::styled(
+                if form.session.is_some() {
+                    "  current (auto)"
+                } else {
+                    "  active"
+                },
+                Style::default().fg(Color::Green),
+            ));
         } else {
-            lb_spans.push(Span::styled("  [b] enable", Style::default().fg(MUTED)));
+            lb_spans.push(Span::styled(
+                if form.session.is_some() {
+                    "  [b] use auto"
+                } else {
+                    "  [b] enable"
+                },
+                Style::default().fg(MUTED),
+            ));
         }
         lines.push(Line::from(lb_spans));
         lines.push(Line::raw(""));
@@ -6792,7 +6811,9 @@ fn draw_profiles_modal(
     }
     lines.push(Line::styled(
         truncate(
-            if form.session.is_some() {
+            if form.session.is_some() && can_lb {
+                "Enter pin here   b auto LB   a activate   n new   r ren   d del   R refresh"
+            } else if form.session.is_some() {
                 "Enter move   a activate   n new   r rename   d del   R refresh   Esc close"
             } else if can_lb {
                 "Enter/a use   b auto LB   n new   r rename   d del   R refresh   Esc close"
@@ -8202,6 +8223,7 @@ mod tests {
                 parent: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
             });
             app.selected_session_id = Some("ad-codex-1-1-1".into());
 
@@ -8395,6 +8417,7 @@ mod tests {
                 parent: None,
                 used_at: None,
                 profile: None,
+                profile_auto: false,
             });
         }
         app.targets[0].probe.set(AgentKind::Codex, true);
@@ -8501,6 +8524,7 @@ mod tests {
             parent: parent.map(Into::into),
             used_at: None,
             profile: None,
+            profile_auto: false,
         };
         app.sessions = vec![
             session("lead", "/work/project", None, 30),
@@ -8601,6 +8625,7 @@ mod tests {
             parent: parent.map(Into::into),
             used_at: None,
             profile: None,
+            profile_auto: false,
         };
         app.sessions = vec![
             session("lead", None),
@@ -8735,6 +8760,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloomd-temporal-codex-waiting".into());
 
@@ -8800,6 +8826,7 @@ mod tests {
                     parent: None,
                     used_at: None,
                     profile: None,
+                    profile_auto: false,
                 });
             }
         }
@@ -9020,6 +9047,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         app.selected_session_id = Some("muxloomd-terminal-short".into());
         app.terminal_session_id = Some("muxloomd-terminal-short".into());
@@ -9520,6 +9548,7 @@ mod tests {
                 parent: None,
                 used_at: Some(200),
                 profile: Some("xinyi".into()),
+                profile_auto: false,
             },
             AgentSession {
                 id: "muxloomd-codex-1-1-1".into(),
@@ -9540,6 +9569,7 @@ mod tests {
                 parent: None,
                 used_at: Some(100),
                 profile: None,
+                profile_auto: false,
             },
         ];
         app.selected_session_id = Some("muxloomd-agy-1-1-0".into());
@@ -9733,6 +9763,7 @@ mod tests {
             parent: None,
             used_at: None,
             profile: None,
+            profile_auto: false,
         });
         let backend = TestBackend::new(150, 30);
         let mut terminal = Terminal::new(backend).unwrap();
